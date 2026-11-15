@@ -14,4 +14,7 @@ def get_sal():
     """nqsal.cu: decode salience export (GBDT x mps128 predictor); own module / build dir, independent of nqmoe."""
     b=os.environ.get('NQ_BUILD','/data/Jarrel/nq-build')+'/sm120_sal';os.makedirs(b,exist_ok=True)
     return load('nqsal120',[os.path.join(D,'nqsal.cu')],extra_cuda_cflags=['-O3','-lineinfo'],build_directory=b,verbose=False)
+def get_repack():
+    b=os.environ.get('NQ_BUILD','/data/Jarrel/nq-build')+'/sm120_repack';os.makedirs(b,exist_ok=True)
+    return load('nqrepack120',[os.path.join(D,'nqrepack.cu')],extra_cuda_cflags=['-O3','-lineinfo'],build_directory=b,verbose=False)
 if __name__=='__main__':get();print('built')

@@ -204,7 +204,8 @@ class Expert:
         if s.lr is not None:
             Vg,U2g,U2u,U4g,U4u,Vd,U2d,U4d=[t.float() for t in s.lrT];z=x@Vg.T
             g=g+z@U2g+(z@U4g if level==4 else 0);u=u+z@U2u+(z@U4u if level==4 else 0)
-        sw=torch.nn.functional.silu(g)*u
+        if 'NQ_SITU_SWAP' in os.environ.get('NQ_DEFS',''):g,u=u,g
+        sw=(4*torch.tanh(g/4)*torch.sigmoid(g)*25*torch.tanh(u/25)) if 'NQ_SITU' in os.environ.get('NQ_DEFS','') else torch.nn.functional.silu(g)*u
         h=wht(sw*sud,Hd).half().float();y=wht(h@Wd.T)*svo
         if s.lr is not None:z=sw@Vd.T;y=y+z@U2d+(z@U4d if level==4 else 0)
         return y

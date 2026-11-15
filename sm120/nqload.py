@@ -16,9 +16,16 @@ D.PATTERNS.setdefault(2.5625,(2,0xD5AA))               # threads/35 b1.75 down r
 PROJ=('gate','up','down')
 NSH=8
 
+def nshards(man):
+    """shard files per layer: the manifest's tp (Inkling-2 artifact: 2), else 8 (GLM TP8 shards)"""
+    return int(man.get('tp',NSH))
+
+def expert_ids(man):
+    e=man['experts'];return list(range(e)) if isinstance(e,int) else list(e)
+
 def group_art(parts,man,E,ss):
     """parts[s] = torch.load(tp{s}.pt); ss contiguous shard ids."""
-    art={}
+    art={};NSH=nshards(man)
     for pn in PROJ:
         m=dict(man['proj_meta'][pn]);ps=[parts[s][E][pn] for s in ss];g=len(ss)
         if pn=='down':
@@ -120,11 +127,11 @@ def load_part(d,i):
 class RankLayer:
     """One MoE layer for rank `rank` of a TP=tp run, from root/L{L}/tp{s}.pt (or root/layers/L{L}/tp{s}.safetensors)."""
     def __init__(s,root,L,rank,tp=4,experts=None,dev='cuda'):
-        assert NSH%tp==0 and 0<=rank<tp
         d=layer_dir(root,L);s.man=json.load(open(f'{d}/manifest.json'));assert s.man['format']=='nestquant-v1'
+        NSH=nshards(s.man);assert NSH%tp==0 and 0<=rank<tp
         g=NSH//tp;s.ss=list(range(rank*g,(rank+1)*g));s.L,s.rank,s.tp=L,rank,tp
         s.parts={i:load_part(d,i) for i in s.ss}
-        s.experts=[E for E in s.man['experts'] if experts is None or E in experts];s.dev=dev
+        s.experts=[E for E in expert_ids(s.man) if experts is None or E in experts];s.dev=dev
         s.ex={E:kernel_expert(group_art(s.parts,s.man,E,s.ss),dev)[0] for E in s.experts}
         s.H,s.I=s.man['proj_meta']['down']['n'],s.man['proj_meta']['down']['k']*g//NSH
         s.had_dn=had_width(s.man)                        # threads/29: down-input Hadamard width, one per layer
