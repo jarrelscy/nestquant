@@ -164,12 +164,16 @@ def delta_to_MbN(delta):
 
 
 # ------------------------------------------------------------------------------------------------ layout
-def unit_order(tk, tn, shard_axis, device="cpu"):
+def unit_order(tk, tn, shard_axis, device="cpu", nsh=None):
     """Flat unit ids u = a*tn + c (a = 128-k chunk, c = 16-n strip) in storage order: shard-major, then (c, a).
+    nsh = TP shards in this matrix (meta "nsh"); None = 256-channel shards (GLM TP8: 16 strips / 2 chunks).
     Returns (order [tk*tn], shard_of_unit [tk*tn] in flat-id order)."""
     a = torch.arange(tk, device=device).repeat_interleave(tn)
     c = torch.arange(tn, device=device).repeat(tk)
-    shard = c // 16 if shard_axis == "n" else a // 2
+    if nsh:
+        shard = c // (tn // nsh) if shard_axis == "n" else a // (tk // nsh)
+    else:
+        shard = c // 16 if shard_axis == "n" else a // 2
     key = (shard * tn + c) * tk + a
     return torch.argsort(key), shard
 
@@ -185,7 +189,7 @@ def res_K_units(meta, mask=None, device="cpu"):
         Ku[mask.to(device).bool()] = float(rule["K_hi"])
         return Ku
     assert rule["kind"] == "pos"
-    _, shard = unit_order(tk, tn, meta["shard_axis"], device)
+    _, shard = unit_order(tk, tn, meta["shard_axis"], device, meta.get("nsh"))
     a = torch.arange(tk, device=device).repeat_interleave(tn)
     c = torch.arange(tn, device=device).repeat(tk)
     for s in shard.unique().tolist():
@@ -219,7 +223,7 @@ def _gather_streams(raw, Ks, device):
 def ring_levels(P, device="cuda"):
     """-> dict(Sb, Sr [U,8,256] storage order, a [U,8,1] or None, Mb, N [U], Q2, Q4 ring-order float64, order)."""
     m = P["meta"]; tk, tn = m["tk"], m["tn"]
-    order, _ = unit_order(tk, tn, m["shard_axis"], device)
+    order, _ = unit_order(tk, tn, m["shard_axis"], device, m.get("nsh"))
     U = tk * tn
     sb = _gather_streams(_cat(P["base"]["shards"], device), torch.full((U,), 2.0, device=device), device)
     Sb = hsum(sb)

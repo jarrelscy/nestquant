@@ -165,7 +165,7 @@ def base_K_of(P):
 def ring_levels(P, device="cuda"):
     """== D.ring_levels with the base streams read at meta base_K."""
     m = P["meta"]; tk, tn = m["tk"], m["tn"]
-    order, _ = D.unit_order(tk, tn, m["shard_axis"], device)
+    order, _ = D.unit_order(tk, tn, m["shard_axis"], device, m.get("nsh"))
     U = tk * tn
     sb = D._gather_streams(D._cat(P["base"]["shards"], device), torch.full((U,), base_K_of(P), device=device), device)
     Sb = D.hsum(sb)

@@ -59,7 +59,7 @@ class STFile:
 def _inv(m,dev):
     """kernel record order: source unit of kernel unit j (nqload.repack)"""
     import nq_decode as D
-    order,_=D.unit_order(m['tk'],m['tn'],m['shard_axis'],'cpu')
+    order,_=D.unit_order(m['tk'],m['tn'],m['shard_axis'],'cpu',m.get('nsh'))
     a,c=order//m['tn'],order%m['tn'];rec=torch.empty_like(order);rec[:]=c*m['tk']+a
     return torch.argsort(rec).to(torch.int32).to(dev)
 
@@ -76,6 +76,7 @@ class Layer:
             m=dict(man['proj_meta'][pn])
             if pn=='down':m.update(k=m['k']//tp,tk=m['tk']//tp)
             else:m.update(n=m['n']//tp,tn=m['tn']//tp)
+            m['nsh']=1                                    # one TP shard: unit order = (strip, chunk)
             assert m['res_rule']['kind']=='uniform' and m['base_var']=='sign' and m.get('lr',{'r':0})['r']<=4,m   # some layers have no down low-rank
             pm[pn]=m
         s.H,s.I=pm['down']['n'],pm['down']['k']
@@ -183,7 +184,9 @@ class Streamer:
     def loop(s):
         torch.cuda.set_device(s.rt.dev)
         while True:
-            ups,downs=s.q.get();s.busy=True;t=time.time()
+            ups,downs=s.q.get();s.busy=True
+            while _WARM[0]:time.sleep(0.05)               # no CUDA work from this thread while vLLM captures graphs
+            t=time.time()
             try:s.run(ups,downs)
             except Exception:log.exception('ink2 streamer failed')
             s.stats['t']+=time.time()-t;s.busy=False
@@ -307,12 +310,9 @@ def router(x,weight,bias,route_scale):
     ls=torch.nn.functional.logsigmoid(logits.gather(1,ids))
     return ids,torch.softmax(ls,1)*route_scale
 
-_MS=float(os.environ.get('INK2_MOE_SCALE','1'))
+_WARM=[False]                                         # True while vLLM warms up / captures graphs
 def forward(L,x,weight,bias,route_scale):
     """bf16 [T,H] -> this rank's fp32 partial [T,H] of the MoE output"""
-    if _MS!=1:return _forward(L,x,weight,bias,route_scale)*_MS
-    return _forward(L,x,weight,bias,route_scale)
-def _forward(L,x,weight,bias,route_scale):
     ly=RT.lay[L];M=ly.M;T=x.shape[0]
     ids,w=router(x,weight,bias,route_scale)
     xh=x.half();wh=w.half();cap=torch.cuda.is_current_stream_capturing()
@@ -346,7 +346,7 @@ def hook_worker():
     ex0=W.execute_model
     def execute_model(self,so,*a,**k):
         n=int(getattr(so,'total_num_scheduled_tokens',0) or 0)
-        if n and not RT.started:                       # drop what the profile run / graph warmup accumulated
+        if n and not RT.started and not _WARM[0]:      # drop what the profile run / graph warmup accumulated
             RT.started=True;RT.cnt.zero_();RT.sal.zero_();RT.pfn=0;RT.tok=0.
         r=ex0(self,so,*a,**k)
         try:
@@ -356,6 +356,13 @@ def hook_worker():
         except Exception:log.exception('ink2 predictor step failed')
         return r
     W.execute_model=execute_model;W._ink2=True
+    wu0=W.compile_or_warm_up_model
+    def compile_or_warm_up_model(self,*a,**k):
+        _WARM[0]=True
+        while RT.X is not None and not RT.X.idle():time.sleep(0.01)
+        try:return wu0(self,*a,**k)
+        finally:_WARM[0]=False
+    W.compile_or_warm_up_model=compile_or_warm_up_model
     if os.environ.get('INK2_SM120')=='1':
         # vllm _C has no sm_120 code: its fused TP vocab-embedding kernel fails to launch (unchecked) -> unfused torch path
         from vllm.model_executor.layers import vocab_parallel_embedding as VPE
