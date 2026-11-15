@@ -92,3 +92,34 @@ patch('vision.py',[
      "            return self.out_proj(out.view(hidden.shape))\n"
      "        out, _ = flash_attn_varlen_func(\n"),
 ])
+
+
+# fp8 KV on the global (full) layers for 1M context; SWA layers stay bf16 unless INK2_SWA_FP8=1.
+# The sconv prologue already casts on store; ink2_attn casts on load.
+patch('attention.py',[
+    ('        assert vllm_config.cache_config.cache_dtype in ("auto", "bfloat16")\n',
+     '        cd = vllm_config.cache_config.cache_dtype\n'
+     '        assert cd in ("auto", "bfloat16") or (__import__("os").environ.get("INK2_SM120") == "1" and cd in ("fp8", "fp8_e4m3"))\n'
+     '        self.kv_dtype = vllm_config.model_config.dtype\n'
+     '        if cd.startswith("fp8") and (not is_local or __import__("os").environ.get("INK2_SWA_FP8") == "1"):\n'
+     '            self.kv_dtype = torch.float8_e4m3fn\n'),
+])
+s=open(os.path.join(OUT,'attention.py')).read()
+assert s.count('dtype=vllm_config.model_config.dtype,')==2
+open(os.path.join(OUT,'attention.py'),'w').write(s.replace('dtype=vllm_config.model_config.dtype,','dtype=self.kv_dtype,'))
+
+# DSpark draft argmax: no NVLink multicast and no sm_120 _C kernel on PCIe SM120 -> all-gather argmax
+patch('dspark.py',[
+    ("        self.argmax_workspace = Inkling2DSparkArgmax(\n            get_tp_group().cpu_group, self.max_num_reqs, num_cols\n",
+     "        self.argmax_workspace = (\n            None\n            if __import__(\"os\").environ.get(\"INK2_SM120\", \"0\") == \"1\"\n"
+     "            else Inkling2DSparkArgmax(\n                get_tp_group().cpu_group, self.max_num_reqs, num_cols\n            )\n"),
+    ('        """``markov_logits(...).argmax(-1)``, NaN as -inf."""\n',
+     '        """``markov_logits(...).argmax(-1)``, NaN as -inf."""\n'
+     '        if self.argmax_workspace is None:\n'
+     '            logits = add_softcap(base_logits, bias, self.config.final_logit_softcapping)\n'
+     '            logits = logits[:, : self.valid_vocab].float().nan_to_num(nan=float("-inf"))\n'
+     '            val, idx = logits.max(-1, keepdim=True)\n'
+     '            vals = tensor_model_parallel_all_gather(val)\n'
+     '            idxs = tensor_model_parallel_all_gather(idx + self.vocab_offset)\n'
+     '            return idxs.gather(1, vals.argmax(-1, keepdim=True))[:, 0]\n'),
+])

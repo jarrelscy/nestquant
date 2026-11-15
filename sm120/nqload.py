@@ -28,6 +28,7 @@ def group_art(parts,man,E,ss):
     art={};NSH=nshards(man)
     for pn in PROJ:
         m=dict(man['proj_meta'][pn]);ps=[parts[s][E][pn] for s in ss];g=len(ss)
+        if 'tp' in man:m['nsh']=g                         # TP-shard artifact: unit order follows the real shard width
         if pn=='down':
             m.update(k=m['k']*g//NSH,tk=m['tk']*g//NSH)
             suh2=torch.cat([p['suh2'] for p in ps]);svh2=ps[0]['svh2'];suh4=torch.cat([p['suh4'] for p in ps]);svh4=ps[0]['svh4']
@@ -48,7 +49,7 @@ def repack(P,dev='cuda',want_Q=False):
     rule=m['res_rule'];assert rule['kind']=='uniform',rule
     K=float(rule['K']);rk=RK_OF[K];KA,MASK=RKP[rk];assert D.PATTERNS[K]==(KA,MASK)
     bK=float(m.get('base_K',2));bk=RK_OF[bK];assert bk==0 or D.PATTERNS[bK]==RKP[bk],(bK,bk)   # bk 0 iff K=2
-    order,_=D.unit_order(tk,tn,m['shard_axis'],dev)
+    order,_=D.unit_order(tk,tn,m['shard_axis'],dev,m.get('nsh'))
     Q=None
     if want_Q:
         rl=D.ring_levels(P,dev);order=rl['order']

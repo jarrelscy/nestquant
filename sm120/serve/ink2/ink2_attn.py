@@ -65,7 +65,7 @@ def _attn_kernel(q_ptr, k_ptr, v_ptr, bt_ptr, qs_ptr, sk_ptr, rel_ptr, out_ptr, 
         bid = tl.load(bt_ptr + b * stride_bt + js // BLOCK, mask=jm, other=0)
         koff = bid.to(tl.int64) * stride_kb + (js % BLOCK).to(tl.int64) * stride_kt + hk * stride_kh
         voff = bid.to(tl.int64) * stride_vb + (js % BLOCK).to(tl.int64) * stride_vt + hk * stride_vh
-        kt = tl.load(k_ptr + koff[:, None] + d[None, :], mask=jm[:, None], other=0.0)
+        kt = tl.load(k_ptr + koff[:, None] + d[None, :], mask=jm[:, None], other=0.0).to(tl.bfloat16)
         s = tl.dot(qt, tl.trans(kt)) * scale
         dist = qpos[:, None] - js[None, :]
         allow = jm[None, :] & (dist >= 0) & r_ok[:, None]
@@ -80,7 +80,7 @@ def _attn_kernel(q_ptr, k_ptr, v_ptr, bt_ptr, qs_ptr, sk_ptr, rel_ptr, out_ptr, 
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
         alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - m_safe))
         p = tl.where(allow, tl.exp(s - m_safe[:, None]), 0.0)
-        vt = tl.load(v_ptr + voff[:, None] + d[None, :], mask=jm[:, None], other=0.0)
+        vt = tl.load(v_ptr + voff[:, None] + d[None, :], mask=jm[:, None], other=0.0).to(tl.bfloat16)
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), vt)
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
@@ -176,8 +176,8 @@ class Ink2RelAttention:
             e = ((out.float() - ro).norm() / ro.norm().clamp_min(1e-9)).item()
             el = (lse.float() - rl).abs().max().item()
             import logging
-            logging.getLogger('vllm').warning('ink2 attn check NT %d B %d wl %d ns %d: out rel %.2e lse max abs %.2e',
-                                              NT, B, wl, ns, e, el)
+            logging.getLogger('vllm').warning('ink2 attn check NT %d B %d wl %d ns %d: |ref| %.3g out rel %.2e lse max abs %.2e',
+                                              NT, B, wl, ns, ro.norm().item(), e, el)
         return out
 
 
