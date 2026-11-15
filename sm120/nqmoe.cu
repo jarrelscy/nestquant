@@ -57,6 +57,19 @@
 // per kernel = less stack in the CPW=2 / persistent variants and faster 4p (abk.py). If NQ_RK_CODES is given
 // (e.g. 0x7 for the older 1.75 / 2.5 config, 0xff = all), both kernels get all of it unless NQ_RK_GU / NQ_RK_DN are
 // also given. Codes a kernel lacks decode as code 0; MoELayer.set asserts against rk_codes().
+// Expert activation. Default SwiGLU silu(g)*u. NQ_SITU: Inkling-2 SiTU = softcap(g,4)*sigmoid(g)*softcap(u,25), softcap(x,C) = C*tanh(x/C).
+__device__ __forceinline__ float nq_act(float gg, float uu)
+{
+#ifdef NQ_SITU_SWAP   // diagnostic: gate / up roles swapped
+    { float t = gg; gg = uu; uu = t; }
+#endif
+#ifdef NQ_SITU
+    return 4.f * tanhf(gg * 0.25f) / (1.f + __expf(-gg)) * (25.f * tanhf(uu * 0.04f));
+#else
+    return gg / (1.f + __expf(-gg)) * uu;
+#endif
+}
+
 #ifndef NQ_RK_CODES
 #define NQ_RK_CODES 0x1C9   // SM120: per-expert split set K = 2, 2.25, 1.9375, 2.3125, 1.875 (codes 0, 3, 6, 7, 8) in both kernels
 #endif
@@ -691,7 +704,7 @@ __device__ __forceinline__ void do_item(const MoeArgs& a, const RunInfo& R, int 
             for (int i = 0; i < 4; ++i)
             {
                 float gg = sg[(j * 2) * 128 + lane * 4 + i], uu = sg[(j * 2 + 1) * 128 + lane * 4 + i];
-                v[i] = gg / (1.f + __expf(-gg)) * uu;
+                v[i] = nq_act(gg, uu);
             }
             for (int r = 0; r < rd; ++r)   // down lr partial over these 128 SwiGLU columns
             {
@@ -974,6 +987,13 @@ int64_t occ(int64_t mode, int64_t G, int64_t cpw, int64_t sb, int64_t shm)
 }
 // compiled residual K codes per kernel (bit c = code c): {gate|up, down}. Codes outside a mask silently decode as code 0,
 // so hosts must check (MoELayer.set does).
+bool situ() {
+#ifdef NQ_SITU
+    return true;
+#else
+    return false;
+#endif
+}
 std::vector<int64_t> rk_codes() { return {(NQ_RK_GU & NQ_RK_CODES) | 1, (NQ_RK_DN & NQ_RK_CODES) | 1}; }
 std::vector<int64_t> bk_codes() { return {(NQ_BK_GU & NQ_BK_CODES) | 1, (NQ_BK_DN & NQ_BK_CODES) | 1}; }
 
@@ -1209,7 +1229,7 @@ __global__ void __launch_bounds__(128) nq_pf_mid(const float* acc_g, const float
         }
         float v[4], s[4]; ld4h(su_d + col, s);
         #pragma unroll
-        for (int i = 0; i < 4; ++i) { const float gg = gu[0][i], uu = gu[1][i]; v[i] = gg / (1.f + __expf(-gg)) * uu; }
+        for (int i = 0; i < 4; ++i) { const float gg = gu[0][i], uu = gu[1][i]; v[i] = nq_act(gg, uu); }
         for (int r = 0; r < rd; ++r)
         {
             float vd[4]; ld4h(lrp + (size_t)rg * H + 2 * (size_t)rg * I + (size_t)r * I + col, vd);
@@ -1345,4 +1365,4 @@ void pf_hits(torch::Tensor counts, int64_t hits_ptr)
     nq_pf_hits<<<(E + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>((const int*)counts.data_ptr(), (int*)hits_ptr, E);
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("moe_forward", &moe_forward); m.def("rk_codes", &rk_codes); m.def("bk_codes", &bk_codes); m.def("occ", &occ); m.def("mailbox", &mailbox); m.def("set_wdump", &set_wdump);
-    m.def("pf_decode", &pf_decode); m.def("pf_pre", &pf_pre); m.def("pf_mid", &pf_mid); m.def("pf_post", &pf_post); m.def("pf_hits", &pf_hits); }
+    m.def("situ", &situ); m.def("pf_decode", &pf_decode); m.def("pf_pre", &pf_pre); m.def("pf_mid", &pf_mid); m.def("pf_post", &pf_post); m.def("pf_hits", &pf_hits); }
