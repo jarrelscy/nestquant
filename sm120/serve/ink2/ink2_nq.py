@@ -348,6 +348,8 @@ def hook_worker():
         n=int(getattr(so,'total_num_scheduled_tokens',0) or 0)
         if n and not RT.started and not _WARM[0]:      # drop what the profile run / graph warmup accumulated
             RT.started=True;RT.cnt.zero_();RT.sal.zero_();RT.pfn=0;RT.tok=0.
+        if os.environ.get('INK2_DBG_MM') and n:
+            log.warning('ZBDBG step n=%s sched=%s enc=%s free=%s',n,dict(getattr(so,'num_scheduled_tokens',{}) or {}),dict(getattr(so,'scheduled_encoder_inputs',{}) or {}),[h[:8] for h in (getattr(so,'free_encoder_mm_hashes',None) or [])])
         r=ex0(self,so,*a,**k)
         try:
             if n:
