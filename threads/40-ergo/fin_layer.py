@@ -6,7 +6,8 @@ Same container as GLM-5.3 / Inkling-2 (threads/25-campaign/nq25_st.py, format ne
 E{e}.{proj}.{plane}, dict skeleton in metadata "tree", planes as threads/12 nq_layer.split_expert with NSH = 4 and
 proj in (up, down).  Checks (all must pass, else exit != 0 and nothing is moved into OUT):
   1. load_shard(tp s) == the split dicts (keys, order, dtype, shape, raw bytes)
-  2. every expert: artifact reassembled from the 4 .safetensors == E{E}.pt (raw bytes; proj meta incl. nsh = 4)
+  2. every expert: artifact reassembled from the 4 .safetensors == E{E}.pt (raw bytes; proj meta incl. nsh = 4;
+     meta.lr = this expert's low-rank info (r, nnz) is per expert -> manifest per_expert[E].lr_meta, not compared)
   3. 8 seeded experts: decode L2 and L4 from the .safetensors == decode from E{E}.pt
   4. --n-native experts: decode from the .safetensors vs native MXFP4: plain weight cosine >= 0.95 at L4, >= 0.5 at L2
      (H-weighted fits push error into directions relu^2 inputs barely use, so down's plain cosine sits below 0.99)
@@ -91,7 +92,8 @@ def main():
         for s, part in enumerate(split_expert(art)):
             shards[s][E] = part
         m = art["meta"]
-        per_exp[E] = dict(rate=m["rate"], lr_rank=m.get("lr_rank"), n_routed=m["hg_meta"]["n_routed"],
+        per_exp[E] = dict(rate=m["rate"], lr_rank=m.get("lr_rank"),
+                          lr_meta={p: art[p]["meta"].get("lr") for p in nqe.PROJ}, n_routed=m["hg_meta"]["n_routed"],
                           ess=m["hg_meta"].get("ess"), nu_clipped=m["hg_meta"]["nu"].get("clipped"),
                           proj={p: {k: m["info"][p][k] for k in ("bits", "proxy_rot", "bitexact") if k in m["info"][p]}
                                 for p in nqe.PROJ})
@@ -119,7 +121,8 @@ def main():
     for E in have:
         art = torch.load(f"{ed}/E{E}.pt", weights_only=False, map_location="cpu")
         re = assemble_from_parts([p[E] for p in parts], proj_meta)
-        if ST25.same_tree({pn: art[pn] for pn in nqe.PROJ}, re, ordered=False):
+        strip = lambda t: {pn: dict(t[pn], meta={k: v for k, v in t[pn]["meta"].items() if k != "lr"}) for pn in nqe.PROJ}
+        if ST25.same_tree(strip(art), strip(re), ordered=False):      # meta.lr is per expert -> manifest per_expert
             bad_art.append(E)
         if E in dec:
             for lv in (2, 4):
