@@ -154,7 +154,8 @@ def main():
         torch.cuda.synchronize()
         lc = load.cpu().numpy()
         st = dict(layer=L, rank=r, T=T, Tv=Tv, s=round(time.time() - t0, 1), s_load=round(tl, 1),
-                  rho_mean=rho_sum / T, hmean_abs=float(H.abs().mean()) if L % 8 == 7 else None,
+                  rho_mean=rho_sum / T, hmean_abs=sum(float(H[i:i + 16].abs().sum()) for i in range(0, W, 16)) / H.numel()
+                  if L % 8 == 7 else None,
                   load_min=int(lc.min()) if moe else None, load_max=int(lc.max()) if moe else None,
                   load=lc.tolist() if moe else None, peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 1))
         json.dump(st, open(f"{d}/r{r}.done.json", "w"))

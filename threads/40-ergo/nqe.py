@@ -47,14 +47,40 @@ _EXT_DIR = os.environ.get("ERGO_EXT_DIR", "/data/Jarrel/ergo-nq/ext")
 os.makedirs(_EXT_DIR, exist_ok=True)
 
 
+def _build(name, src, d):
+    import exllamav3
+    from torch.utils.cpp_extension import load
+    inc = os.path.join(os.path.dirname(exllamav3.__file__), "exllamav3_ext")
+    os.makedirs(d, exist_ok=True)
+    return load(name=name, sources=[src], extra_include_paths=[inc, os.path.dirname(src)], build_directory=d,
+                extra_cuda_cflags=["-O3", "-lineinfo"], verbose=False)
+
+
+_OLD = _C = None
+
+
+def _ext_old():
+    """thread 35's nq15_fracvit (exllamav3 quantize_tiles_frac_kernel, 16-bit traceback history)."""
+    global _OLD
+    if _OLD is None:
+        _OLD = _build("nq15_fracvit", f"{REPO}/threads/35-nq15/csrc/nq15_fracvit.cu", _EXT_DIR)
+    return _OLD
+
+
+def _ext_c():
+    """T40 compressed-history build (csrc/ergo_fracvit.cu): bit-identical states, 4x less history traffic."""
+    global _C
+    if _C is None:
+        _C = _build("ergo_fracvit", f"{HERE}/csrc/ergo_fracvit.cu", _EXT_DIR + "/c")
+    return _C
+
+
+VIT = os.environ.get("ERGO_VIT", "c")      # "c" = compressed history (default after check_vit.py), "old"
+
+
 def _ext():
     if nq15._EXT is None:
-        import exllamav3
-        from torch.utils.cpp_extension import load
-        inc = os.path.join(os.path.dirname(exllamav3.__file__), "exllamav3_ext")
-        nq15._EXT = load(name="nq15_fracvit", sources=[f"{REPO}/threads/35-nq15/csrc/nq15_fracvit.cu"],
-                         extra_include_paths=[inc], build_directory=_EXT_DIR,
-                         extra_cuda_cflags=["-O3", "-lineinfo"], verbose=False)
+        nq15._EXT = _ext_c() if VIT == "c" else _ext_old()
     return nq15._EXT
 
 
