@@ -102,11 +102,16 @@ def main():
         rates = [m["rate"]]
     files = {}
     bad = []
+    exp_bytes = {}
+    for pn in nqe.PROJ:
+        pr = shards[0][have[0]][pn]
+        exp_bytes[pn] = {k: int(v.numel() * v.element_size()) for k, v in pr.items() if torch.is_tensor(v)}
     for s in range(NSH):
         f = f"{stage}/tp{s}.safetensors"
         ST25.save_shard(shards[s], f, L, s)
         bad += [f"tp{s}{x}" for x in ST25.same_tree(shards[s], ST25.load_shard(f))]
         files[f"tp{s}.safetensors"] = dict(sha256=sha(f), bytes=os.path.getsize(f))
+        shards[s] = None                                   # host RAM: keep one copy of the layer at a time
     assert not bad, f"L{L} safetensors round trip: {bad[:5]}"
     parts = [ST25.load_shard(f"{stage}/tp{s}.safetensors") for s in range(NSH)]
     bad_art, bad_dec = [], []
@@ -133,10 +138,6 @@ def main():
                 c = float((q * w).sum() / q.norm() / w.norm())
                 native[f"E{E}.L{lv}.{pn}"] = round(c, 5)
                 assert c >= thr, f"L{L} E{E} L{lv} {pn}: cosine vs native {c:.4f} < {thr} (shard geometry?)"
-    exp_bytes = {}
-    for pn in nqe.PROJ:
-        pr = shards[0][have[0]][pn]
-        exp_bytes[pn] = {k: int(v.numel() * v.element_size()) for k, v in pr.items() if torch.is_tensor(v)}
     camp = json.load(open(a.campaign)) if a.campaign else None
     man = dict(format=FORMAT, layer=L, n_experts=len(have), experts=have, config=cfg, tp=NSH,
                default_allocation=dict(n=0, level4_experts=None, rule="no fixed always-L4 set; every hot slot floating",
