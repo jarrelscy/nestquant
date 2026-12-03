@@ -297,12 +297,12 @@ def _rot(x, s, Hm):
     return (xr / sc).half(), sc
 
 
-def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, G=16):
+def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, out=None, G=16):
     """Prefill (T > BMAX): per-route partial rows fp32 [T*8, H] (same math as the decode kernels, fp32 accumulation
     order differs). table_host_lv: np [NE] levels of the live table rows (the device table is what pf_decode reads).
     Wa/Wd: scratch fp16 [G, I, H] / [G, H, I]."""
     T = x.shape[0]; dev = x.device; Hm = had128(dev)
-    out = torch.zeros(T * TOPK, H, dtype=torch.float32, device=dev)
+    out = torch.zeros(T * TOPK, H, dtype=torch.float32, device=dev) if out is None else out
     flat = ids.reshape(-1)
     order = torch.argsort(flat, stable=True)
     cnt = torch.bincount(flat, minlength=NE).cpu().tolist()
@@ -335,5 +335,298 @@ def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, G=16):
                 Vd = lr[b:b + rd * I].view(rd, I).float(); U2d = lr[b + rd * I:b + rd * (I + H)].view(rd, H).float()
                 Ud = U2d + (lr4[o4 + ru * I:o4 + ru * I + rd * H].view(rd, H).float() if lv == 4 else 0)
                 y = y + (a @ Vd.t()) @ Ud
-            out[rows] = y
+            out[rows] = y.to(out.dtype)
     return out
+
+
+# ======================================= serving runtime (one per TP worker) =======================================
+import queue, logging
+from concurrent.futures import ThreadPoolExecutor
+try:
+    from vllm.logger import init_logger
+    log = init_logger("vllm.ergonq")
+except Exception:                                   # unit tests without vLLM
+    log = logging.getLogger("ergonq")
+
+L0, NL = 1, 63                                      # MoE layers 1..63
+BLOCK = 16                                          # predictor refresh (tokens per stream)
+_WARM = [False]                                     # True while vLLM warms up / captures graphs
+
+
+class Mailbox:
+    """graph-safe table updates (moe.Mailbox): apply() runs on the compute stream before the layer's experts,
+    post() stages a row from the streamer's side stream."""
+
+    def __init__(s, ly):
+        dev = ly.table.device; s.ly = ly
+        s.stage = torch.zeros(NE, TBL_W, dtype=torch.int64, device=dev); s.seq = torch.zeros(NE, dtype=torch.int32, device=dev)
+        s.applied = torch.zeros(NE, dtype=torch.int32, device=dev)
+        s.applied_host = torch.zeros(NE, dtype=torch.int32).pin_memory()
+        s.hseq = [0] * NE; s.pins = []
+
+    def apply(s):
+        ext().mailbox(s.ly.table, s.stage, s.seq, s.applied, s.applied_host.data_ptr())
+
+    def post(s, e, row, stream):
+        assert s.done(e), "one outstanding op per expert"
+        s.hseq[e] += 1
+        r = row.pin_memory(); q = torch.tensor([s.hseq[e]], dtype=torch.int32).pin_memory(); s.pins += [r, q]
+        with torch.cuda.stream(stream):
+            s.stage[e].copy_(r, non_blocking=True); s.seq[e:e + 1].copy_(q, non_blocking=True)
+
+    def done(s, e):
+        return int(s.applied_host[e]) == s.hseq[e]
+
+
+class SlotPool:
+    def __init__(s, n, dev):
+        s.n = n; s.buf = torch.empty(n, SLOT_B, dtype=torch.uint8, device=dev); s.free = list(range(n))
+
+    def ptr(s, i):
+        return s.buf.data_ptr() + i * SLOT_B
+
+
+class Streamer:
+    """host thread: promote (pread raw residual -> pinned -> H2D -> GPU repack into a slot -> mailbox level-4 row)
+    and demote (mailbox level-2 row; the slot returns to the pool once the layer has applied it)"""
+
+    def __init__(s, rt, nbuf=16):
+        s.rt = rt; dev = rt.dev; s.q = queue.Queue(); s.st = torch.cuda.Stream(dev)
+        s.hb = [torch.empty(RAW_B, dtype=torch.uint8).pin_memory() for _ in range(nbuf)]
+        s.gb = [torch.empty(RAW_B, dtype=torch.uint8, device=dev) for _ in range(nbuf)]
+        s.ev = [None] * nbuf; s.pend = []; s.busy = False
+        s.stats = dict(ups=0, downs=0, bytes=0, t=0.0, read_t=0.0)
+        s.io = ThreadPoolExecutor(int(os.environ.get("ERGO_IO_THREADS", "16")))
+        s.th = threading.Thread(target=s.loop, name="ergo-stream", daemon=True); s.th.start()
+
+    def submit(s, ups, downs):
+        s.q.put((ups, downs))
+
+    def idle(s):
+        return s.q.empty() and not s.busy
+
+    def _reap(s):
+        P = s.rt.pool; keep = []
+        for L, e, i in s.pend:
+            if s.rt.lay[L].MB.done(e):
+                P.free.append(i)
+            else:
+                keep.append((L, e, i))
+        s.pend = keep
+
+    def loop(s):
+        torch.cuda.set_device(s.rt.dev)
+        while True:
+            ups, downs = s.q.get(); s.busy = True
+            while _WARM[0]:
+                time.sleep(0.05)
+            t = time.time()
+            try:
+                s.run(ups, downs)
+            except Exception:
+                log.exception("ergo streamer failed")
+            s.stats["t"] += time.time() - t; s.busy = False
+
+    def run(s, ups, downs):
+        rt = s.rt; P = rt.pool
+        for L, e in downs:
+            ly = rt.lay[L]; i = ly.slot.get(e)
+            if i is None:
+                continue
+            while not ly.MB.done(e):
+                time.sleep(0.0005)
+            ly.MB.post(e, ly.rows2[e], s.st); del ly.slot[e]; s.pend.append((L, e, i)); s.stats["downs"] += 1
+        s.st.synchronize()
+        ups = [(L, e) for L, e in ups if e not in rt.lay[L].slot]
+        nb = len(s.hb)
+        for b0 in range(0, len(ups), nb):
+            grp = ups[b0:b0 + nb]
+            for k in range(len(grp)):
+                if s.ev[k] is not None:
+                    s.ev[k].synchronize()
+            t = time.time()
+            list(s.io.map(lambda a: rt.lay[a[1]].read_raw(a[2], s.hb[a[0]].numpy()), [(k, L, e) for k, (L, e) in enumerate(grp)]))
+            s.stats["read_t"] += time.time() - t
+            for k, (L, e) in enumerate(grp):
+                while not P.free:
+                    s._reap()
+                    if not P.free:
+                        time.sleep(0.001)
+                i = P.free.pop(); ly = rt.lay[L]
+                while not ly.MB.done(e):
+                    time.sleep(0.0005)
+                with torch.cuda.stream(s.st):
+                    s.gb[k].copy_(s.hb[k], non_blocking=True)
+                    Layer.fill_slot(s.gb[k], P.buf[i], ly.inv)
+                    ev = torch.cuda.Event(); ev.record(s.st); s.ev[k] = ev
+                ly.MB.post(e, ly.rows(4, P.ptr(i), e)[0], s.st); ly.slot[e] = i
+                s.stats["ups"] += 1; s.stats["bytes"] += RAW_B
+        s.st.synchronize(); s._reap()
+        for ly in rt.lay.values():
+            ly.MB.pins.clear()
+
+
+class Runtime:
+    """ERGO_NQ = serve tree root; ERGO_NHOT = level-4 slots per layer; ERGO_SPARE = extra slots (swap headroom);
+    ERGO_HOT = float | static; ERGO_PRED = ema (count EMA, half-life ERGO_EMA_HL blocks, hysteresis ERGO_HM);
+    ERGO_PRIOR = json {L: [256 routing counts]} for the initial / static set."""
+
+    def __init__(s):
+        s.lay = {}; s.dev = None; s.pool = None; s.X = None; s.started = False
+        s.mode = os.environ.get("ERGO_HOT", "float"); s.nhot = int(os.environ.get("ERGO_NHOT", "70"))
+        s.hl = float(os.environ.get("ERGO_EMA_HL", "4")); s.hm = float(os.environ.get("ERGO_HM", "0.5"))
+        s.tok = 0.0; s.nblk = 0; s.swaps = 0; s.hit = np.zeros(3)
+
+    def add_layer(s, L, rank, dev):
+        with torch.device("cpu"):
+            if not s.lay:
+                stack_limit(); s.dev = torch.device(dev); s.rank = rank
+                nslot = s.nhot * NL + int(os.environ.get("ERGO_SPARE", "64"))
+                s.pool = SlotPool(nslot, s.dev)
+                s.cnt = torch.zeros(NL, NE, dtype=torch.float32, device=s.dev)
+                s.W = Work(s.dev)
+                s.pfx = dict(Wa=None, Wd=None)
+                log.info("ergo NQ rank %d: %d level-4 slots (%.1f GiB), %d per layer", rank, nslot, nslot * SLOT_B / 2**30, s.nhot)
+            t = time.time()
+            ly = Layer(os.environ["ERGO_NQ"], L, rank, dev)
+            ly.MB = Mailbox(ly); ly.slot = {}
+            s.lay[L] = ly
+            log.info("ergo NQ L%d rank %d: level 2 resident in %.1fs", L, rank, time.time() - t)
+            if len(s.lay) == NL:
+                s.start()
+
+    def prior(s):
+        p = os.environ.get("ERGO_PRIOR", os.environ["ERGO_NQ"] + "/serving/prior.json")
+        if os.path.exists(p):
+            d = json.load(open(p)); return np.array([d[str(L)] for L in range(L0, L0 + NL)], np.float64)
+        log.warning("ergo NQ: no prior %s, initial hot set = experts 0..%d", p, s.nhot - 1)
+        return np.tile(np.arange(NE, 0, -1, dtype=np.float64), (NL, 1))
+
+    def start(s):
+        pr = s.prior(); s.pr = torch.tensor(pr / pr.sum(1, keepdims=True), dtype=torch.float32)
+        top = np.argsort(-pr, 1)[:, :s.nhot]
+        s.hot = np.zeros((NL, NE), bool); s.hot[np.arange(NL)[:, None], top] = True
+        s.ema = torch.zeros(NL, NE)
+        s.X = Streamer(s)
+        t = time.time()
+        s.X.run([(L0 + l, int(e)) for l in range(NL) for e in np.nonzero(s.hot[l])[0]], [])
+        torch.cuda.synchronize(s.dev)
+        log.info("ergo NQ rank %d: initial hot set (%s, %d/layer) at level 4 in %.1fs (%.1f GB read)", s.rank, s.mode,
+                 s.nhot, time.time() - t, s.X.stats["bytes"] / 1e9)
+
+    # ---- predictor (host side, after every engine step; identical on every rank: same routing everywhere) ----
+    def on_step(s, ntok, nreq, prefill):
+        if s.X is None:
+            return
+        if prefill:                                 # forward recorded the prompt tail's routing counts as one block
+            s._end(s.cnt.clone(), dec=False); s.cnt.zero_(); s.tok = 0.0; return
+        s.tok += ntok / max(nreq, 1)
+        if s.tok >= BLOCK:
+            c = s.cnt * (BLOCK / (s.tok * max(nreq, 1))); s.cnt.zero_(); s.tok = 0.0
+            s._end(c)
+
+    def _end(s, cnt, dec=True):
+        c = cnt.cpu()
+        if dec:
+            cn = c.numpy(); applied = np.zeros((NL, NE), bool)
+            for l in range(NL):
+                ly = s.lay[L0 + l]; applied[l, list(ly.slot)] = True
+            s.hit += [cn.sum(), (cn * applied).sum(), (cn * s.hot).sum()]
+            s.nblk += 1
+            if s.nblk % 50 == 0 and s.hit[0]:
+                st = s.X.stats
+                log.info("ergo hot %% of activated (decode): resident %.1f predicted %.1f | %d blk %d swaps | io %.1f GB %.0fs read",
+                         100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"])
+        if s.mode != "float":
+            return
+        a = 0.5 ** (1.0 / s.hl)
+        s.ema = a * s.ema + (1 - a) * c
+        sc = (s.ema + 1e-4 * s.pr) * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
+        hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
+        ups = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(hot & ~s.hot))]
+        downs = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(~hot & s.hot))]
+        s.hot = hot
+        if ups or downs:
+            s.X.submit(ups, downs); s.swaps += len(ups)
+
+    def stats(s):
+        return dict(hit=s.hit.tolist(), swaps=s.swaps, nblk=s.nblk, io=dict(s.X.stats) if s.X else None)
+
+
+RT = Runtime()
+
+
+def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
+    """x bf16 [T, H], shared bf16 [T, H] (this rank's partial, pre-norm) -> [2, T, H] fp32: routed (finalized, values
+    bf16-exact) and the all-reduced shared expert output (pre-norm)."""
+    from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
+    from vllm.models.ergo.model import ergo_route
+    from vllm.models.ergo.ops import expert_rmsnorm_weighted_sum
+    import types
+    T = x.shape[0]; ly = RT.lay[L]; dev = x.device
+    logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
+    w, ids = ergo_route(logits, router_bias, top_k, scale)
+    ids = ids.long()
+    ly.MB.apply()
+    if T <= 2 * BMAX:
+        RT.cnt[L - L0].index_add_(0, ids.reshape(-1), torch.ones(ids.numel(), device=dev))
+    elif not torch.cuda.is_current_stream_capturing():
+        tail = ids[-min(T, 256):].reshape(-1)       # prompt tail = the seed block of the decode predictor
+        RT.cnt[L - L0].zero_(); RT.cnt[L - L0].index_add_(0, tail, torch.full((tail.numel(),), BLOCK / min(T, 256), device=dev))
+    if T <= BMAX:
+        buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev)
+        decode(ly.table, RT.W, x.half(), ids, out=buf[:TOPK * T])
+        buf[TOPK * T:].copy_(shared)
+    else:
+        buf = torch.empty((TOPK + 1) * T, H, dtype=torch.bfloat16, device=dev)
+        if RT.pfx["Wa"] is None:
+            G = int(os.environ.get("ERGO_PF_G", "16"))
+            RT.pfx["Wa"] = torch.empty(G, I, H, dtype=torch.float16, device=dev)
+            RT.pfx["Wd"] = torch.empty(G, H, I, dtype=torch.float16, device=dev)
+        lv = ly.table[:, 0].cpu().numpy()
+        prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], out=buf[:TOPK * T], G=RT.pfx["Wa"].shape[0])
+        buf[TOPK * T:].copy_(shared)
+    buf = tensor_model_parallel_all_reduce(buf)
+    res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
+    routed = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+    u = types.SimpleNamespace(gemm2_permuted=buf[:TOPK * T],
+                              expanded_idx_to_permuted_idx=torch.arange(TOPK * T, dtype=torch.int32, device=dev).view(T, TOPK),
+                              topk_ids=ids, expert_weights=w)
+    expert_rmsnorm_weighted_sum(u, norm_scale, None, eps, routed)
+    res[0].copy_(routed); res[1].copy_(buf[TOPK * T:])
+    return res
+
+
+def hook_worker():
+    """Worker.execute_model -> RT.on_step after each step; graph warmup gate for the streamer thread"""
+    from vllm.v1.worker import gpu_worker as GW
+    W = GW.Worker
+    if getattr(W, "_ergonq", False):
+        return
+    ex0 = W.execute_model
+
+    def execute_model(self, so, *a, **k):
+        n = int(getattr(so, "total_num_scheduled_tokens", 0) or 0)
+        if n and not RT.started and not _WARM[0]:
+            RT.started = True; RT.cnt.zero_(); RT.tok = 0.0
+        r = ex0(self, so, *a, **k)
+        try:
+            if n:
+                ns = dict(getattr(so, "num_scheduled_tokens", {}) or {})
+                nreq = len(ns) or 1
+                RT.on_step(n, nreq, prefill=max(ns.values() or [1]) > 2 * BMAX)
+        except Exception:
+            log.exception("ergo predictor step failed")
+        return r
+    W.execute_model = execute_model; W._ergonq = True
+    wu0 = W.compile_or_warm_up_model
+
+    def compile_or_warm_up_model(self, *a, **k):
+        _WARM[0] = True
+        while RT.X is not None and not RT.X.idle():
+            time.sleep(0.01)
+        try:
+            return wu0(self, *a, **k)
+        finally:
+            _WARM[0] = False
+    W.compile_or_warm_up_model = compile_or_warm_up_model
