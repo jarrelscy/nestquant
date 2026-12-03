@@ -16,6 +16,8 @@ Level per expert: 4 if hot (base + P4 resident), else 2 (P4 not loaded at all).
 """
 import os, sys, time, types
 
+import numpy as np
+
 import torch
 
 import nqe                                                   # noqa: F401  (env, sys.path, nq15 patterns, TP4 unit order)
@@ -76,71 +78,188 @@ def _had(n, dev):
     return Qm.get_hadamard_dt(n, torch.device(dev), torch.float, 1 / math.sqrt(n))
 
 
-class NQExpert:
-    """kernel planes of one expert (up, down) on `dev`, level 2 or 4; scales and lr in fp32 for the dense rebuild."""
+ALIGN = 256
 
-    def __init__(self, art, level, dev):
-        self.level = level
+
+class PinnedPool:
+    """Pinned host memory for the RAM tier: 1 GiB slabs (power of two: no caching-allocator round-up), bump-allocated."""
+
+    SLAB = 1 << 30
+
+    def __init__(self, max_bytes):
+        self.max_bytes, self.slabs, self.off = int(max_bytes), [], self.SLAB
+
+    def alloc(self, n):
+        n = (n + ALIGN - 1) // ALIGN * ALIGN
+        assert n <= self.SLAB
+        if self.off + n > self.SLAB:
+            assert (len(self.slabs) + 1) * self.SLAB <= self.max_bytes + self.SLAB, "RAM tier over budget"
+            self.slabs.append(torch.empty(self.SLAB, dtype=torch.uint8, pin_memory=True))
+            self.off = 0
+        t = self.slabs[-1][self.off:self.off + n]
+        self.off += n
+        return t
+
+    def nbytes(self):
+        return len(self.slabs) * self.SLAB
+
+
+class Stage:
+    """Per-GPU staging for RAM-tier residuals: two buffers of `slots` blobs (alternating by use), one copy stream.
+    A buffer is refilled only after the compute stream has finished with its previous contents (event)."""
+
+    def __init__(self, dev, blob_bytes, slots):
+        self.dev, self.slots, self.bb = torch.device(dev), slots, blob_bytes
+        self.buf = [torch.empty(max(slots, 1), blob_bytes, dtype=torch.uint8, device=self.dev) for _ in range(2)]
+        self.free = [None, None]
+        self.cs = torch.cuda.Stream(device=self.dev)
+        self.k = 0
+
+    def acquire(self):
+        b = self.k % 2
+        self.k += 1
+        if self.free[b] is not None:
+            self.cs.wait_event(self.free[b])
+        return b, self.buf[b]
+
+    def release(self, b):
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(self.dev))
+        self.free[b] = ev
+
+    def nbytes(self):
+        return 2 * self.buf[0].numel()
+
+
+class NQExpert:
+    """Kernel planes of one expert on `dev`. Base (level 2: base planes, sign variants, level-2 and level-4 scales,
+    low-rank V / U2) always resident; the level-4 residual (P4 records, d4 block words, U4 padded to rank 4, fp32) is
+    one blob of fixed layout: tier "gpu" = resident on the GPU, "ram" = pinned host (staged per step when routed),
+    "l2" = not kept (always level 2)."""
+
+    def __init__(self, art, dev, tier="l2", pool=None):
+        self.tier = tier
         self.p = {}
+        parts, self.layout, off = [], {}, 0
         for pn in nqe.PROJ:
             pr, _ = NLD.repack(art[pn], dev)
             for k in ("p4w", "bw"):
                 if hasattr(pr, k):
                     delattr(pr, k)
-            if level == 2:
-                pr.p4 = pr.d4 = None                         # level 2: residual planes not resident
             P = art[pn]
-            pl = D.SCALE_PLANE[level]
-            pr.suh = P[pl]["suh"].to(dev)                  # dtype as stored (the reference multiplies in place)
-            pr.svh = P[pl]["svh"].to(dev)
+            pr.sc = {lv: (P[D.SCALE_PLANE[lv]]["suh"].to(dev), P[D.SCALE_PLANE[lv]]["svh"].to(dev)) for lv in (2, 4)}
+            n, k = P["meta"]["n"], P["meta"]["k"]
             lr = P["base"].get("lr")
-            pr.lrV = pr.lrU2 = pr.lrU4 = None
+            pr.lrV = pr.lrU2 = None
+            U4 = torch.zeros(4, n, dtype=torch.float32, device=dev)
             if lr is not None:
                 pr.lrV, pr.lrU2 = lr["V"].to(dev, torch.float32), lr["U2"].to(dev, torch.float32)
-                if level == 4:
-                    pr.lrU4 = P["p4"]["lr"]["U4"].to(dev, torch.float32)
+                U4[:pr.lrV.shape[0]] = P["p4"]["lr"]["U4"].to(dev, torch.float32)
+            for name, t in ((f"{pn}.p4", pr.p4), (f"{pn}.d4", pr.d4), (f"{pn}.U4", U4)):
+                bt = t.contiguous().view(torch.uint8).reshape(-1)
+                self.layout[name] = (off, bt.numel(), t.dtype, tuple(t.shape))
+                parts.append((off, bt))
+                off = (off + bt.numel() + ALIGN - 1) // ALIGN * ALIGN
+            pr.p4 = pr.d4 = None
             self.p[pn] = pr
+        self.blob_bytes = off
+        self.blob = None
+        if tier != "l2":
+            blob = torch.zeros(off, dtype=torch.uint8, device=dev)
+            for o, bt in parts:
+                blob[o:o + bt.numel()] = bt
+            if tier == "gpu":
+                self.blob = blob
+            else:
+                self.blob = pool.alloc(off)[:off]
+                self.blob.copy_(blob)
+        del parts
 
-    def entry(self):
+    def view(self, blob, name):
+        o, nb, dt, shp = self.layout[name]
+        return blob[o:o + nb].view(dt).view(shp)
+
+    def entry(self, blob=None):
+        """table row: level 4 with residual pointers into `blob` (device), else level 2."""
         e = torch.zeros(20, dtype=torch.int64)
-        e[0] = self.level
-        for off, pr in ((1, self.p["up"]), (5, self.p["down"])):
+        e[0] = 2 if blob is None else 4
+        for off, pn in ((1, "up"), (5, "down")):
+            pr = self.p[pn]
             e[off] = pr.base.data_ptr()
-            e[off + 1] = 0 if pr.p4 is None else pr.p4.data_ptr()
-            e[off + 2] = 0 if pr.d4 is None else pr.d4.data_ptr()
-            e[off + 3] = 0
+            if blob is not None:
+                e[off + 1] = blob.data_ptr() + self.layout[f"{pn}.p4"][0]
+                e[off + 2] = blob.data_ptr() + self.layout[f"{pn}.d4"][0]
         e[10], e[11] = self.p["up"].rk, self.p["down"].rk
         e[12], e[13] = self.p["up"].var.data_ptr(), self.p["down"].var.data_ptr()
         e[19] = int(self.p["up"].bk) | int(self.p["down"].bk) << 8
         return e
 
-    def nbytes(self):
+    def nbytes(self, part="base"):
+        if part == "res":
+            return self.blob_bytes
         n = 0
         for pr in self.p.values():
-            for t in (pr.base, pr.p4, pr.d4, pr.var, pr.suh, pr.svh, pr.lrV, pr.lrU2, pr.lrU4):
+            for t in (pr.base, pr.var, pr.lrV, pr.lrU2) + pr.sc[2] + pr.sc[4]:
                 if t is not None:
                     n += t.numel() * t.element_size()
         return n
 
 
 class NQLayer:
-    """The routed experts of layer L (a subset `experts`) resident on `dev` as kernel planes; hot experts at level 4."""
+    """Routed experts of layer L owned by one GPU. tiers: {E: "gpu" | "ram" | "l2"} (default all "l2"; `hot` = legacy
+    list forced to "gpu"). Router-exact level 4: before the layer's experts run, prepare(active) stages the routed
+    RAM-tier residuals (copy stream) and uploads the table, so every routed expert with a resident or staged
+    residual decodes at level 4 and the rest at level 2."""
 
-    def __init__(self, root, L, experts=range(256), hot=(), dev="cuda", parts=None):
+    def __init__(self, root, L, experts=range(256), hot=(), dev="cuda", parts=None, tiers=None, pool=None, stage=None):
         self.L, self.dev = L, torch.device(dev)
         man, parts = parts if parts is not None else load_parts(root, L)
-        hot = set(int(e) for e in hot)
+        tiers = dict(tiers or {})
+        for e in hot:
+            tiers[int(e)] = "gpu"
         self.ex = {}
         for E in experts:
-            self.ex[int(E)] = NQExpert(expert_art(man, parts, int(E)), 4 if int(E) in hot else 2, self.dev)
-        self.table = torch.zeros(256, 20, dtype=torch.int64)
+            self.ex[int(E)] = NQExpert(expert_art(man, parts, int(E)), self.dev, tiers.get(int(E), "l2"), pool)
+        self.stage = stage
+        self.base_tbl = torch.zeros(256, 20, dtype=torch.int64)
+        self.lv0 = np.full(256, 2, np.int64)
+        self.u40 = {}
         for E, x in self.ex.items():
-            self.table[E] = x.entry()
-        self.table = self.table.to(self.dev)
+            self.base_tbl[E] = x.entry(x.blob if x.tier == "gpu" else None)
+            if x.tier == "gpu":
+                self.lv0[E] = 4
+                self.u40[E] = (x.view(x.blob, "up.U4"), x.view(x.blob, "down.U4"))
+        self.ring = [self.base_tbl.clone().pin_memory() for _ in range(2)]
+        self.rk = 0
+        self.table = self.base_tbl.to(self.dev)
+        self.lv, self.u4 = self.lv0.copy(), dict(self.u40)
         self.Hm = _had(128, self.dev)
 
-    def nbytes(self):
-        return sum(x.nbytes() for x in self.ex.values())
+    def nbytes(self, part="base"):
+        return sum(x.nbytes("base" if part == "base" else "res") for x in self.ex.values() if part == "base" or x.tier == part)
+
+    def prepare(self, active):
+        """active: routed experts of this step. -> (staged RAM-tier experts, copy event or None, stage buffer id)."""
+        ram = [E for E in active if self.ex[E].tier == "ram"]
+        th = self.ring[self.rk % 2]; self.rk += 1
+        th.copy_(self.base_tbl)
+        self.lv, self.u4 = self.lv0.copy(), dict(self.u40)
+        ev = b = None
+        if ram:
+            st = self.stage
+            assert len(ram) <= st.slots, (len(ram), st.slots)
+            b, buf = st.acquire()
+            with torch.cuda.stream(st.cs):
+                for j, E in enumerate(ram):
+                    buf[j, :self.ex[E].blob_bytes].copy_(self.ex[E].blob, non_blocking=True)
+                ev = torch.cuda.Event(); ev.record(st.cs)
+            for j, E in enumerate(ram):
+                x = self.ex[E]
+                th[E] = x.entry(buf[j])
+                self.lv[E] = 4
+                self.u4[E] = (x.view(buf[j], "up.U4"), x.view(buf[j], "down.U4"))
+        self.table.copy_(th, non_blocking=True)
+        return ram, ev, b
 
     def rotated(self, experts, Wa=None, Wd=None):
         """-> Qup [G, I, H], Qdn [G, H, I] fp16 (rotated domain, bit-exact nqdec)."""
@@ -153,16 +272,19 @@ class NQLayer:
         return Wa[:G], Wd[:G]
 
     def _stack(self, group, pn):
-        """per-group fp32 scale vectors + rank-4-padded low-rank factors (zeros add nothing)."""
+        """per-group fp32 scale vectors (of each expert's current level) + rank-4-padded low-rank factors."""
         prs = [self.ex[E].p[pn] for E in group]
-        su = torch.stack([p.suh.float() for p in prs]); sv = torch.stack([p.svh.float() for p in prs])
+        lvs = [int(self.lv[E]) for E in group]
+        su = torch.stack([p.sc[lv][0].float() for p, lv in zip(prs, lvs)])
+        sv = torch.stack([p.sc[lv][1].float() for p, lv in zip(prs, lvs)])
         n, k = sv.shape[1], su.shape[1]
         V = torch.zeros(len(group), 4, k, device=self.dev); U = torch.zeros(len(group), 4, n, device=self.dev)
-        for j, p in enumerate(prs):
+        j4 = 0 if pn == "up" else 1
+        for j, (E, p, lv) in enumerate(zip(group, prs, lvs)):
             if p.lrV is not None:
                 r = p.lrV.shape[0]
                 V[j, :r] = p.lrV
-                U[j, :r] = p.lrU2 if p.lrU4 is None else p.lrU2 + p.lrU4
+                U[j, :r] = p.lrU2 + self.u4[E][j4][:r] if lv == 4 else p.lrU2
         return su, sv, V, U
 
     def _proj(self, x, Q, su, sv, V, U):
@@ -188,19 +310,22 @@ class NQLayer:
         return self._proj(a.float(), Qd, su, sv, V, U).to(torch.bfloat16)
 
     def dense_from_q(self, E, Q, pn):
-        """Q [out, in] fp16 (rotated) -> W [out, in] bf16; same ops/roundings as nq_decode.dense_from_rotated (on Q^T:
-        fp32 Hadamard over in -> fp16, *= suh, fp32 Hadamard over out -> fp16, *= svh) + apply_ocol's U2^T V (+ U4^T V)."""
+        """Q [out, in] fp16 (rotated) -> W [out, in] bf16 at the expert's current level; same ops/roundings as
+        nq_decode.dense_from_rotated (fp32 Hadamards -> fp16, in-place scales) + apply_ocol's U2^T V (+ U4^T V)."""
         pr = self.ex[E].p[pn]
+        lv = int(self.lv[E])
+        suh, svh = pr.sc[lv]
         n, k = Q.shape
         w = (Q.float().view(n, k // 128, 128) @ self.Hm).view(n, k).half()
-        w *= pr.suh.unsqueeze(0)
+        w *= suh.unsqueeze(0)
         w = (self.Hm @ w.float().view(n // 128, 128, k)).view(n, k).half()
-        w *= pr.svh.unsqueeze(1)
+        w *= svh.unsqueeze(1)
         W = w.float()
         if pr.lrV is not None:
+            r = pr.lrV.shape[0]
             W = W + pr.lrU2.T @ pr.lrV
-            if pr.lrU4 is not None:
-                W = W + pr.lrU4.T @ pr.lrV
+            if lv == 4:
+                W = W + self.u4[E][0 if pn == "up" else 1][:r].T @ pr.lrV
         return W.to(torch.bfloat16)
 
     def dense(self, experts, G=8):
@@ -262,10 +387,49 @@ if __name__ == "__main__":
         yd = torch.stack(yd)
         print(f"L{lv} activation-side mlp vs dense-bf16 mlp: rel {float((ya - yd).norm() / yd.norm()):.2e}, "
               f"per-row cos min {float(torch.nn.functional.cosine_similarity(ya, yd, dim=-1).min()):.6f}", flush=True)
+    # tiers: the same experts resident on the GPU vs served from the pinned RAM tier vs l2-only, after prepare()
+    pool = PinnedPool(2 << 30)
+    A = NQLayer(a.root, a.layer, es, dev=dev, parts=(man, parts), tiers={E: "gpu" for E in es})
+    st = Stage(dev, A.ex[es[0]].blob_bytes, len(es))
+    Bl = NQLayer(a.root, a.layer, es, dev=dev, parts=(man, parts), tiers={E: "ram" for E in es}, pool=pool, stage=st)
+    C = NQLayer(a.root, a.layer, es, dev=dev, parts=(man, parts), tiers={E: "l2" for E in es}, stage=st)
+    xs = torch.randn(len(es), 16, H_, device=dev, generator=g).to(torch.bfloat16)
+    res = {}
+    for name, lay in (("gpu", A), ("ram", Bl), ("l2", C)):
+        for rep in range(2):                                   # twice: both stage buffers
+            ram, ev, b = lay.prepare(es)
+            if ev is not None:
+                torch.cuda.current_stream().wait_event(ev)
+            Qa, Qd = lay.rotated(es)
+            y = lay.mlp(es, xs)
+            if b is not None:
+                lay.stage.release(b)
+            res[(name, rep)] = (Qa.clone(), Qd.clone(), y.clone())
+    eq = lambda u, v: all(torch.equal(x, y) for x, y in zip(res[u], res[v]))
+    art0 = expert_art(man, parts, es[0])
+    rl = nqe.nq15.ring_levels(art0["up"], dev); m = art0["up"]["meta"]
+    q4 = torch.equal(D.to_matrix(rl["Q4"], rl["order"], m["tk"], m["tn"], m["k"], m["n"], dev).T.contiguous().half(), res[("ram", 1)][0][0])
+    q2 = torch.equal(D.to_matrix(rl["Q2"], rl["order"], m["tk"], m["tn"], m["k"], m["n"], dev).T.contiguous().half(), res[("l2", 0)][0][0])
+    print(f"TIERS: ram-tier (staged) == gpu-tier: Q and mlp output bit-identical {eq(('ram', 0), ('gpu', 0)) and eq(('ram', 1), ('gpu', 0))}; "
+          f"ram Q == reference Q4 {q4}; l2 Q == reference Q2 {q2}; l2 != gpu {not eq(('l2', 0), ('gpu', 0))}; "
+          f"lv after prepare ram {Bl.lv[es].tolist()} l2 {C.lv[es].tolist()}", flush=True)
+    print(f"blob (L4 residual) {A.ex[es[0]].blob_bytes / 2**20:.2f} MiB/expert, base {A.ex[es[0]].nbytes() / 2**20:.2f} MiB/expert", flush=True)
+    # staging copy bandwidth (pinned -> GPU, copy stream)
+    big = NQLayer(a.root, a.layer, range(24), dev=dev, parts=(man, parts), tiers={E: "ram" for E in range(24)}, pool=pool,
+                  stage=Stage(dev, A.ex[es[0]].blob_bytes, 24))
+    for rep in range(3):
+        torch.cuda.synchronize(); t0 = time.time()
+        ram, ev, b = big.prepare(list(range(24)))
+        ev.synchronize(); dt = time.time() - t0
+        big.stage.release(b)
+    print(f"staging 24 residuals {24 * big.ex[0].blob_bytes / 2**20:.0f} MiB in {dt * 1e3:.1f} ms = "
+          f"{24 * big.ex[0].blob_bytes / dt / 1e9:.1f} GB/s", flush=True)
+    del A, Bl, C, big, pool
     # speed: repack (load), pf_decode, activation-side mlp, dense rebuild; 64 experts, groups of 8
     for lv in (2, 4):
         torch.cuda.synchronize(); tl = time.time()
         lay = NQLayer(a.root, a.layer, range(64), hot=range(64) if lv == 4 else (), dev=dev, parts=(man, parts))
+        lay.prepare([])
         torch.cuda.synchronize(); t0 = time.time()
         for G in range(0, 64, 8):
             Qa, Qd = lay.rotated(list(range(G, G + 8)))
@@ -279,5 +443,5 @@ if __name__ == "__main__":
         torch.cuda.synchronize(); t3 = time.time()
         print(f"L{lv}: repack {1e3 * (t0 - tl) / 64:.0f} ms/expert; pf_decode {1e3 * (t1 - t0) / 64:.2f} ms/expert; "
               f"decode+mlp (4 rows) {1e3 * (t2 - t1) / 64:.2f} ms/expert; decode+dense bf16 {1e3 * (t3 - t2) / 64:.2f} ms/expert; "
-              f"resident {lay.nbytes() / 64 / 2**20:.1f} MiB/expert; peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB",
+              f"resident {(lay.nbytes() + lay.nbytes('gpu')) / 64 / 2**20:.1f} MiB/expert; peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB",
               flush=True)

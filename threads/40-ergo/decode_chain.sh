@@ -10,13 +10,20 @@
 #   C3  no enc_layer.py / fin_layer.py process on the host, and no GPU compute app whose command line is one of them
 #   C4  every GPU 0-3 has <= 4 GiB used (the root hai-ml cxr server holds ~1.8 GiB on GPU 1; anything bigger = someone
 #       else's job: wait, never kill)
-#   C5  host MemAvailable >= 100 GB at start
+#   C5  host MemAvailable >= 215 GB at start (pinned RAM tier = MemAvailable - 115 GB, capped at 130 GB: >= 100 GB
+#       pinned, and >= 90 GB stays available after the load transients). Fallback: once C1-C4 have held for 30 min,
+#       MemAvailable >= 190 GB is accepted (pinned >= 75 GB; logged), so other jobs' RAM cannot park the GPUs forever.
 # Steps (stop at the first failure; RAM guard: MemAvailable < 90 GB on 2 polls 15 s apart -> TERM the step, chain stops):
-#   1  ergo_decode.py run, NQ, 4 GPUs, maxctx 8192, auto batch (cap 128, 8 GiB headroom), target 1.5M decoded tokens,
-#      in-process preflight after >= 10 min / 3000 sampled tokens: >= 15 tok/s, mean logp >= -2.0, distinct 4-grams >= 0.5
-#      (exit 3 = preflight failed -> stop). Resumable: rerunning the chain skips finished prompts.
+#   1  ergo_decode.py run, NQ, 4 GPUs, maxctx 8192, batch 32, ROUTER-EXACT L4: every routed expert whose L4 residual is
+#      resident decodes at L4 (GPU tier: top train-share residuals that fit next to base planes + KV + 6 GiB headroom;
+#      pinned RAM tier: the next ones, staged per layer per step on a copy stream), the rest at L2. Target 1.5M decoded
+#      tokens; NQ top-64 log-probs saved per decoded token; per-step per-layer L4 share in RUN/l4frac.f32.
+#      In-process preflight after >= 10 min / 3000 sampled tokens: >= 8 tok/s, mean logp >= -2.0, distinct 4-grams >= 0.5,
+#      L4 share of routed >= 0.70 (exit 3 = preflight failed -> stop). Resumable: rerunning skips finished prompts.
 #   2  tf_export.py -> TF corpus (8192-token windows)
-#   3  cap_fwd.py --routing-only, 4 ranks (one per GPU) -> native ids / p / rho per layer
+#   3  cap_fwd.py --routing-only --gen-top, 4 ranks (one per GPU) -> native ids / p / rho per layer + native top-64
+#      log-probs on the decoded positions
+#   4  kl_report.py -> RUN/kl_report.json: KL(native || NQ) on decoded positions, overall / split / category / source
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 PY=/data/Jarrel/nqenv/bin/python
@@ -29,6 +36,7 @@ TARGET=${TARGET:-1500000}
 ts() { date -u +%FT%TZ; }
 avail_gb() { awk '/MemAvailable/ {printf "%d", $2 / 1e6}' /proc/meminfo; }
 
+OK14_SINCE=""
 check() {
     local ok=0 r
     r=$($PY - "$OUT" <<'EOF'
@@ -73,7 +81,15 @@ EOF
     for l in $used; do [ "${l#*,}" -gt 4096 ] && busy="$busy GPU${l%,*}=${l#*,}MiB"; done
     echo "C4 GPU memory used: $(echo $used | tr '\n' ' ') -> ${busy:+busy:}${busy:-ok}"; [ -z "$busy" ] || ok=1
     local av; av=$(avail_gb)
-    echo "C5 host MemAvailable ${av} GB (need >= 100)"; [ "$av" -ge 100 ] || ok=1
+    local need=215
+    if [ $ok -eq 0 ]; then
+        [ -z "$OK14_SINCE" ] && OK14_SINCE=$(date +%s)
+        [ $(( $(date +%s) - OK14_SINCE )) -ge 1800 ] && need=190
+    else
+        OK14_SINCE=""
+    fi
+    echo "C5 host MemAvailable ${av} GB (need >= $need$([ $need -eq 190 ] && echo ', fallback after C1-C4 held 30 min'))"
+    [ "$av" -ge $need ] || ok=1
     return $ok
 }
 
@@ -123,11 +139,11 @@ if [ "$GEN" -ge "$TARGET" ]; then
     echo "$(ts) STEP 1 skipped: $GEN decoded tokens already >= target $TARGET"
 else
 echo "$(ts) STEP 1 decode -> $RUN (log $RUN/decode.log; $GEN decoded tokens before)"
-guarded "CUDA_VISIBLE_DEVICES=0,1,2,3 $PY ergo_decode.py run --mode nq --gpus 0,1,2,3 --layers 0-63 --batch -128 \
-    --maxctx 8192 --max-new 7680 --target-gen $TARGET --group 8 --preflight-s 600 --preflight-min-gen 3000 \
-    --report-s 300 --out $RUN >> $RUN/decode.log 2>&1"
+guarded "CUDA_VISIBLE_DEVICES=0,1,2,3 $PY ergo_decode.py run --mode nq --gpus 0,1,2,3 --layers 0-63 --batch 32 \
+    --maxctx 8192 --max-new 7680 --target-gen $TARGET --group 8 --ram-tier-gb -1 --headroom 6 --preflight-s 600 \
+    --preflight-min-gen 3000 --preflight-min-tps 8 --preflight-min-l4 0.70 --report-s 300 --out $RUN >> $RUN/decode.log 2>&1"
 rc=$?
-grep -E "PREFLIGHT|auto batch|finished" "$RUN/decode.log" | tail -5
+grep -E "PREFLIGHT|tier plan|finished" "$RUN/decode.log" | tail -5
 fi
 if [ $rc -ne 0 ]; then
     [ $rc -eq 3 ] && echo "$(ts) STEP 1 PREFLIGHT FAILED (see $RUN/preflight.json, preflight_samples.txt): chain stops" \
@@ -141,11 +157,13 @@ guarded "$PY tf_export.py --runs $RUN --out $TF --seq 8192 >> $RUN/tf_export.log
 cat "$TF/summary.json"
 
 echo "$(ts) STEP 3 native routing labels (cap_fwd --routing-only, 4 ranks) -> $TFCAP"
-guarded "CUDA_VISIBLE_DEVICES=0 $PY cap_fwd.py --rank 0 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --chunk 2 >> $TFCAP/r0.log 2>&1" \
-        "CUDA_VISIBLE_DEVICES=1 $PY cap_fwd.py --rank 1 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --chunk 2 >> $TFCAP/r1.log 2>&1" \
-        "CUDA_VISIBLE_DEVICES=2 $PY cap_fwd.py --rank 2 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --chunk 2 >> $TFCAP/r2.log 2>&1" \
-        "CUDA_VISIBLE_DEVICES=3 $PY cap_fwd.py --rank 3 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --chunk 2 >> $TFCAP/r3.log 2>&1"
+guarded "CUDA_VISIBLE_DEVICES=0 $PY cap_fwd.py --rank 0 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --gen-top --chunk 2 >> $TFCAP/r0.log 2>&1" \
+        "CUDA_VISIBLE_DEVICES=1 $PY cap_fwd.py --rank 1 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --gen-top --chunk 2 >> $TFCAP/r1.log 2>&1" \
+        "CUDA_VISIBLE_DEVICES=2 $PY cap_fwd.py --rank 2 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --gen-top --chunk 2 >> $TFCAP/r2.log 2>&1" \
+        "CUDA_VISIBLE_DEVICES=3 $PY cap_fwd.py --rank 3 --nrank 4 --corpus $TF --out $TFCAP --seq 8192 --routing-only --gen-top --chunk 2 >> $TFCAP/r3.log 2>&1"
 rc=$?
 tail -n 2 $TFCAP/r*.log
 [ $rc -eq 0 ] || { echo "$(ts) STEP 3 exit $rc (cap_fwd resumes from its checkpoints on rerun)"; exit $rc; }
+echo "$(ts) STEP 4 KL(native || NQ) on decoded positions -> $RUN/kl_report.json"
+$PY kl_report.py --tf $TF --cap $TFCAP --out $RUN/kl_report.json || echo "$(ts) STEP 4 kl_report failed (labels are done)"
 echo "$(ts) DECODE_CHAIN_DONE"
