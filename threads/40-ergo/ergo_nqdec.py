@@ -155,6 +155,7 @@ class NQExpert:
             if lr is not None:
                 pr.lrV, pr.lrU2 = lr["V"].to(dev, torch.float32), lr["U2"].to(dev, torch.float32)
                 U4[:pr.lrV.shape[0]] = P["p4"]["lr"]["U4"].to(dev, torch.float32)
+            pr.lrU4p = U4                                  # padded rank-4 U4, always resident (small; used by the fast path)
             for name, t in ((f"{pn}.p4", pr.p4), (f"{pn}.d4", pr.d4), (f"{pn}.U4", U4)):
                 bt = t.contiguous().view(torch.uint8).reshape(-1)
                 self.layout[name] = (off, bt.numel(), t.dtype, tuple(t.shape))
@@ -229,37 +230,69 @@ class NQLayer:
             if x.tier == "gpu":
                 self.lv0[E] = 4
                 self.u40[E] = (x.view(x.blob, "up.U4"), x.view(x.blob, "down.U4"))
-        self.ring = [self.base_tbl.clone().pin_memory() for _ in range(2)]
+        self.ring = [self.base_tbl.clone().pin_memory() for _ in range(8)]
         self.rk = 0
         self.table = self.base_tbl.to(self.dev)
         self.lv, self.u4 = self.lv0.copy(), dict(self.u40)
         self.Hm = _had(128, self.dev)
+        # stacked per-layer tensors (local index li = position in sorted(experts)) for the fast path: one gather per
+        # group instead of per-expert python work
+        self.loc = sorted(self.ex)
+        self.li = np.full(256, -1, np.int64); self.li[self.loc] = np.arange(len(self.loc))
+        self.tier4 = np.zeros(256, bool)
+        for E, x in self.ex.items():
+            self.tier4[E] = x.tier in ("gpu", "ram")
+        self.st = {}
+        for pn in nqe.PROJ:
+            prs = [self.ex[E].p[pn] for E in self.loc]
+            n, k = prs[0].sc[2][1].numel(), prs[0].sc[2][0].numel()
+            V = torch.zeros(len(prs), 4, k, device=self.dev); U2 = torch.zeros(len(prs), 4, n, device=self.dev)
+            for j, p_ in enumerate(prs):
+                if p_.lrV is not None:
+                    r = p_.lrV.shape[0]; V[j, :r] = p_.lrV; U2[j, :r] = p_.lrU2
+            self.st[pn] = dict(su2=torch.stack([p_.sc[2][0] for p_ in prs]), sv2=torch.stack([p_.sc[2][1] for p_ in prs]),
+                               su4=torch.stack([p_.sc[4][0] for p_ in prs]), sv4=torch.stack([p_.sc[4][1] for p_ in prs]),
+                               V=V, U2=U2, U4=torch.stack([p_.lrU4p for p_ in prs]))
+            for p_ in prs:                                  # the stacked copies replace the per-expert ones
+                p_.lrU4p = None
 
     def nbytes(self, part="base"):
         return sum(x.nbytes("base" if part == "base" else "res") for x in self.ex.values() if part == "base" or x.tier == part)
 
     def prepare(self, active):
-        """active: routed experts of this step. -> (staged RAM-tier experts, copy event or None, stage buffer id)."""
+        """active: routed experts of this step. Resets the table to the base state, then stages the first round of
+        routed RAM-tier experts. -> (rounds: list of RAM-tier expert lists, one per staging round). Round 0 is staged
+        here; call stage(rounds[k]) before running round k >= 1 (after releasing the previous round's buffer)."""
         ram = [E for E in active if self.ex[E].tier == "ram"]
-        th = self.ring[self.rk % 2]; self.rk += 1
-        th.copy_(self.base_tbl)
         self.lv, self.u4 = self.lv0.copy(), dict(self.u40)
-        ev = b = None
-        if ram:
-            st = self.stage
-            assert len(ram) <= st.slots, (len(ram), st.slots)
-            b, buf = st.acquire()
-            with torch.cuda.stream(st.cs):
-                for j, E in enumerate(ram):
-                    buf[j, :self.ex[E].blob_bytes].copy_(self.ex[E].blob, non_blocking=True)
-                ev = torch.cuda.Event(); ev.record(st.cs)
-            for j, E in enumerate(ram):
-                x = self.ex[E]
-                th[E] = x.entry(buf[j])
-                self.lv[E] = 4
-                self.u4[E] = (x.view(buf[j], "up.U4"), x.view(buf[j], "down.U4"))
+        self._th = self.base_tbl.clone()
+        S = max(1, self.stage.slots) if self.stage is not None else 1
+        rounds = [ram[i:i + S] for i in range(0, len(ram), S)]
+        if not rounds:
+            self._upload()
+        return rounds
+
+    def _upload(self):
+        th = self.ring[self.rk % len(self.ring)]; self.rk += 1
+        th.copy_(self._th)
         self.table.copy_(th, non_blocking=True)
-        return ram, ev, b
+
+    def stage_round(self, ram):
+        """copy one round of RAM-tier residuals into a staging buffer (copy stream), point their table rows at it,
+        upload the table (compute stream). -> (copy event, buffer id)."""
+        st = self.stage
+        b, buf = st.acquire()
+        with torch.cuda.stream(st.cs):
+            for j, E in enumerate(ram):
+                buf[j, :self.ex[E].blob_bytes].copy_(self.ex[E].blob, non_blocking=True)
+            ev = torch.cuda.Event(); ev.record(st.cs)
+        for j, E in enumerate(ram):
+            x = self.ex[E]
+            self._th[E] = x.entry(buf[j])
+            self.lv[E] = 4
+            self.u4[E] = (x.view(buf[j], "up.U4"), x.view(buf[j], "down.U4"))
+        self._upload()
+        return ev, b
 
     def rotated(self, experts, Wa=None, Wd=None):
         """-> Qup [G, I, H], Qdn [G, H, I] fp16 (rotated domain, bit-exact nqdec)."""
@@ -284,7 +317,7 @@ class NQLayer:
             if p.lrV is not None:
                 r = p.lrV.shape[0]
                 V[j, :r] = p.lrV
-                U[j, :r] = p.lrU2 + self.u4[E][j4][:r] if lv == 4 else p.lrU2
+                U[j, :r] = p.lrU2 + self.st[pn]["U4"][self.li[E], :r] if lv == 4 else p.lrU2
         return su, sv, V, U
 
     def _proj(self, x, Q, su, sv, V, U):
@@ -300,9 +333,42 @@ class NQLayer:
         y = (y.view(g, r, n // 128, 128) @ self.Hm).view(g, r, n) * sv[:, None, :]
         return y + torch.bmm(torch.bmm(x, V.transpose(1, 2)), U)
 
+    def fast_args(self, group):
+        """host -> device index tensors of a group: (global ids int32, local idx int64, level-4 flag fp32)."""
+        lv4 = np.asarray([float(self.lv[E] == 4) for E in group], np.float32)
+        return (torch.as_tensor(group, dtype=torch.int32).to(self.dev), torch.as_tensor(self.li[group]).to(self.dev),
+                torch.from_numpy(lv4).to(self.dev))
+
+    def _stack_fast(self, li, lv4, pn):
+        t = self.st[pn]
+        m = lv4[:, None] > 0
+        su = torch.where(m, t["su4"][li], t["su2"][li]).float()
+        sv = torch.where(m, t["sv4"][li], t["sv2"][li]).float()
+        return su, sv, t["V"][li], t["U2"][li] + lv4[:, None, None] * t["U4"][li]
+
+    def mlp_fast(self, e32, li, lv4, xs):
+        """xs [g, r, H] bf16 -> y [g, r, H] bf16 (pre-norm); e32/li/lv4 device tensors (see fast_args)."""
+        P = getattr(self, "prof", None)
+        G = e32.numel()
+        e0 = P.ev(self.dev) if P else None
+        Qa = torch.empty(G, I_, H_, dtype=torch.float16, device=self.dev)
+        Qd = torch.empty(G, H_, I_, dtype=torch.float16, device=self.dev)
+        ext().pf_decode(self.table, e32, Qa, Qd, H_, I_, 1)
+        if P:
+            P.add("decode_kernel", e0, P.ev(self.dev))
+        su, sv, V, U = self._stack_fast(li, lv4, "up")
+        u = self._proj(xs.float(), Qa, su, sv, V, U).to(torch.bfloat16)
+        a = torch.relu(u).square()
+        su, sv, V, U = self._stack_fast(li, lv4, "down")
+        return self._proj(a.float(), Qd, su, sv, V, U).to(torch.bfloat16)
+
     def mlp(self, group, xs):
         """xs [g, r, H] bf16 (rows routed to group[j], zero-padded) -> y = down(relu(up x)^2) [g, r, H] bf16 (pre-norm)."""
+        P = getattr(self, "prof", None)
+        e0 = P.ev(self.dev) if P else None
         Qa, Qd = self.rotated(group)
+        if P:
+            P.add("decode_kernel", e0, P.ev(self.dev))
         su, sv, V, U = self._stack(group, "up")
         u = self._proj(xs.float(), Qa, su, sv, V, U).to(torch.bfloat16)
         a = torch.relu(u).square()                                          # bf16, as ergo_model.expert_fwd
@@ -325,7 +391,7 @@ class NQLayer:
             r = pr.lrV.shape[0]
             W = W + pr.lrU2.T @ pr.lrV
             if lv == 4:
-                W = W + self.u4[E][0 if pn == "up" else 1][:r].T @ pr.lrV
+                W = W + self.st[pn]["U4"][self.li[E], :r].T @ pr.lrV
         return W.to(torch.bfloat16)
 
     def dense(self, experts, G=8):
@@ -395,13 +461,19 @@ if __name__ == "__main__":
     C = NQLayer(a.root, a.layer, es, dev=dev, parts=(man, parts), tiers={E: "l2" for E in es}, stage=st)
     xs = torch.randn(len(es), 16, H_, device=dev, generator=g).to(torch.bfloat16)
     res = {}
+    fast_eq = []
     for name, lay in (("gpu", A), ("ram", Bl), ("l2", C)):
         for rep in range(2):                                   # twice: both stage buffers
-            ram, ev, b = lay.prepare(es)
-            if ev is not None:
+            rounds = lay.prepare(es)
+            ev = b = None
+            if rounds:
+                assert len(rounds) == 1
+                ev, b = lay.stage_round(rounds[0])
                 torch.cuda.current_stream().wait_event(ev)
             Qa, Qd = lay.rotated(es)
             y = lay.mlp(es, xs)
+            yf = lay.mlp_fast(*lay.fast_args(es), xs)
+            fast_eq.append(torch.equal(y, yf))
             if b is not None:
                 lay.stage.release(b)
             res[(name, rep)] = (Qa.clone(), Qd.clone(), y.clone())
@@ -413,13 +485,15 @@ if __name__ == "__main__":
     print(f"TIERS: ram-tier (staged) == gpu-tier: Q and mlp output bit-identical {eq(('ram', 0), ('gpu', 0)) and eq(('ram', 1), ('gpu', 0))}; "
           f"ram Q == reference Q4 {q4}; l2 Q == reference Q2 {q2}; l2 != gpu {not eq(('l2', 0), ('gpu', 0))}; "
           f"lv after prepare ram {Bl.lv[es].tolist()} l2 {C.lv[es].tolist()}", flush=True)
+    print(f"fast path (stacked gathers) == per-expert path, bit-identical: {all(fast_eq)} ({len(fast_eq)} cases)", flush=True)
     print(f"blob (L4 residual) {A.ex[es[0]].blob_bytes / 2**20:.2f} MiB/expert, base {A.ex[es[0]].nbytes() / 2**20:.2f} MiB/expert", flush=True)
     # staging copy bandwidth (pinned -> GPU, copy stream)
     big = NQLayer(a.root, a.layer, range(24), dev=dev, parts=(man, parts), tiers={E: "ram" for E in range(24)}, pool=pool,
                   stage=Stage(dev, A.ex[es[0]].blob_bytes, 24))
     for rep in range(3):
         torch.cuda.synchronize(); t0 = time.time()
-        ram, ev, b = big.prepare(list(range(24)))
+        rounds = big.prepare(list(range(24)))
+        ev, b = big.stage_round(rounds[0])
         ev.synchronize(); dt = time.time() - t0
         big.stage.release(b)
     print(f"staging 24 residuals {24 * big.ex[0].blob_bytes / 2**20:.0f} MiB in {dt * 1e3:.1f} ms = "
