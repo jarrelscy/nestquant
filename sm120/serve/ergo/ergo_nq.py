@@ -495,6 +495,11 @@ class Runtime:
                 s.cnt = torch.zeros(NL, NE, dtype=torch.float32, device=s.dev)
                 s.W = Work(s.dev)
                 s.pfx = dict(Wa=None, Wd=None)
+                s.lmpf = None; s.lmpf_min = int(os.environ.get("ERGO_LMPF_MIN", "2048"))
+                if os.environ.get("ERGO_LMPF", "1") == "1":
+                    s.lmpf = LMPF(s, int(os.environ.get("ERGO_LMPF_RING", str(NE - s.nhot))))
+                    log.info("ergo NQ rank %d: layer-major prefill ring 2 x %d slots (%.1f GiB), >= %d tokens", rank,
+                             s.lmpf.n, 2 * s.lmpf.n * SLOT_B / 2**30, s.lmpf_min)
                 log.info("ergo NQ rank %d: %d level-4 slots (%.1f GiB), %d per layer", rank, nslot, nslot * SLOT_B / 2**30, s.nhot)
             t = time.time()
             ly = Layer(os.environ["ERGO_NQ"], L, rank, dev)
@@ -528,7 +533,12 @@ class Runtime:
         if s.X is None:
             return
         if prefill:                                 # forward recorded the prompt tail's routing counts as one block
-            s._end(s.cnt.clone(), dec=False); s.cnt.zero_(); s.tok = 0.0; return
+            s._end(s.cnt.clone(), dec=False); s.cnt.zero_(); s.tok = 0.0
+            if s.lmpf is not None and s.lmpf.stats["routes"]:
+                st = s.lmpf.stats
+                log.info("ergo LMPF: %d visits, level-4 share of prefill routes %.3f, %.1f GB read, ring wait %.1fs, %d sync",
+                         st["visits"], st["routes4"] / st["routes"], st["bytes"] / 1e9, st["wait"], st["sync"])
+            return
         s.tok += ntok / max(nreq, 1)
         if s.tok >= BLOCK:
             c = s.cnt * (BLOCK / (s.tok * max(nreq, 1))); s.cnt.zero_(); s.tok = 0.0
@@ -599,8 +609,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             y = tensor_model_parallel_all_reduce(y.to(torch.bfloat16)).float()
             nrm = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[idf[ri]]).to(torch.bfloat16)
             acc.index_add_(0, ri // TOPK, nrm.float() * wf[ri, None])
-        tab, lv = lmpf_table(L, ly, ids, lv)
+        tab, lv, h = lmpf_table(L, ly, ids, lv)
         prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
+        if h is not None:
+            RT.lmpf.release(h)
         res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
         res[0].copy_(acc.to(torch.bfloat16)); res[1].copy_(tensor_model_parallel_all_reduce(shared))
         return res
@@ -615,9 +627,84 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     return res
 
 
+class LMPF:
+    """Layer-major prefill: prefill chunks of >= ERGO_LMPF_MIN tokens run every MoE layer with (up to the ring size) all
+    non-hot experts at level 4. A forward pass over a big chunk is already layer-major over its tokens, so with a large
+    --max-num-batched-tokens the window = the chunk. Two ring halves of ERGO_LMPF_RING slots each: while layer L runs
+    from half L%2, a loader thread streams layer L+1's non-hot residuals (by routing prior) into the other half
+    (after the compute stream has finished with it). Layer L's table is a copy of the live table with the ring rows."""
+
+    def __init__(s, rt, n):
+        s.rt, s.n, dev = rt, n, rt.dev
+        s.buf = torch.empty(2, n, SLOT_B, dtype=torch.uint8, device=dev)
+        s.st = torch.cuda.Stream(dev)
+        s.hb = [torch.empty(RAW_B, dtype=torch.uint8).pin_memory() for _ in range(16)]
+        s.gb = [torch.empty(RAW_B, dtype=torch.uint8, device=dev) for _ in range(16)]
+        s.io = ThreadPoolExecutor(int(os.environ.get("ERGO_IO_THREADS", "16")))
+        s.half = [None, None]                       # (L, [experts], done event) per half
+        s.free_ev = [None, None]                    # compute-stream event after the half's last use
+        s.fut = [None, None]
+        s.th = ThreadPoolExecutor(1)
+        s.stats = dict(visits=0, sync=0, bytes=0, routes=0, routes4=0, wait=0.0)
+
+    def pick(s, L):
+        hot = s.rt.hot[L - L0]
+        pr = s.rt.pr[L - L0].numpy()
+        cand = [int(e) for e in np.argsort(-pr) if not hot[e]]
+        return cand[:s.n]
+
+    def _load(s, h, L, ex):
+        torch.cuda.set_device(s.rt.dev)
+        if s.free_ev[h] is not None:
+            s.free_ev[h].synchronize()
+        ly = s.rt.lay[L]; nb = len(s.hb)
+        for b0 in range(0, len(ex), nb):
+            grp = ex[b0:b0 + nb]
+            s.st.synchronize()
+            list(s.io.map(lambda a: ly.read_raw(a[1], s.hb[a[0]].numpy()), list(enumerate(grp))))
+            with torch.cuda.stream(s.st):
+                for k, e in enumerate(grp):
+                    s.gb[k].copy_(s.hb[k], non_blocking=True)
+                    Layer.fill_slot(s.gb[k], s.buf[h, b0 + k], ly.inv)
+        ev = torch.cuda.Event(); ev.record(s.st)
+        s.stats["bytes"] += len(ex) * RAW_B
+        return ev
+
+    def issue(s, L):
+        h = L % 2
+        ex = s.pick(L)
+        s.half[h] = (L, ex, None)
+        s.fut[h] = s.th.submit(s._load, h, L, ex)
+
+    def table(s, L, ly, ids, lv):
+        h = L % 2
+        t = time.time()
+        if s.half[h] is None or s.half[h][0] != L:
+            s.stats["sync"] += 1; s.issue(L)
+        ev = s.fut[h].result()
+        s.stats["wait"] += time.time() - t
+        torch.cuda.current_stream().wait_event(ev)
+        _, ex, _ = s.half[h]
+        tab = ly.table.clone(); lv = lv.copy()
+        if ex:
+            rows = torch.cat([ly.rows(4, s.buf[h, j].data_ptr(), e) for j, e in enumerate(ex)]).to(tab.device)
+            tab[torch.tensor(ex, device=tab.device)] = rows; lv[ex] = 4
+        nxt = L + 1 if L < L0 + NL - 1 else L0
+        s.issue(nxt)                                 # into the other half, after its last use (free_ev)
+        c = torch.bincount(ids.reshape(-1), minlength=NE).cpu().numpy()
+        s.stats["visits"] += 1; s.stats["routes"] += int(c.sum()); s.stats["routes4"] += int(c[lv == 4].sum())
+        return tab, lv, h
+
+    def release(s, h):
+        ev = torch.cuda.Event(); ev.record(torch.cuda.current_stream()); s.free_ev[h] = ev
+
+
 def lmpf_table(L, ly, ids, lv):
-    """layer-major prefill hook (filled in by the LMPF ring); default: the live table"""
-    return ly.table, lv
+    """layer-major prefill hook: (table, levels, ring half or None)"""
+    lm = RT.lmpf
+    if lm is None or ids.shape[0] < RT.lmpf_min:
+        return ly.table, lv, None
+    return lm.table(L, ly, ids, lv)
 
 
 def hook_worker():
