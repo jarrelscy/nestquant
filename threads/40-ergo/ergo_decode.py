@@ -57,9 +57,16 @@ class Home:
         self.L, self.dev = L, dev
         self.lay = M.Layer(src, L, dev, experts=False)
         self.glob = M.is_global(L)
-        n = maxctx if self.glob else WIN
-        self.K = torch.zeros(B, NKV, n, HD, dtype=bf16, device=dev)
-        self.V = torch.zeros(B, NKV, n, HD, dtype=bf16, device=dev)
+        self.n = maxctx if self.glob else WIN
+        if B:
+            self.alloc(B)
+
+    def slot_bytes(self):
+        return 2 * NKV * self.n * HD * 2
+
+    def alloc(self, B):
+        self.K = torch.zeros(B, NKV, self.n, HD, dtype=bf16, device=self.dev)
+        self.V = torch.zeros(B, NKV, self.n, HD, dtype=bf16, device=self.dev)
 
     def kv_bytes(self):
         return 2 * self.K.numel() * 2
@@ -275,7 +282,7 @@ class Prefetch:
 class Experts:
     """owner GPU of every (layer, expert) + per-(layer, GPU) providers."""
 
-    def __init__(self, src, layers, devs, mode, hot, G=4, nq_root=NQ_ROOT, native_budget_gib=None, log_every=True):
+    def __init__(self, src, layers, devs, mode, hot, G=4, nq_root=NQ_ROOT, native_budget_gib=None, share=None):
         self.devs, self.G, self.mode = devs, G, mode
         self.prov = {}                                            # (L, gi) -> provider
         self.owner = {}
@@ -292,11 +299,14 @@ class Experts:
                 log(f"L{L}: NQ layer not finalized -> native experts")
             self.kind[L] = "nq" if nq_ok else "native"
             own = np.zeros(256, np.int64)
-            if nq_ok:                                             # balance hot experts: hot first, round-robin
+            if nq_ok:                    # hot and cold experts each split by GPU share (free memory), largest deficit first
                 hs = list(hot.get(L, []))
-                order = hs + [e for e in range(256) if e not in set(hs)]
-                for i, e in enumerate(order):
-                    own[e] = i % ng
+                w = np.asarray(share if share is not None else [1.0] * ng, np.float64); w = w / w.sum()
+                for grp in (hs, [e for e in range(256) if e not in set(hs)]):
+                    cnt_ = np.zeros(ng)
+                    for i, e in enumerate(grp):
+                        g_ = int(np.argmax(w * (i + 1) - cnt_))
+                        own[e] = g_; cnt_[g_] += 1
             else:
                 own[:] = np.arange(256) * ng // 256
             self.owner[L] = own
@@ -394,16 +404,39 @@ class Model:
         ng = len(devs)
         self.home = {L: devs[min(ng - 1, L * ng // 64)] for L in layers}
         t0 = time.time()
-        self.H = {L: Home(self.src, L, self.home[L], B, maxctx) for L in layers}
-        log(f"non-expert weights + KV for {len(layers)} layers ({time.time() - t0:.0f}s); KV "
-            f"{sum(h.kv_bytes() for h in self.H.values()) / 2**30:.1f} GiB (B {B}, maxctx {maxctx})")
+        self.H = {L: Home(self.src, L, self.home[L], 0, maxctx) for L in layers}
+        log(f"non-expert weights for {len(layers)} layers ({time.time() - t0:.0f}s)")
         self.hot = hot_sets(hot_H) if mode == "nq" else {}
-        self.E = Experts(self.src, layers, devs, mode, self.hot, G=G, nq_root=nq_root, native_budget_gib=native_budget_gib)
         self.emb = self.src.mmap("tok_embeddings.weight")
         last = self.home[layers[-1]]
         self.norm = self.src.get("norm.weight").to(last, f32)
         self.head = self.src.get("output.weight").to(last)
         self.last = last
+        torch.cuda.empty_cache()
+        free = np.asarray([torch.cuda.mem_get_info(d)[0] for d in devs], np.float64)
+        # NQ planes ~4.3 GiB per layer (198 x 12.2 MiB at L2 + 58 x 33.7 MiB at L4): split them so every GPU keeps the
+        # same free memory afterwards (= the KV budget), i.e. share_g = free_g - (sum(free) - planes) / n
+        n_nq = sum(1 for L in layers if L and mode == "nq" and os.path.exists(f"{nq_root}/layers/L{L}/manifest.json"))
+        rest = (free.sum() - 4.3 * 2**30 * n_nq) / len(devs)
+        share = np.maximum(free - rest, 0.05 * free.max()) if n_nq else free
+        log(f"free before experts {[round(float(f) / 2**30, 1) for f in free]} GiB -> expert shares {np.round(share / share.sum(), 3).tolist()}")
+        self.E = Experts(self.src, layers, devs, mode, self.hot, G=G, nq_root=nq_root, native_budget_gib=native_budget_gib,
+                         share=share)
+        if B <= 0:                     # auto: largest batch whose KV fits next to the weights, -B = cap, keep headroom
+            torch.cuda.empty_cache()
+            cap = -B or 128
+            per = {d: sum(h.slot_bytes() for h in self.H.values() if h.dev == d) for d in devs}
+            fit = []
+            for d in devs:
+                free, _ = torch.cuda.mem_get_info(d)
+                fit.append(int((free - self.headroom_gib * 2**30) // max(per[d], 1)))
+            B = max(1, min(cap, min(fit)))
+            log(f"auto batch {B} (fits per GPU {fit}, cap {cap}, headroom {self.headroom_gib} GiB, "
+                f"KV/slot/GPU {[round(per[d] / 2**20) for d in devs]} MiB)")
+        for h in self.H.values():
+            h.alloc(B)
+        log(f"KV {sum(h.slot_bytes() for h in self.H.values()) * B / 2**30:.1f} GiB (B {B}, maxctx {maxctx}); "
+            f"GPU free {[round(torch.cuda.mem_get_info(d)[0] / 2**30, 1) for d in devs]} GiB")
         self.B, self.maxctx = B, maxctx
         self.moe_layers = [L for L in layers if L != 0]
 
@@ -451,6 +484,7 @@ class Model:
         return lg, ids_c, p_c
 
     timing = False
+    headroom_gib = 6.0
 
 
 def sample(lg, gen, temp=1.0, top_p=0.99):
@@ -480,6 +514,45 @@ class Slot:
         self.t0 = time.time()
 
 
+def preflight(a, model, slots, hist, devs, t_start):
+    """Speed / memory / coherence gate on the first minutes of the real run (in process: no second 40-min load).
+    Coherence: mean log-prob of the sampled tokens (garbage text from a broken model sits near -5) and the share of
+    distinct 4-grams in each slot's generated tokens (loops collapse it); a text sample is written for a human."""
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(f"{a.tok}/tokenizer.json")
+    now = time.time()
+    t1, n1 = hist[-1]
+    old = [h for h in hist if h[0] <= t1 - 120] or hist[:1]
+    t0, n0 = old[-1]
+    tps = (n1 - n0) / max(t1 - t0, 1e-9)
+    lps, d4s, samples = [], [], []
+    for s_ in slots:
+        if s_ is None or len(s_.logp) < 32:
+            continue
+        lps += s_.logp
+        g = s_.toks[s_.n_prompt:]
+        grams = [tuple(g[i:i + 4]) for i in range(len(g) - 3)]
+        d4s.append(len(set(grams)) / max(len(grams), 1))
+        if len(samples) < 4:
+            samples.append(f"===== {s_.rec['id']} ({len(g)} generated, mean logp {np.mean(s_.logp):.3f})\n"
+                           + tok.decode(g, skip_special_tokens=False)[-1500:])
+    mem = [round(torch.cuda.max_memory_allocated(d) / 2**30, 1) for d in devs]
+    tot = [round(torch.cuda.get_device_properties(d).total_memory / 2**30, 1) for d in devs]
+    host = int(open("/proc/meminfo").read().split("MemAvailable:")[1].split()[0]) / 2**20
+    r = dict(t=time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()), elapsed_s=round(now - t_start), tok_per_s_last2min=round(tps, 2),
+             sampled=n1, n_slots_scored=len(d4s), mean_logp=float(np.mean(lps)) if lps else None,
+             distinct4_mean=float(np.mean(d4s)) if d4s else None, gpu_peak_gib=mem, gpu_total_gib=tot,
+             host_avail_gb=round(host * 1.073741824, 1), batch=model.B,
+             thresholds=dict(min_tps=a.preflight_min_tps, min_logp=a.preflight_min_logp, min_distinct4=a.preflight_min_d4))
+    ok = (tps >= a.preflight_min_tps and r["mean_logp"] is not None and r["mean_logp"] >= a.preflight_min_logp
+          and r["distinct4_mean"] >= a.preflight_min_d4)
+    r["pass"] = bool(ok)
+    json.dump(r, open(f"{a.out}/preflight.json", "w"), indent=1)
+    open(f"{a.out}/preflight_samples.txt", "w").write("\n\n".join(samples))
+    log(f"PREFLIGHT {'PASS' if ok else 'FAIL'}: {json.dumps(r)}")
+    return ok
+
+
 def run(a):
     NQLayerExperts.dense = a.nq_dense
     devs = [torch.device(f"cuda:{i}") for i in range(len(a.gpus.split(",")))] if a.gpus else [torch.device("cuda:0")]
@@ -500,18 +573,25 @@ def run(a):
     todo = [qi for qi in todo if recs[qi]["n_tok"] <= maxp]
     log(f"{len(todo)} prompts to decode ({len(done)} done before)")
     model = Model(layers, devs, a.mode, a.batch, a.maxctx, G=a.group, hot_H=a.hot, native_budget_gib=a.native_vram_gib)
-    gen = torch.Generator(device=model.last); gen.manual_seed(a.seed)
-    slots = [None] * a.batch
+    B = model.B
+    gen = torch.Generator(device=model.last); gen.manual_seed(a.seed + len(done))
+    slots = [None] * B
     nseq = len(done)
+    gen_done = 0
+    if done:
+        gen_done = sum(json.loads(l)["n_gen"] for l in open(f"{a.out}/meta.jsonl"))
     meta_f = open(f"{a.out}/meta.jsonl", "a")
     stats = dict(steps=0, dec_tok=0, pf_tok=0, t=0.0)
     t_start = time.time(); t_rep = t_start
+    hist = []                                                   # (time, sampled tokens so far)
+    pre_done = not a.preflight_s
     while True:
-        for i in range(a.batch):
-            if slots[i] is None and todo:
+        inflight = sum(len(x.toks) - x.n_prompt for x in slots if x is not None)
+        for i in range(B):
+            if slots[i] is None and todo and not (a.target_gen and gen_done + inflight >= a.target_gen):
                 qi = todo.pop(0)
                 slots[i] = Slot(qi, recs[qi])
-        act = [i for i in range(a.batch) if slots[i] is not None]
+        act = [i for i in range(B) if slots[i] is not None]
         if not act:
             break
         dsl = [i for i in act if slots[i].cached >= slots[i].n_prompt]
@@ -528,10 +608,10 @@ def run(a):
             if s.cached + c == s.n_prompt:
                 want.append(row + c - 1); want_slot.append(i)
             row += c; budget -= c
-        la = np.zeros(a.batch, np.int64)
+        la = np.zeros(B, np.int64)
         for i in dsl:
             la[i] = slots[i].cached + 1
-        plan = Plan(dsl, [slots[i].cached for i in dsl], chunks, la, a.batch)
+        plan = Plan(dsl, [slots[i].cached for i in dsl], chunks, la, B)
         t0 = time.time()
         lg, ids, p = model.forward(toks, plan, want)
         tk, lp = sample(lg, gen, a.temp, a.top_p) if lg is not None else (None, None)
@@ -568,11 +648,21 @@ def run(a):
                                              mode=a.mode, mean_logp=float(np.mean(s.logp)))) + "\n")
                 meta_f.flush()
                 nseq += 1
+                gen_done += ngen
                 slots[i] = None
+        hist.append((time.time(), stats["dec_tok"]))
+        ready = (stats["dec_tok"] >= a.preflight_min_gen
+                 and sum(1 for x in slots if x is not None and len(x.logp) >= 32) >= min(4, B))
+        if not pre_done and time.time() - t_start > a.preflight_s and (ready or time.time() - t_start > 3 * a.preflight_s):
+            pre_done = True
+            if not preflight(a, model, slots, hist, devs, t_start):
+                log("PREFLIGHT FAILED: stopping (in-flight sequences dropped, finished ones kept)")
+                meta_f.close()
+                sys.exit(3)
         if time.time() - t_rep > a.report_s or not any(slots):
             el = time.time() - t_start
-            log(f"step {stats['steps']}: {len(dsl)} decode + {plan.R - len(dsl)} prefill rows, {dt:.2f}s; total "
-                f"{stats['dec_tok']} sampled ({stats['dec_tok'] / el:.2f} tok/s), {stats['pf_tok']} prefilled, {nseq} seqs done, "
+            log(f"step {stats['steps']}: {len(dsl)} decode + {plan.R - len(dsl)} prefill rows, {dt:.2f}s; run total "
+                f"{gen_done} decoded in finished seqs (target {a.target_gen}); this session {stats['dec_tok']} sampled ({stats['dec_tok'] / el:.2f} tok/s), {stats['pf_tok']} prefilled, {nseq} seqs done, "
                 f"{len(todo)} queued; gpu mem {[round(torch.cuda.max_memory_allocated(d) / 2**30, 1) for d in devs]} GiB")
             t_rep = time.time()
         if a.max_steps and stats["steps"] >= a.max_steps:
@@ -724,6 +814,13 @@ def main():
     ap.add_argument("--split", default="all", choices=["all", "train", "holdout"])
     ap.add_argument("--max-prompts", type=int, default=0)
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--target-gen", type=int, default=0, help="stop admitting prompts once decoded tokens reach this")
+    ap.add_argument("--preflight-s", type=float, default=0, help="speed/memory/coherence gate after this many seconds")
+    ap.add_argument("--preflight-min-gen", type=int, default=3000)
+    ap.add_argument("--preflight-min-tps", type=float, default=15.0)
+    ap.add_argument("--preflight-min-logp", type=float, default=-2.0)
+    ap.add_argument("--preflight-min-d4", type=float, default=0.5)
+    ap.add_argument("--tok", default="/data/Jarrel/ergo-nq/tok")
     ap.add_argument("--report-s", type=float, default=60)
     ap.add_argument("--out", default="/data/Jarrel/ergo-nq/decode/runs/test")
     ap.add_argument("--check-decode", type=int, default=24)
