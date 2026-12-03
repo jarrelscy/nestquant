@@ -1054,7 +1054,7 @@ __global__ void __launch_bounds__(256) nq_pf_decode(const int64_t* table, const 
     const int nm = MODE == 0 ? nm_gu : nm_dn, rc = (int)ent[10 + MODE];
     const unsigned BKM = ((MODE == 0 ? NQ_BK_GU : NQ_BK_DN) & NQ_BK_CODES) | 1;
     const int bk = (int)(ent[19] >> (8 * MODE)) & 0xFF, bkm = bk < 16 && ((BKM >> bk) & 1) ? bk : 0;
-#if NQ_BK_CODES & 2
+#if NQ_BK_CODES & 34
 #define UD(LVv, RCv) do { if (bkm == 1) UD1(LVv, (RCv) | 16); else if (bkm == 5) UD1(LVv, (RCv) | 80); else UD1(LVv, RCv); } while (0)
 #else
 #define UD(LVv, RCv) UD1(LVv, RCv)

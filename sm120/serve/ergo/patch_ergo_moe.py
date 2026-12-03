@@ -197,5 +197,6 @@ rep("""    a.cnt_h = (int*)cnt_h.data_ptr();
                 && hmax.numel() >= (int64_t)x.size(0) * sel.size(1) && cnt_all.scalar_type() == at::kInt, "Ergo h32 [S*I] f32, hmax [S] i32, cnt_all i32");
 """)
 rep("out.numel() >= (int64_t)a.B * a.H, \"workspace too small\"", "out.numel() >= (int64_t)S * a.H, \"workspace too small (out = [B*topk, H])\"")
+s = s.replace("#if NQ_BK_CODES & 2\n#define UD(", "#if NQ_BK_CODES & 34\n#define UD(")   # pf_decode: base code 5 too
 open(SRC, "w").write(s)
 print("patched", SRC)
