@@ -80,6 +80,8 @@ def main():
     ap.add_argument("--limit-windows", type=int, default=0, help="debug: only the first N windows of this rank")
     ap.add_argument("--seq", type=int, default=2048, help="window length of the corpus (decode traces: 8192)")
     ap.add_argument("--routing-only", action="store_true", help="write ids/p/rho only (no x / hval rows)")
+    ap.add_argument("--gen-top", action="store_true", help="after L63: native top-64 log-probs at every position whose "
+                    "next token is model-decoded (corpus gen.npy); final/r{r}.gen_top.{row.i64,idx.i32,lp.f32}")
     a = ap.parse_args()
     global SEQ
     SEQ = a.seq
@@ -181,8 +183,35 @@ def main():
             os.replace(ck + ".h.tmp", ck + ".h")
             json.dump(dict(layer=L, T=T), open(ck + ".json.tmp", "w")); os.replace(ck + ".json.tmp", ck + ".json")
             log(f"checkpoint after L{L}", r)
+    if a.gen_top:                            # (smoke tests: truncated model, final norm + head after --last)
+        gen_top(src, H, wins, seg_t, a.corpus, a.out, r)
     if a.last == 63 and nval:
         final(src, H, tok_t, seg_t, nfit, nval, a.out, r)
+
+
+@torch.no_grad()
+def gen_top(src, H, wins, seg_t, corpus, out, r, topk=64):
+    """Native next-token top-64 log-probs at positions t (window-local) with gen[w, t+1] == 1 in the same segment."""
+    gen = np.load(f"{corpus}/gen.npy", mmap_mode="r")
+    norm = src.get("norm.weight").float().cuda()
+    head = src.get("output.weight").cuda()
+    rows, idx, lps = [], [], []
+    for i, w in enumerate(wins):
+        g = torch.from_numpy(np.ascontiguousarray(gen[w])).cuda().bool()
+        t = torch.arange(SEQ - 1, device=g.device)
+        ok = g[1:] & (seg_t[i, :-1] == seg_t[i, 1:]) & (seg_t[i, :-1] >= 0)
+        tt = t[ok]
+        for c in range(0, len(tt), 512):
+            tc = tt[c:c + 512]
+            hn = M.rms_norm(H[i, tc], norm).to(torch.bfloat16)
+            lp = torch.log_softmax(torch.mm(hn, head.T, out_dtype=torch.float32), -1)
+            v, ix = lp.topk(topk, -1)
+            rows.append((int(w) * SEQ + tc).cpu()); idx.append(ix.int().cpu()); lps.append(v.cpu())
+    cat = lambda x, dt: (torch.cat(x).numpy() if x else np.zeros((0,) if dt == np.int64 else (0, topk), dt))
+    cat(rows, np.int64).astype(np.int64).tofile(f"{out}/final/r{r}.gen_top.row.i64")
+    cat(idx, np.int32).astype(np.int32).tofile(f"{out}/final/r{r}.gen_top.idx.i32")
+    cat(lps, np.float32).astype(np.float32).tofile(f"{out}/final/r{r}.gen_top.lp.f32")
+    log(f"gen_top: {sum(len(x) for x in rows)} decoded positions", r)
 
 
 @torch.no_grad()
