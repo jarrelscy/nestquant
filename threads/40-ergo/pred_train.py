@@ -93,8 +93,13 @@ class Net(nn.Module):
         return self.out(self.tf(h))[..., 0]
 
 
+SWAP_CAP = 0      # > 0: at most this many swaps per layer per refresh (serving: 3 slots per layer kept for swaps in flight)
+
+
 def replay_sets(S, chain, pos, prior, H, hm):
-    """resident set serving each block [nb, 256] (sync: set picked at end of block b serves b+1)."""
+    """resident set serving each block [nb, 256] (sync: set picked at end of block b serves b+1). With SWAP_CAP, a
+    refresh swaps in at most SWAP_CAP experts: the best non-residents replace the worst residents (scores with the
+    hysteresis bonus) pairwise while they score higher."""
     nb = S.shape[0]; dev = S.device
     static = torch.zeros(NE, dtype=torch.bool, device=dev); static[torch.topk(prior, H).indices] = True
     R = torch.zeros(nb, NE, dtype=torch.bool, device=dev); R[pos == 0] = static
@@ -109,7 +114,16 @@ def replay_sets(S, chain, pos, prior, H, hm):
         if not len(ix):
             continue
         sc = S[ix] * torch.where(R[ix], 1.0 + hm, 1.0)
-        newR = torch.zeros_like(R[ix]); newR.scatter_(1, torch.topk(sc, H, dim=1).indices, True)
+        if SWAP_CAP:
+            Ri = R[ix]
+            ci, cidx = torch.topk(torch.where(Ri, torch.full_like(sc, -1e30), sc), SWAP_CAP, dim=1)   # best outside
+            wo, widx = torch.topk(torch.where(Ri, -sc, torch.full_like(sc, -1e30)), SWAP_CAP, dim=1)  # worst inside
+            ok_ = ci > -wo
+            newR = Ri.clone()
+            rr = torch.arange(len(ix), device=dev)[:, None].expand_as(cidx)
+            newR[rr[ok_], cidx[ok_]] = True; newR[rr[ok_], widx[ok_]] = False
+        else:
+            newR = torch.zeros_like(R[ix]); newR.scatter_(1, torch.topk(sc, H, dim=1).indices, True)
         swaps += int((newR & ~R[ix]).sum()); nref += len(ix)
         R[nxt] = newR
     return R, swaps / max(nref, 1)
@@ -180,7 +194,8 @@ def fit(a, table):
     dev = "cuda"
     torch.manual_seed(0)
     data = []; t0 = time.time()
-    for L in range(L0, L0 + NL):
+    lo, hi = map(int, a.layers.split("-")); LL = list(range(lo, hi + 1))
+    for L in LL:
         d = load_layer(L, dev, table, a.target)
         X, y, y4 = features(d)
         keep = (d["split"] == 0) & ~torch.isnan(y[:, 0])
@@ -202,20 +217,20 @@ def fit(a, table):
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             for j, x in enumerate(data):
                 for i in range(0, x[2].shape[0], 4096):
-                    s = net(x[2][i:i + 4096], torch.full((min(4096, x[2].shape[0] - i),), L0 + j, device=dev, dtype=torch.long)).float()
+                    s = net(x[2][i:i + 4096], torch.full((min(4096, x[2].shape[0] - i),), LL[j], device=dev, dtype=torch.long)).float()
                     tot += float(loss_fn(s, x[3][i:i + 4096]) * s.shape[0]); n += s.shape[0]
         net.train(); return tot / n
     ntr = [x[0].shape[0] for x in data]
     best = 1e9
     for step in range(a.steps):
-        Ls = torch.randint(0, NL, (a.bs,))
+        Ls = torch.randint(0, len(LL), (a.bs,))
         X = torch.empty(a.bs, NE, K, dtype=torch.float16, device=dev); T = torch.empty(a.bs, NE, dtype=torch.float16, device=dev)
         for j in Ls.unique().tolist():
             m = torch.nonzero(Ls == j)[:, 0]
             r = torch.randint(0, ntr[j], (len(m),), device=dev)
             X[m.to(dev)] = data[j][0][r]; T[m.to(dev)] = data[j][1][r]
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            s = net(X, (Ls + L0).to(dev)).float()
+            s = net(X, torch.as_tensor(LL)[Ls].to(dev)).float()
         loss = loss_fn(s, T)
         opt.zero_grad(set_to_none=True); loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step(); sched.step()
@@ -228,6 +243,7 @@ def fit(a, table):
 
 
 def main():
+    global BLK, SWAP_CAP
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["base", "fit", "eval"])
     ap.add_argument("--out", default="/data/Jarrel/ergo-nq/pred/net.pt")
@@ -240,7 +256,11 @@ def main():
     ap.add_argument("--H", type=int, default=58); ap.add_argument("--hm", type=float, default=0.5)
     ap.add_argument("--layers", default="1-63"); ap.add_argument("--splits", default="1,2")
     ap.add_argument("--dev", default="cuda"); ap.add_argument("--json", default="")
+    ap.add_argument("--blk", default=BLK, help="block dir (pred_blocks.py / pred_blocks_tr.py format)")
+    ap.add_argument("--slots", default="", help="eval at these slot counts/layer: H = slots - reserve, swap cap = reserve")
+    ap.add_argument("--reserve", type=int, default=3)
     a = ap.parse_args()
+    BLK = a.blk
     table = json.load(open(a.table)) if a.table else None
     if a.cmd == "fit":
         return fit(a, table)
@@ -249,6 +269,20 @@ def main():
         ck = torch.load(a.net, map_location=a.dev)
         net = Net(ck["args"]["d"], ck["args"]["nl"]).to(a.dev).eval(); net.load_state_dict(ck["state"])
     lo, hi = map(int, a.layers.split("-"))
+    if a.slots:                      # serving setup: per slot count, H = slots - reserve floating, <= reserve swaps/refresh
+        allr = {}
+        for ns in map(int, a.slots.split(",")):
+            SWAP_CAP = a.reserve
+            res = evaluate(net, range(lo, hi + 1), a.dev, ns - a.reserve, a.hm, [int(s) for s in a.splits.split(",")], table, a.target)
+            sm = summary(res); allr[ns] = sm
+            for sp, v in sm.items():
+                print(f"slots {ns} (H {ns - a.reserve} + {a.reserve} swap) split {sp}: " + "  ".join(
+                    f"{n} {100 * x['cnt']:.1f}%" + (f" sw {x['swaps']:.2f}" if x['swaps'] is not None else "") for n, x in v.items()), flush=True)
+        if a.json:
+            json.dump(dict(setup=dict(reserve=a.reserve, hm=a.hm, refresh_tokens=16, metric="cnt = hot % of activated expert "
+                                      "slots (routes) served from the resident set", blk=a.blk, net=a.net), by_slots=allr),
+                      open(a.json, "w"), indent=1)
+        return
     res = evaluate(net, range(lo, hi + 1), a.dev, a.H, a.hm, [int(s) for s in a.splits.split(",")], table, a.target)
     sm = summary(res)
     for sp, v in sm.items():
