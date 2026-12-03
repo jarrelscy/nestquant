@@ -297,12 +297,15 @@ def _rot(x, s, Hm):
     return (xr / sc).half(), sc
 
 
-def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, out=None, G=16):
+def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, out=None, G=16, sink=None, table=None):
     """Prefill (T > BMAX): per-route partial rows fp32 [T*8, H] (same math as the decode kernels, fp32 accumulation
     order differs). table_host_lv: np [NE] levels of the live table rows (the device table is what pf_decode reads).
-    Wa/Wd: scratch fp16 [G, I, H] / [G, H, I]."""
+    Wa/Wd: scratch fp16 [G, I, H] / [G, H, I]. sink(route_idx [n] int64, rows [n, H] fp32): called once per expert
+    group instead of filling `out` (memory-light prefill). table: device table to decode from (default ly.table)."""
     T = x.shape[0]; dev = x.device; Hm = had128(dev)
-    out = torch.zeros(T * TOPK, H, dtype=torch.float32, device=dev) if out is None else out
+    table = ly.table if table is None else table
+    if sink is None:
+        out = torch.zeros(T * TOPK, H, dtype=torch.float32, device=dev) if out is None else out
     flat = ids.reshape(-1)
     order = torch.argsort(flat, stable=True)
     cnt = torch.bincount(flat, minlength=NE).cpu().tolist()
@@ -312,7 +315,8 @@ def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, out=None, G=16):
     lr, lr4 = ly.lr, ly.lr4
     for g0 in range(0, len(exl), G):
         grp = exl[g0:g0 + G]
-        ext().pf_decode(ly.table, torch.tensor(grp, dtype=torch.int32, device=dev), Wa, Wd, H, I, 1)
+        ext().pf_decode(table, torch.tensor(grp, dtype=torch.int32, device=dev), Wa, Wd, H, I, 1)
+        gr, gy = [], []
         for j, e in enumerate(grp):
             rows = order[start[e]:start[e + 1]]
             xs = xf[rows // TOPK]
@@ -335,8 +339,13 @@ def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, out=None, G=16):
                 Vd = lr[b:b + rd * I].view(rd, I).float(); U2d = lr[b + rd * I:b + rd * (I + H)].view(rd, H).float()
                 Ud = U2d + (lr4[o4 + ru * I:o4 + ru * I + rd * H].view(rd, H).float() if lv == 4 else 0)
                 y = y + (a @ Vd.t()) @ Ud
-            out[rows] = y.to(out.dtype)
-    return out
+            if sink is None:
+                out[rows] = y.to(out.dtype)
+            else:
+                gr.append(rows); gy.append(y)
+        if sink is not None:
+            sink(torch.cat(gr), torch.cat(gy))
+    return None if sink is not None else out
 
 
 # ======================================= serving runtime (one per TP worker) =======================================
@@ -577,15 +586,24 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev)
         decode(ly.table, RT.W, x.half(), ids, out=buf[:TOPK * T])
         buf[TOPK * T:].copy_(shared)
-    else:
-        buf = torch.empty((TOPK + 1) * T, H, dtype=torch.bfloat16, device=dev)
+    else:                                           # prefill: per expert group all-reduce + norm + weighted sum
         if RT.pfx["Wa"] is None:
             G = int(os.environ.get("ERGO_PF_G", "16"))
             RT.pfx["Wa"] = torch.empty(G, I, H, dtype=torch.float16, device=dev)
             RT.pfx["Wd"] = torch.empty(G, H, I, dtype=torch.float16, device=dev)
         lv = ly.table[:, 0].cpu().numpy()
-        prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], out=buf[:TOPK * T], G=RT.pfx["Wa"].shape[0])
-        buf[TOPK * T:].copy_(shared)
+        acc = torch.zeros(T, H, dtype=torch.float32, device=dev)
+        wf, idf = w.reshape(-1).float(), ids.reshape(-1)
+
+        def sink(ri, y):
+            y = tensor_model_parallel_all_reduce(y.to(torch.bfloat16)).float()
+            nrm = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[idf[ri]]).to(torch.bfloat16)
+            acc.index_add_(0, ri // TOPK, nrm.float() * wf[ri, None])
+        tab, lv = lmpf_table(L, ly, ids, lv)
+        prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
+        res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
+        res[0].copy_(acc.to(torch.bfloat16)); res[1].copy_(tensor_model_parallel_all_reduce(shared))
+        return res
     buf = tensor_model_parallel_all_reduce(buf)
     res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
     routed = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
@@ -595,6 +613,11 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     expert_rmsnorm_weighted_sum(u, norm_scale, None, eps, routed)
     res[0].copy_(routed); res[1].copy_(buf[TOPK * T:])
     return res
+
+
+def lmpf_table(L, ly, ids, lv):
+    """layer-major prefill hook (filled in by the LMPF ring); default: the live table"""
+    return ly.table, lv
 
 
 def hook_worker():
