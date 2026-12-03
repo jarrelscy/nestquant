@@ -78,7 +78,11 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=8)
     ap.add_argument("--last", type=int, default=63)
     ap.add_argument("--limit-windows", type=int, default=0, help="debug: only the first N windows of this rank")
+    ap.add_argument("--seq", type=int, default=2048, help="window length of the corpus (decode traces: 8192)")
+    ap.add_argument("--routing-only", action="store_true", help="write ids/p/rho only (no x / hval rows)")
     a = ap.parse_args()
+    global SEQ
+    SEQ = a.seq
     r = a.rank
     torch.backends.cuda.matmul.allow_tf32 = False
     dev = "cuda"
@@ -125,20 +129,23 @@ def main():
         moe = not lay.dense
         fs = {}
         if moe:
-            fs = {k: open(f"{d}/r{r}.{k}", "wb") for k in ("x.bf16", "ids.u8", "p.f32", "rho.f32", "hval.bf16")}
+            fs = {k: open(f"{d}/r{r}.{k}", "wb") for k in (("ids.u8", "p.f32", "rho.f32") if a.routing_only else
+                                                          ("x.bf16", "ids.u8", "p.f32", "rho.f32", "hval.bf16"))}
         load = torch.zeros(256, dtype=torch.long, device=dev)
         rho_sum = 0.0
         for i in range(0, W, a.chunk):
             j = min(W, i + a.chunk)
             h = M.attention_block(lay, H[i:j], pos_t[i:j], seg_t[i:j])
             hf = h.view(-1, M.HID)
-            if moe and j > nfit:                                 # val rows: residual input of the MLP
+            if moe and j > nfit and "hval.bf16" in fs:                                 # val rows: residual input of the MLP
                 v0 = max(i, nfit)
                 wr.put(fs["hval.bf16"], h[v0 - i:].reshape(-1, M.HID).to(torch.bfloat16).view(torch.int16))
             out, x, ids, p, rho = M.ffn_block(lay, hf)
             H[i:j] = out.view(j - i, SEQ, M.HID)
             if moe:
-                wr.put(fs["x.bf16"], x.view(torch.int16)); wr.put(fs["ids.u8"], ids.to(torch.uint8))
+                if "x.bf16" in fs:
+                    wr.put(fs["x.bf16"], x.view(torch.int16))
+                wr.put(fs["ids.u8"], ids.to(torch.uint8))
                 wr.put(fs["p.f32"], p); wr.put(fs["rho.f32"], rho)
                 load += torch.bincount(ids.flatten(), minlength=256)
             rho_sum += float(rho.sum())
@@ -174,7 +181,7 @@ def main():
             os.replace(ck + ".h.tmp", ck + ".h")
             json.dump(dict(layer=L, T=T), open(ck + ".json.tmp", "w")); os.replace(ck + ".json.tmp", ck + ".json")
             log(f"checkpoint after L{L}", r)
-    if a.last == 63:
+    if a.last == 63 and nval:
         final(src, H, tok_t, seg_t, nfit, nval, a.out, r)
 
 
