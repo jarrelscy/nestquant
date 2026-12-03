@@ -24,6 +24,12 @@
 #   3  cap_fwd.py --routing-only --gen-top, 4 ranks (one per GPU) -> native ids / p / rho per layer + native top-64
 #      log-probs on the decoded positions
 #   4  kl_report.py -> RUN/kl_report.json: KL(native || NQ) on decoded positions, overall / split / category / source
+#   5  hot-set predictor on the traces (only if the KL report says the decode was sane: >= 100k scored positions,
+#      KL <= 1.0 nat, NQ-top-64 miss mass <= 0.5, native NLL of the decoded tokens <= 3.0, unmatched <= 1%):
+#      pred_blocks_tr.py (native labels, decoded positions only; train sources = train, every 10th train trace = early
+#      stopping, holdout datasets = report) -> pred_train.py fit --target cnt (GPU 0) -> eval at 58/64/72/80/96
+#      slots/layer with the serving swap budget (3 slots/layer for swaps in flight: H = slots - 3, <= 3 swaps per
+#      refresh), net vs per-window oracle vs EMA vs static, hot % of activated -> PRED dir; summary to PROGRESS.md
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 PY=/data/Jarrel/nqenv/bin/python
@@ -33,6 +39,7 @@ RUN=/data/Jarrel/ergo-nq/decode/runs/nq_full
 TF=/data/Jarrel/ergo-nq/decode/tf/nq_full
 TFCAP=/pool/jarrelscy/ergo-nq-tfcap
 TARGET=${TARGET:-1500000}
+PRED=/data/Jarrel/ergo-nq/pred/decode_v1
 ts() { date -u +%FT%TZ; }
 avail_gb() { awk '/MemAvailable/ {printf "%d", $2 / 1e6}' /proc/meminfo; }
 
@@ -165,5 +172,46 @@ rc=$?
 tail -n 2 $TFCAP/r*.log
 [ $rc -eq 0 ] || { echo "$(ts) STEP 3 exit $rc (cap_fwd resumes from its checkpoints on rerun)"; exit $rc; }
 echo "$(ts) STEP 4 KL(native || NQ) on decoded positions -> $RUN/kl_report.json"
-$PY kl_report.py --tf $TF --cap $TFCAP --out $RUN/kl_report.json || echo "$(ts) STEP 4 kl_report failed (labels are done)"
+$PY kl_report.py --tf $TF --cap $TFCAP --out $RUN/kl_report.json || { echo "$(ts) STEP 4 kl_report failed: no predictor training"; exit 1; }
+SANE=$($PY - "$RUN/kl_report.json" <<'EOF2'
+import json, sys
+r = json.load(open(sys.argv[1])); a = r["all"]
+bad = []
+if a["n"] < 100000: bad.append(f"n {a['n']} < 100000")
+if a["kl"] > 1.0: bad.append(f"KL {a['kl']:.3f} > 1.0")
+if a["miss_mass"] > 0.5: bad.append(f"miss {a['miss_mass']:.3f} > 0.5")
+if a["native_nll"] > 3.0: bad.append(f"native NLL {a['native_nll']:.3f} > 3.0")
+if r.get("_unmatched_positions", 0) > 0.01 * a["n"]: bad.append(f"unmatched {r['_unmatched_positions']}")
+print("ok" if not bad else "; ".join(bad))
+EOF2
+)
+echo "$(ts) decode sanity from the KL report: $SANE"
+[ "$SANE" = ok ] || { echo "$(ts) DECODE LOOKS BROKEN: predictor training skipped. DECODE_CHAIN_DONE (no predictor)"; exit 4; }
+
+echo "$(ts) STEP 5 hot-set predictor -> $PRED"
+mkdir -p $PRED
+guarded "$PY pred_blocks_tr.py --tf $TF --cap $TFCAP --out $PRED/blk >> $PRED/blocks.log 2>&1" || { echo "$(ts) STEP 5 blocks failed"; exit 1; }
+guarded "CUDA_VISIBLE_DEVICES=0 $PY pred_train.py fit --blk $PRED/blk --target cnt --out $PRED/net_cnt.pt >> $PRED/fit.log 2>&1" \
+    || { echo "$(ts) STEP 5 fit failed"; exit 1; }
+guarded "CUDA_VISIBLE_DEVICES=0 $PY pred_train.py eval --net $PRED/net_cnt.pt --blk $PRED/blk --target cnt --splits 2,1 \
+    --slots 58,64,72,80,96 --json $PRED/eval_slots.json >> $PRED/eval.log 2>&1" || { echo "$(ts) STEP 5 eval failed"; exit 1; }
+grep -E "^slots" $PRED/eval.log
+$PY - "$PRED/eval_slots.json" "$RUN/kl_report.json" >> /data/Jarrel/ergo-nq/PROGRESS.md <<'EOF2'
+import json, sys, time
+e = json.load(open(sys.argv[1])); k = json.load(open(sys.argv[2]))
+print(f"\n### Hot-set predictor decode_v1 (auto, decode_chain step 5, {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime())})")
+print("- Trained on native routing labels of the NQ decode traces, decoded positions only, train sources; target cnt.")
+print(f"- Decode quality: KL(native || NQ) {k['all']['kl']:.4f} over {k['all']['n']} decoded positions "
+      f"(miss mass {k['all']['miss_mass']:.4f}); per category: " +
+      ", ".join(f"{c[4:]} {v['kl']:.4f}" for c, v in k.items() if c.startswith("cat/")))
+print("- Hot % of activated (holdout datasets, split 2), H = slots - 3 floating, <= 3 swaps/refresh, 16-token refresh:")
+print("| slots/layer | net | per-window oracle | EMA4 cnt | EMA16 cnt | static |")
+print("|---|---|---|---|---|---|")
+for ns, sm in sorted(e["by_slots"].items(), key=lambda t: int(t[0])):
+    v = sm["2"]
+    print(f"| {ns} | {100 * v['net']['cnt']:.1f}% | {100 * v['oracle_win']['cnt']:.1f}% | {100 * v['ema4_cnt']['cnt']:.1f}% "
+          f"| {100 * v['ema16_cnt']['cnt']:.1f}% | {100 * v['static']['cnt']:.1f}% |")
+print("- Files: pred/decode_v1/net_cnt.pt, eval_slots.json (splits 2 holdout, 1 early-stop train traces), blk/.")
+EOF2
+echo "$(ts) PREDICTOR_DONE: $PRED"
 echo "$(ts) DECODE_CHAIN_DONE"
