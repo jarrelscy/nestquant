@@ -28,13 +28,13 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   -e TRITON_CACHE_DIR=/ergobuild/triton -e CPATH=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include \
   -e ERGO_LMPF=${LMPF:-1} -e ERGO_LMPF_MIN=${LMPF_MIN:-2048} \
   $EXTRA_ENV \
-  -v $NQ:/nq:ro -v $BUILD:/ergobuild -v $ART:/nqart:ro \
+  -v $NQ:/nq:ro -v $BUILD:/ergobuild -v $ART:/nqart:ro -v /pool/jarrelscy/models:/pool/jarrelscy/models:ro \
   -v /nvme1:/nvme1:ro -v /nvme3:/nvme3:ro -v /nvme4:/nvme4:ro -v /nvme5:/nvme5:ro \
   -v $OV/model.py:$PK/model.py:ro \
   $IMG /nqart/model --served-model-name ergo-nq local \
   --tensor-parallel-size 4 --port ${PORT:-8001} --host 0.0.0.0 \
   --max-model-len ${MAXLEN:-1048576} --gpu-memory-utilization ${UTIL:-0.97} \
-  --max-num-seqs ${SEQS:-4} --max-num-batched-tokens ${MNBT:-4096} \
+  --max-num-seqs ${SEQS:-4} --max-num-batched-tokens ${MNBT:-8192} \
   --quantization online --quantization-config '{"linear":"fp8_per_block"}' \
   "${KV[@]}" \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
