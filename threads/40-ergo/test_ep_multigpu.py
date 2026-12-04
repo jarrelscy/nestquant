@@ -11,7 +11,11 @@ torch.backends.cuda.matmul.allow_tf32 = False
 ds = [torch.device(f"cuda:{i}") for i in range(torch.cuda.device_count())]
 assert len(ds) >= 2, "needs >= 2 GPUs"
 plan = os.path.join(tempfile.mkdtemp(), "plan.json")
-A = E.Model([0, 1, 2], ds, "nq", 2, 1024, ram_tier_gb=6, gpu_tier_cap_gib=0.15, stage_slots=8, no_head=True, plan_out=plan)
+A = E.Model([0, 1, 2], ds, "nq", 2, 1024, ram_tier_gb=6, gpu_tier_cap_gib=0.15, stage_slots=8, no_head=True, plan_out=plan,
+            prefetch=False)
+for gi in A.E.stage:                      # room for the whole RAM tier of a layer (prefetch part below)
+    st = A.E.stage[gi]
+    st.__init__(st.dev, st.bb, 80)
 B = E.Model([0, 1, 2], [ds[0]], "nq", 2, 1024, tiers_file=plan, stage_slots=8, no_head=True)
 g = torch.Generator(device=ds[0]); g.manual_seed(0)
 ok = True
@@ -27,5 +31,19 @@ for L in (1, 2):
         good = rel < 1e-3 and A.E.l4[L] == B.E.l4[L]
         ok &= good
         print(f"L{L} rows {R}: {len(ds)}-GPU vs 1-GPU rel {rel:.2e}, L4 routes {A.E.l4[L]} vs {B.E.l4[L]} {'PASS' if good else 'FAIL'}")
+# layer-ahead prefetch of the whole RAM tier (cyclic over the MoE layers, several passes)
+A.E.prefetch = True
+for it in range(3):
+    for L in (1, 2):
+        x = torch.randn(64, 8192, device=ds[0], generator=g).to(torch.bfloat16)
+        ids, p = M.route(B.H[L].lay, x)
+        h = A.H[L].dev
+        ra = A.E.forward(L, x.to(h), ids.to(h), p.to(h), h).to(ds[0])
+        rb = B.E.forward(L, x, ids, p, ds[0])
+        torch.cuda.synchronize()
+        rel = float((ra - rb).norm() / rb.norm())
+        good = rel < 1e-3 and A.E.l4[L] == B.E.l4[L]
+        ok &= good
+        print(f"prefetch pass {it} L{L}: rel {rel:.2e}, L4 routes {A.E.l4[L]} vs {B.E.l4[L]} {'PASS' if good else 'FAIL'}")
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

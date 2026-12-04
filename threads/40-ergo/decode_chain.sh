@@ -15,7 +15,8 @@
 #       MemAvailable >= 185 GB is accepted (logged), so other jobs' RAM cannot park the GPUs forever.
 # Steps (stop at the first failure; RAM guard: MemAvailable < 75 GB on 2 polls 15 s apart -> TERM the step, chain stops;
 #   user hard floor 60 GB):
-#   1  ergo_decode.py run, NQ, 4 GPUs, maxctx 6144, batch 24 (2026-12-04 OOM fix: best L4 share), ROUTER-EXACT L4: every routed expert whose L4 residual is
+#   1  ergo_decode.py run, NQ, 4 GPUs, maxctx 6144, batch 24, RAM tier <= 105 GB prefetched one layer ahead, deadline
+#      STOP_AT (default 18:45Z), ROUTER-EXACT L4: every routed expert whose L4 residual is
 #      resident decodes at L4 (GPU tier: top train-share residuals that fit next to base planes + KV + 6 GiB headroom;
 #      pinned RAM tier: the next ones, staged per layer per step on a copy stream), the rest at L2. Target 1.5M decoded
 #      tokens; NQ top-64 log-probs saved per decoded token; per-step per-layer L4 share in RUN/l4frac.f32.
@@ -40,6 +41,7 @@ RUN=/data/Jarrel/ergo-nq/decode/runs/nq_full
 TF=/data/Jarrel/ergo-nq/decode/tf/nq_full
 TFCAP=/pool/jarrelscy/ergo-nq-tfcap
 TARGET=${TARGET:-1500000}
+STOP_AT=${STOP_AT:-$(date -u -d "2026-12-04 18:45" +%s)}   # decode ends here; labels + predictor after, done by ~22:00Z
 PRED=/data/Jarrel/ergo-nq/pred/decode_v1
 ts() { date -u +%FT%TZ; }
 avail_gb() { awk '/MemAvailable/ {printf "%d", $2 / 1e6}' /proc/meminfo; }
@@ -148,8 +150,9 @@ if [ "$GEN" -ge "$TARGET" ]; then
 else
 echo "$(ts) STEP 1 decode -> $RUN (log $RUN/decode.log; $GEN decoded tokens before)"
 guarded "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0,1,2,3 $PY ergo_decode.py run --mode nq --gpus 0,1,2,3 --layers 0-63 --batch 24 \
-    --maxctx 6144 --max-new 5632 --target-gen $TARGET --group 8 --ram-tier-gb -1 --ram-reserve-gb 104 --headroom 6 --stage-slots 32 \
-    --preflight-s 600 --preflight-min-gen 3000 --preflight-min-tps 8 --preflight-min-l4 0.75 --report-s 300 --out $RUN >> $RUN/decode.log 2>&1"
+    --maxctx 6144 --max-new 5632 --target-gen $TARGET --group 8 --ram-tier-gb -1 --ram-reserve-gb 100 --ram-cap-gb 105 --headroom 6 \
+    --stage-slots 40 --prefetch --stop-at $STOP_AT --preflight-s 600 --preflight-min-gen 3000 --preflight-min-tps 8 \
+    --preflight-min-l4 0.78 --profile-steps 12 --report-s 300 --out $RUN >> $RUN/decode.log 2>&1"
 rc=$?
 grep -E "PREFLIGHT|tier plan|finished" "$RUN/decode.log" | tail -5
 fi
