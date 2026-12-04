@@ -200,7 +200,7 @@ class NQExpert:
             return self.blob_bytes
         n = 0
         for pr in self.p.values():
-            for t in (pr.base, pr.var, pr.lrV, pr.lrU2) + pr.sc[2] + pr.sc[4]:
+            for t in (pr.base, pr.var):
                 if t is not None:
                     n += t.numel() * t.element_size()
         return n
@@ -222,6 +222,35 @@ class NQLayer:
         for E in experts:
             self.ex[int(E)] = NQExpert(expert_art(man, parts, int(E)), self.dev, tiers.get(int(E), "l2"), pool)
         self.stage = stage
+        self.Hm = _had(128, self.dev)
+        # stacked per-layer tensors (local index li = position in sorted(experts)) for the fast path: one gather per
+        # group instead of per-expert python work; they replace the per-expert scale / low-rank tensors
+        self.loc = sorted(self.ex)
+        self.li = np.full(256, -1, np.int64); self.li[self.loc] = np.arange(len(self.loc))
+        self.tier4 = np.zeros(256, bool)
+        for E, x in self.ex.items():
+            self.tier4[E] = x.tier in ("gpu", "ram")
+        self.st, self.rank = {}, {}
+        for pn in nqe.PROJ:
+            prs = [self.ex[E].p[pn] for E in self.loc]
+            n, k = prs[0].sc[2][1].numel(), prs[0].sc[2][0].numel()
+            V = torch.zeros(len(prs), 4, k, device=self.dev); U2 = torch.zeros(len(prs), 4, n, device=self.dev)
+            rk = []
+            for j, p_ in enumerate(prs):
+                r = 0 if p_.lrV is None else p_.lrV.shape[0]
+                if r:
+                    V[j, :r] = p_.lrV; U2[j, :r] = p_.lrU2
+                rk.append(r)
+            self.rank[pn] = rk
+            self.st[pn] = dict(su2=torch.stack([p_.sc[2][0] for p_ in prs]), sv2=torch.stack([p_.sc[2][1] for p_ in prs]),
+                               su4=torch.stack([p_.sc[4][0] for p_ in prs]), sv4=torch.stack([p_.sc[4][1] for p_ in prs]),
+                               V=V.half(), U2=U2.half(), U4=torch.stack([p_.lrU4p for p_ in prs]).half())
+            for p_ in prs:                                 # (low-rank factors are fp16 in the artifact: exact)
+                p_.lrU4p = p_.sc = p_.lrV = p_.lrU2 = None
+                for k_ in ("Mb", "Nn"):                       # repack bookkeeping, not read by the kernel
+                    if hasattr(p_, k_):
+                        delattr(p_, k_)
+        self._compact()
         self.base_tbl = torch.zeros(256, 20, dtype=torch.int64)
         self.lv0 = np.full(256, 2, np.int64)
         self.u40 = {}
@@ -234,30 +263,42 @@ class NQLayer:
         self.rk = 0
         self.table = self.base_tbl.to(self.dev)
         self.lv, self.u4 = self.lv0.copy(), dict(self.u40)
-        self.Hm = _had(128, self.dev)
-        # stacked per-layer tensors (local index li = position in sorted(experts)) for the fast path: one gather per
-        # group instead of per-expert python work
-        self.loc = sorted(self.ex)
-        self.li = np.full(256, -1, np.int64); self.li[self.loc] = np.arange(len(self.loc))
-        self.tier4 = np.zeros(256, bool)
-        for E, x in self.ex.items():
-            self.tier4[E] = x.tier in ("gpu", "ram")
-        self.st = {}
+
+    def _compact(self):
+        """Move every persistent device tensor of the layer into ONE contiguous arena (its own allocator segment), so
+        the repack transients interleaved with them can be returned to the driver (empty_cache) instead of leaving
+        ~370 MiB/layer of unreleasable fragments (measured 2026-12-04)."""
+        refs = []                                              # (setter, tensor)
+        for E in self.loc:
+            x = self.ex[E]
+            for pn in nqe.PROJ:
+                pr = x.p[pn]
+                for k_ in ("base", "var"):
+                    t = getattr(pr, k_)
+                    refs.append((lambda v, pr=pr, k_=k_: setattr(pr, k_, v), t))
+            if x.tier == "gpu":
+                refs.append((lambda v, x=x: setattr(x, "blob", v), x.blob))
         for pn in nqe.PROJ:
-            prs = [self.ex[E].p[pn] for E in self.loc]
-            n, k = prs[0].sc[2][1].numel(), prs[0].sc[2][0].numel()
-            V = torch.zeros(len(prs), 4, k, device=self.dev); U2 = torch.zeros(len(prs), 4, n, device=self.dev)
-            for j, p_ in enumerate(prs):
-                if p_.lrV is not None:
-                    r = p_.lrV.shape[0]; V[j, :r] = p_.lrV; U2[j, :r] = p_.lrU2
-            self.st[pn] = dict(su2=torch.stack([p_.sc[2][0] for p_ in prs]), sv2=torch.stack([p_.sc[2][1] for p_ in prs]),
-                               su4=torch.stack([p_.sc[4][0] for p_ in prs]), sv4=torch.stack([p_.sc[4][1] for p_ in prs]),
-                               V=V, U2=U2, U4=torch.stack([p_.lrU4p for p_ in prs]))
-            for p_ in prs:                                  # the stacked copies replace the per-expert ones
-                p_.lrU4p = None
+            for k_, t in self.st[pn].items():
+                refs.append((lambda v, pn=pn, k_=k_: self.st[pn].__setitem__(k_, v), t))
+        offs, tot = [], 0
+        for _, t in refs:
+            offs.append(tot); tot = (tot + t.numel() * t.element_size() + ALIGN - 1) // ALIGN * ALIGN
+        self.arena = torch.empty(max(tot, ALIGN), dtype=torch.uint8, device=self.dev)
+        for (setf, t), o in zip(refs, offs):
+            nb = t.numel() * t.element_size()
+            v = self.arena[o:o + nb].view(t.dtype).view(t.shape)
+            v.copy_(t)
+            setf(v)
+        del refs
+
+    def arena_bytes(self):
+        return self.arena.numel()
 
     def nbytes(self, part="base"):
-        return sum(x.nbytes("base" if part == "base" else "res") for x in self.ex.values() if part == "base" or x.tier == part)
+        if part == "base":
+            return self.arena_bytes() - sum(x.blob_bytes for x in self.ex.values() if x.tier == "gpu")
+        return sum(x.nbytes("res") for x in self.ex.values() if x.tier == part)
 
     def prepare(self, active):
         """active: routed experts of this step. Resets the table to the base state, then stages the first round of
@@ -305,20 +346,10 @@ class NQLayer:
         return Wa[:G], Wd[:G]
 
     def _stack(self, group, pn):
-        """per-group fp32 scale vectors (of each expert's current level) + rank-4-padded low-rank factors."""
-        prs = [self.ex[E].p[pn] for E in group]
-        lvs = [int(self.lv[E]) for E in group]
-        su = torch.stack([p.sc[lv][0].float() for p, lv in zip(prs, lvs)])
-        sv = torch.stack([p.sc[lv][1].float() for p, lv in zip(prs, lvs)])
-        n, k = sv.shape[1], su.shape[1]
-        V = torch.zeros(len(group), 4, k, device=self.dev); U = torch.zeros(len(group), 4, n, device=self.dev)
-        j4 = 0 if pn == "up" else 1
-        for j, (E, p, lv) in enumerate(zip(group, prs, lvs)):
-            if p.lrV is not None:
-                r = p.lrV.shape[0]
-                V[j, :r] = p.lrV
-                U[j, :r] = p.lrU2 + self.st[pn]["U4"][self.li[E], :r] if lv == 4 else p.lrU2
-        return su, sv, V, U
+        """per-group scales of each expert's current level + rank-4-padded low-rank factors (from the stacks)."""
+        li = torch.as_tensor(self.li[list(group)], device=self.dev)
+        lv4 = torch.as_tensor([float(self.lv[E] == 4) for E in group], device=self.dev)
+        return self._stack_fast(li, lv4, pn)
 
     def _proj(self, x, Q, su, sv, V, U):
         """x [g, r, k] fp32 -> [g, r, n] fp32 = x W^T with W = diag(sv) Had_out Q Had_in diag(su) + U^T V, computed on
@@ -344,7 +375,7 @@ class NQLayer:
         m = lv4[:, None] > 0
         su = torch.where(m, t["su4"][li], t["su2"][li]).float()
         sv = torch.where(m, t["sv4"][li], t["sv2"][li]).float()
-        return su, sv, t["V"][li], t["U2"][li] + lv4[:, None, None] * t["U4"][li]
+        return su, sv, t["V"][li].float(), t["U2"][li].float() + lv4[:, None, None] * t["U4"][li].float()
 
     def mlp_fast(self, e32, li, lv4, xs):
         """xs [g, r, H] bf16 -> y [g, r, H] bf16 (pre-norm); e32/li/lv4 device tensors (see fast_args)."""
@@ -378,20 +409,21 @@ class NQLayer:
     def dense_from_q(self, E, Q, pn):
         """Q [out, in] fp16 (rotated) -> W [out, in] bf16 at the expert's current level; same ops/roundings as
         nq_decode.dense_from_rotated (fp32 Hadamards -> fp16, in-place scales) + apply_ocol's U2^T V (+ U4^T V)."""
-        pr = self.ex[E].p[pn]
+        t, j = self.st[pn], int(self.li[E])
         lv = int(self.lv[E])
-        suh, svh = pr.sc[lv]
+        suh, svh = (t["su4"][j], t["sv4"][j]) if lv == 4 else (t["su2"][j], t["sv2"][j])
         n, k = Q.shape
         w = (Q.float().view(n, k // 128, 128) @ self.Hm).view(n, k).half()
         w *= suh.unsqueeze(0)
         w = (self.Hm @ w.float().view(n // 128, 128, k)).view(n, k).half()
         w *= svh.unsqueeze(1)
         W = w.float()
-        if pr.lrV is not None:
-            r = pr.lrV.shape[0]
-            W = W + pr.lrU2.T @ pr.lrV
+        r = self.rank[pn][j]
+        if r:
+            V = t["V"][j, :r].float()
+            W = W + t["U2"][j, :r].float().T @ V
             if lv == 4:
-                W = W + self.st[pn]["U4"][self.li[E], :r].T @ pr.lrV
+                W = W + t["U4"][j, :r].float().T @ V
         return W.to(torch.bfloat16)
 
     def dense(self, experts, G=8):
