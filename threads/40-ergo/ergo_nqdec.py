@@ -342,7 +342,8 @@ class NQLayer:
             Wa = torch.empty(G, I_, H_, dtype=torch.float16, device=self.dev)
             Wd = torch.empty(G, H_, I_, dtype=torch.float16, device=self.dev)
         idx = torch.tensor(list(experts), dtype=torch.int32).to(self.dev, non_blocking=True)
-        ext().pf_decode(self.table, idx, Wa, Wd, H_, I_, 1)
+        with torch.cuda.device(self.dev):
+            ext().pf_decode(self.table, idx, Wa, Wd, H_, I_, 1)
         return Wa[:G], Wd[:G]
 
     def _stack(self, group, pn):
@@ -384,7 +385,8 @@ class NQLayer:
         e0 = P.ev(self.dev) if P else None
         Qa = torch.empty(G, I_, H_, dtype=torch.float16, device=self.dev)
         Qd = torch.empty(G, H_, I_, dtype=torch.float16, device=self.dev)
-        ext().pf_decode(self.table, e32, Qa, Qd, H_, I_, 1)
+        with torch.cuda.device(self.dev):                  # the extension launches on the CURRENT device's stream
+            ext().pf_decode(self.table, e32, Qa, Qd, H_, I_, 1)
         if P:
             P.add("decode_kernel", e0, P.ev(self.dev))
         su, sv, V, U = self._stack_fast(li, lv4, "up")
