@@ -550,6 +550,11 @@ class Runtime:
             cn = c.numpy(); applied = np.zeros((NL, NE), bool)
             for l in range(NL):
                 ly = s.lay[L0 + l]; applied[l, list(ly.slot)] = True
+            rl = os.environ.get("ERGO_ROUTELOG")
+            if rl and s.rank == 0:                  # per decode block: counts (f16) + resident mask (bits), for hot_report.py
+                if not hasattr(s, "_rl"):
+                    s._rl = open(f"{rl}.r0.bin", "ab")
+                s._rl.write(cn.astype(np.float16).tobytes()); s._rl.write(np.packbits(applied, axis=1).tobytes()); s._rl.flush()
             s.hit += [cn.sum(), (cn * applied).sum(), (cn * s.hot).sum()]
             s.nblk += 1
             if s.nblk % 50 == 0 and s.hit[0]:
