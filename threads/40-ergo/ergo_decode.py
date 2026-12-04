@@ -456,6 +456,8 @@ class Experts:
     def _stage_all(self, L, gi):
         """reset layer L's table on GPU gi and stage ALL its RAM-tier residuals -> (copy event | None, buffer id | None)."""
         nql = self.prov[(L, gi)].nql
+        if nql.pf_tables is not None:                             # one copy, precomputed tables
+            return nql.prefetch_stage()
         ram = [e for e in nql.loc if nql.ex[e].tier == "ram"]
         nql.prepare([])
         if not ram:
@@ -640,11 +642,15 @@ class Model:
             if plan_out:
                 json.dump(dict(self.plan_summary, tiers={L: tiers[L] for L in nq_layers},
                                owner={L: own[L].tolist() for L in nq_layers}), open(plan_out, "w"))
-            pool = ND.PinnedPool(ram_tier_gb * 1e9 + 2**31) if summ["n_ram"] else None
+            bb = int((RES_MIB * 2**20 + 255) // 256 * 256) + 2**16                     # = Stage row stride
+            pool = ND.PinnedPool(summ["n_ram"] * bb + len(nq_layers) * len(devs) * 4096 + 2**26) if summ["n_ram"] else None
             plan = (own, tiers, slots)
         self.E = Experts(self.src, layers, devs, mode, G=G, nq_root=nq_root, plan=plan, pool=pool,
                          native_budget_gib=native_budget_gib)
         self.E.prefetch = prefetch
+        if prefetch:
+            nb = sum(1 for p_ in self.E.prov.values() if hasattr(p_, "nql") and p_.nql.build_prefetch())
+            log(f"prefetch tables built for {nb} (layer, GPU) pairs")
         self.pool = pool
         log(f"loaded: GPU free {[round(torch.cuda.mem_get_info(d)[0] / 2**30, 1) for d in devs]} GiB; pinned "
             f"{(pool.nbytes() if pool else 0) / 1e9:.0f} GB; host avail {host_avail_gb():.0f} GB")

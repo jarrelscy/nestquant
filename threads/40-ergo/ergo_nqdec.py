@@ -82,26 +82,46 @@ ALIGN = 256
 
 
 class PinnedPool:
-    """Pinned host memory for the RAM tier: 1 GiB slabs (power of two: no caching-allocator round-up), bump-allocated."""
+    """Pinned host memory for the RAM tier: ONE pageable buffer of exactly max_bytes, page-locked with cudaHostRegister
+    (no power-of-two round-up, no slab packing waste), bump-allocated (256 B aligned)."""
 
-    SLAB = 1 << 30
+    SLAB = 1 << 62                                           # (no slab limit: regions of any size fit)
 
     def __init__(self, max_bytes):
-        self.max_bytes, self.slabs, self.off = int(max_bytes), [], self.SLAB
+        self.max_bytes = int(max_bytes)
+        self.buf = torch.empty(self.max_bytes, dtype=torch.uint8)
+        rc = torch.cuda.cudart().cudaHostRegister(self.buf.data_ptr(), self.max_bytes, 0)
+        assert int(rc) == 0, f"cudaHostRegister failed: {rc}"
+        self.off = 0
 
     def alloc(self, n):
         n = (n + ALIGN - 1) // ALIGN * ALIGN
-        assert n <= self.SLAB
-        if self.off + n > self.SLAB:
-            assert (len(self.slabs) + 1) * self.SLAB <= self.max_bytes + self.SLAB, "RAM tier over budget"
-            self.slabs.append(torch.empty(self.SLAB, dtype=torch.uint8, pin_memory=True))
-            self.off = 0
-        t = self.slabs[-1][self.off:self.off + n]
+        assert self.off + n <= self.max_bytes, f"RAM tier over budget ({self.off + n} > {self.max_bytes})"
+        t = self.buf[self.off:self.off + n]
         self.off += n
         return t
 
     def nbytes(self):
-        return len(self.slabs) * self.SLAB
+        return self.max_bytes
+
+    def used(self):
+        return self.off
+
+
+class RowPool:
+    """pinned rows of a fixed stride (= Stage row size) for one layer's RAM tier: blobs contiguous in slot order, so a
+    whole layer stages with ONE copy."""
+
+    def __init__(self, pool, n, stride):
+        self.stride, self.n = stride, n
+        self.region = pool.alloc(n * stride) if n else None
+        self.j = 0
+
+    def alloc(self, nbytes):
+        assert nbytes <= self.stride and self.j < self.n
+        t = self.region[self.j * self.stride:self.j * self.stride + nbytes]
+        self.j += 1
+        return t
 
 
 class Stage:
@@ -219,8 +239,14 @@ class NQLayer:
         for e in hot:
             tiers[int(e)] = "gpu"
         self.ex = {}
+        self.ram_order = [int(E) for E in experts if tiers.get(int(E), "l2") == "ram"]
+        rows = None
+        if pool is not None and stage is not None and self.ram_order and pool.SLAB >= len(self.ram_order) * stage.bb:
+            rows = RowPool(pool, len(self.ram_order), stage.bb)  # contiguous RAM tier of this (layer, GPU)
         for E in experts:
-            self.ex[int(E)] = NQExpert(expert_art(man, parts, int(E)), self.dev, tiers.get(int(E), "l2"), pool)
+            t_ = tiers.get(int(E), "l2")
+            self.ex[int(E)] = NQExpert(expert_art(man, parts, int(E)), self.dev, t_, rows if (t_ == "ram" and rows) else pool)
+        self.rows = rows
         self.stage = stage
         self.Hm = _had(128, self.dev)
         # stacked per-layer tensors (local index li = position in sorted(experts)) for the fast path: one gather per
@@ -263,6 +289,34 @@ class NQLayer:
         self.rk = 0
         self.table = self.base_tbl.to(self.dev)
         self.lv, self.u4 = self.lv0.copy(), dict(self.u40)
+        self.pf_tables = None
+
+    def build_prefetch(self):
+        """two device tables (stage buffer 0 / 1) with every RAM-tier row at level 4 pointing at its fixed slot."""
+        if not self.ram_order or self.rows is None:
+            return False
+        st = self.stage
+        assert len(self.ram_order) <= st.slots, (self.L, len(self.ram_order), st.slots)
+        self.pf_tables = []
+        for b in range(2):
+            t = self.base_tbl.clone()
+            for j, E in enumerate(self.ram_order):
+                t[E] = self.ex[E].entry(st.buf[b][j])
+            self.pf_tables.append(t.to(self.dev))
+        self.lv_pf = self.lv0.copy(); self.lv_pf[self.ram_order] = 4
+        return True
+
+    def prefetch_stage(self):
+        """stage the whole RAM tier with one copy into the next stage buffer -> (copy event, buffer id)."""
+        st = self.stage
+        b, buf = st.acquire()
+        n = len(self.ram_order)
+        with torch.cuda.stream(st.cs):
+            buf[:n].view(-1).copy_(self.rows.region[:n * st.bb], non_blocking=True)
+            ev = torch.cuda.Event(); ev.record(st.cs)
+        self.table = self.pf_tables[b]
+        self.lv = self.lv_pf
+        return ev, b
 
     def _compact(self):
         """Move every persistent device tensor of the layer into ONE contiguous arena (its own allocator segment), so
