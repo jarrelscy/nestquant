@@ -331,7 +331,7 @@ def expert_freq(blk="/data/Jarrel/ergo-nq/pred/blk", cap="/pool/jarrelscy/ergo-n
 
 
 def plan_tiers(layers_nq, free, headroom_gib, ram_bytes, freq, base_mib=BASE_MIB, res_mib=RES_MIB, stage_slots=32,
-               gpu_tier_cap_gib=None):
+               gpu_tier_cap_gib=None, prefetch=False):
     """Ownership + residual tiers for router-exact L4.
     free[g]: GPU bytes free after non-expert weights, head and KV. Owners per layer: experts by train share, each GPU
     gets a share chosen so free memory after the base planes is equal on all GPUs. GPU tier: each GPU keeps the
@@ -365,8 +365,10 @@ def plan_tiers(layers_nq, free, headroom_gib, ram_bytes, freq, base_mib=BASE_MIB
     cand = sorted(((freq[L][0][e], L, e) for L in layers_nq for e in range(256) if e not in tiers[L]), reverse=True)
     for _, L, e in cand[:nram]:
         tiers[L][e] = "ram"
-    slots = [min(stage_slots, max([sum(1 for e, t in tiers[L].items() if t == "ram" and own[L][e] == g) for L in layers_nq] + [0]))
+    slots = [max([sum(1 for e, t in tiers[L].items() if t == "ram" and own[L][e] == g) for L in layers_nq] + [0])
              for g in range(ng)]
+    if not prefetch:
+        slots = [min(stage_slots, x) for x in slots]
     cov = {L: float(sum(freq[L][1][e] for e in tiers[L])) for L in layers_nq}
     cov_gpu = {L: float(sum(freq[L][1][e] for e, t in tiers[L].items() if t == "gpu")) for L in layers_nq}
     summ = dict(n_gpu=sum(1 for L in layers_nq for t in tiers[L].values() if t == "gpu"),
@@ -441,8 +443,25 @@ class Experts:
                     f"{time.time() - t1:.1f}s); host avail {host_avail_gb():.0f} GB; GPU free "
                     f"{[round(torch.cuda.mem_get_info(d)[0] / 2**30, 1) for d in devs]} GiB")
         self.pref = Prefetch(stream) if stream else None
+        # layer-ahead prefetch of the WHOLE RAM tier (2026-12-04): with >= ~24 rows almost every RAM-tier expert is routed
+        # every layer, so stage all of them one MoE layer early (double-buffered per GPU) and overlap the copy with the
+        # previous layer's compute instead of copying after routing
+        self.prefetch = False
+        moe = [L for L in layers if L != 0]
+        self.next_moe = {L: moe[(i + 1) % len(moe)] for i, L in enumerate(moe)}
+        self.pf = {}                                              # (L, gi) -> (event, buffer id) of the staged layer
         self.n_stream = len(stream)
         torch.cuda.empty_cache()
+
+    def _stage_all(self, L, gi):
+        """reset layer L's table on GPU gi and stage ALL its RAM-tier residuals -> (copy event | None, buffer id | None)."""
+        nql = self.prov[(L, gi)].nql
+        ram = [e for e in nql.loc if nql.ex[e].tier == "ram"]
+        nql.prepare([])
+        if not ram:
+            return (None, None)
+        assert len(ram) <= nql.stage.slots, (L, gi, len(ram), nql.stage.slots)
+        return nql.stage_round(ram)
 
     @torch.no_grad()
     def forward(self, L, x, ids, p, home):
@@ -467,7 +486,13 @@ class Experts:
                 continue
             rounds = []
             nql = getattr(prov, "nql", None)
-            if nql is not None:
+            pf = None
+            if nql is not None and self.prefetch:
+                pf = self.pf.pop((L, gi), None)
+                if pf is None:
+                    pf = self._stage_all(L, gi)
+                rounds = [[e for e in act if nql.ex[e].tier == "ram"]] if pf[0] is not None else []
+            elif nql is not None:
                 rounds = nql.prepare(act)                         # RAM-tier routed experts, in staging rounds
             rs = set(e for r_ in rounds for e in r_)
             first = sorted((e for e in act if e not in rs), key=lambda e: -cnt[e])   # similar row counts per group
@@ -503,12 +528,17 @@ class Experts:
             lpos = 3 * ng_
             gpos = 0
             staged = None
-            if len(rounds) >= 1:
+            if pf is not None:
+                staged = pf if pf[0] is not None else None
+                nx = self.next_moe[L]                              # start the next layer's copies now
+                if self.kind.get(nx) == "nq" and (nx, gi) in self.prov and (nx, gi) not in self.pf:
+                    self.pf[(nx, gi)] = self._stage_all(nx, gi)
+            elif len(rounds) >= 1:
                 staged = nql.stage_round(rounds[0])               # copies overlap with the non-RAM groups
             kprev = None
             for (k, grp), (gn, rmax) in zip(glist, shapes):
                 if k is not None and k != kprev:
-                    if k >= 1:
+                    if k >= 1 and pf is None:
                         nql.stage.release(staged[1])
                         staged = nql.stage_round(rounds[k])
                     w0 = PROF.ev(dev)
@@ -558,7 +588,7 @@ def host_avail_gb():
 class Model:
     def __init__(self, layers, devs, mode, B, maxctx, G=8, native_budget_gib=None, nq_root=NQ_ROOT, ram_tier_gb=0.0,
                  headroom_gib=6.0, plan_out=None, gpu_tier_cap_gib=None, tiers_file=None, no_head=False, stage_slots=32,
-                 ram_reserve_gb=112.0):
+                 ram_reserve_gb=112.0, prefetch=False, ram_cap_gb=130.0):
         """ram_tier_gb < 0: auto = MemAvailable now - ram_reserve_gb (keeps >= ~85 GB available after the load, >= ~75 GB
         during it: process heap + shard-read transients measured ~15-25 GB), capped at 130 GB."""
         self.src = S.Source()
@@ -587,13 +617,15 @@ class Model:
             import ergo_nqdec as ND
             nq_layers = [L for L in layers if L and os.path.exists(f"{nq_root}/layers/L{L}/manifest.json")]
             if ram_tier_gb < 0:
-                ram_tier_gb = max(0.0, min(130.0, host_avail_gb() - ram_reserve_gb))
+                ram_tier_gb = max(0.0, min(ram_cap_gb, host_avail_gb() - ram_reserve_gb))
             freq = expert_freq()
             if tiers_file:                         # bench: a given (multi-GPU) plan's tiers, all experts on these GPUs
                 tp = json.load(open(tiers_file))
                 tiers = {L: {int(e): t for e, t in tp["tiers"][str(L)].items()} for L in nq_layers}
                 own = {L: np.zeros(256, np.int64) for L in nq_layers}
-                slots = [min(stage_slots, max(sum(1 for t in tiers[L].values() if t == "ram") for L in nq_layers))] + [0] * (len(devs) - 1)
+                slots = [max(sum(1 for t in tiers[L].values() if t == "ram") for L in nq_layers)] + [0] * (len(devs) - 1)
+                if not prefetch:
+                    slots = [min(stage_slots, x) for x in slots]
                 nram = sum(1 for L in nq_layers for t in tiers[L].values() if t == "ram")
                 ram_tier_gb = nram * (RES_MIB * 2**20 + 256) / 1e9 + 1
                 summ = dict(from_plan=tiers_file, n_gpu=sum(1 for L in nq_layers for t in tiers[L].values() if t == "gpu"),
@@ -601,7 +633,7 @@ class Model:
                             stage_slots=slots)
             else:
                 own, tiers, slots, summ = plan_tiers(nq_layers, free, headroom_gib, ram_tier_gb * 1e9, freq,
-                                                     gpu_tier_cap_gib=gpu_tier_cap_gib, stage_slots=stage_slots)
+                                                     gpu_tier_cap_gib=gpu_tier_cap_gib, stage_slots=stage_slots, prefetch=prefetch)
             self.plan_summary = dict(summ, ram_tier_gb_budget=round(ram_tier_gb, 1), batch=B, maxctx=maxctx,
                                      headroom_gib=headroom_gib, gpu_free_before_experts_gib=[round(f / 2**30, 1) for f in free])
             log(f"tier plan: {json.dumps(self.plan_summary)}")
@@ -612,6 +644,7 @@ class Model:
             plan = (own, tiers, slots)
         self.E = Experts(self.src, layers, devs, mode, G=G, nq_root=nq_root, plan=plan, pool=pool,
                          native_budget_gib=native_budget_gib)
+        self.E.prefetch = prefetch
         self.pool = pool
         log(f"loaded: GPU free {[round(torch.cuda.mem_get_info(d)[0] / 2**30, 1) for d in devs]} GiB; pinned "
             f"{(pool.nbytes() if pool else 0) / 1e9:.0f} GB; host avail {host_avail_gb():.0f} GB")
@@ -761,7 +794,7 @@ def run(a):
     todo = [qi for qi in todo if recs[qi]["n_tok"] <= maxp]
     log(f"{len(todo)} prompts to decode ({len(done)} done before)")
     model = Model(layers, devs, a.mode, a.batch, a.maxctx, G=a.group, native_budget_gib=a.native_vram_gib,
-                  ram_tier_gb=a.ram_tier_gb, headroom_gib=a.headroom, gpu_tier_cap_gib=a.gpu_tier_cap_gib, stage_slots=a.stage_slots, ram_reserve_gb=a.ram_reserve_gb, plan_out=f"{a.out}/tier_plan.json")
+                  ram_tier_gb=a.ram_tier_gb, headroom_gib=a.headroom, gpu_tier_cap_gib=a.gpu_tier_cap_gib, stage_slots=a.stage_slots, ram_reserve_gb=a.ram_reserve_gb, prefetch=a.prefetch, ram_cap_gb=a.ram_cap_gb, plan_out=f"{a.out}/tier_plan.json")
     B = model.B
     gen = torch.Generator(device=model.last); gen.manual_seed(a.seed + len(done))
     slots = [None] * B
@@ -777,10 +810,13 @@ def run(a):
     l4_tot = np.zeros(2)
     model.l4_tot = l4_tot
     pre_done = not a.preflight_s
+    prof_left = 0 if a.preflight_s else a.profile_steps
+    prof_rec = []
     while True:
         inflight = sum(len(x.toks) - x.n_prompt for x in slots if x is not None)
         for i in range(B):
-            if slots[i] is None and todo and not (a.target_gen and gen_done + inflight >= a.target_gen):
+            if slots[i] is None and todo and not (a.target_gen and gen_done + inflight >= a.target_gen) \
+                    and not (a.stop_at and time.time() > a.stop_at - 1800):
                 qi = todo.pop(0)
                 slots[i] = Slot(qi, recs[qi])
         act = [i for i in range(B) if slots[i] is not None]
@@ -805,6 +841,7 @@ def run(a):
             la[i] = slots[i].cached + 1
         plan = Plan(dsl, [slots[i].cached for i in dsl], chunks, la, B)
         t0 = time.time()
+        PROF.on = prof_left > 0
         lg, ids, p = model.forward(toks, plan, want)
         tk, lp, tix, tlp = sample(lg, gen, a.temp, a.top_p) if lg is not None else (None, None, None, None)
         tix = tix.cpu().numpy() if tix is not None else None
@@ -818,6 +855,15 @@ def run(a):
         tk = tk.cpu().tolist() if tk is not None else []
         lp = lp.cpu().tolist() if lp is not None else []
         dt = time.time() - t0
+        if PROF.on:
+            pr_ = PROF.flush(); prof_left -= 1
+            kind = "decode-only" if plan.R == len(dsl) else "prefill-mixed"
+            prof_rec.append(dict(kind=kind, rows=plan.R, dec=len(dsl), wall_ms=dt * 1e3, **pr_))
+            log(f"PROFILE {kind} step: rows {plan.R} (decode {len(dsl)}), wall {dt * 1e3:.0f} ms; GPU-0 event sums ms: "
+                + ", ".join(f"{k} {v:.0f}" for k, v in sorted(pr_.items())))
+            if prof_left == 0:
+                PROF.on = False
+                json.dump(prof_rec, open(f"{a.out}/profile.json", "w"), indent=1)
         stats["steps"] += 1; stats["dec_tok"] += len(want); stats["pf_tok"] += plan.R - len(dsl); stats["t"] += dt
         # bookkeeping: routing of processed rows, cache advance, sampled tokens
         for j, i in enumerate(dsl):
@@ -858,6 +904,17 @@ def run(a):
                 log("PREFLIGHT FAILED: stopping (in-flight sequences dropped, finished ones kept)")
                 meta_f.close()
                 sys.exit(3)
+            prof_left = a.profile_steps
+        if a.mem_trace:                                          # host-memory leak hunt: one line per step
+            st_ = open("/proc/self/status").read()
+            rss = int(st_.split("VmRSS:")[1].split()[0]) / 2**20
+            try:
+                hs = torch.cuda.host_memory_stats(); hp = hs.get("allocated_bytes.current", hs.get("reserved_bytes.current", 0)) / 2**30
+            except Exception:
+                hp = -1
+            log(f"MEM step {stats['steps']} rows {plan.R} (dec {len(dsl)}): rss {rss:.2f} GiB, avail {host_avail_gb():.1f} GB, "
+                f"torch host-alloc {hp:.2f} GiB, slots live {sum(1 for x in slots if x is not None)}, "
+                f"held tokens {sum(len(x.ids) for x in slots if x is not None)}")
         if time.time() - t_rep > a.report_s or not any(slots):
             el = time.time() - t_start
             log(f"step {stats['steps']}: {len(dsl)} decode + {plan.R - len(dsl)} prefill rows, {dt:.2f}s; run total "
@@ -866,6 +923,9 @@ def run(a):
                 f"{[round(torch.cuda.max_memory_allocated(d) / 2**30, 1) for d in devs]} GiB; host avail {host_avail_gb():.0f} GB")
             t_rep = time.time()
         if a.max_steps and stats["steps"] >= a.max_steps:
+            break
+        if a.stop_at and time.time() > a.stop_at:
+            log(f"deadline reached: stopping with {sum(1 for x in slots if x is not None)} sequences in flight (dropped)")
             break
     el = time.time() - t_start
     log(f"finished: {stats['steps']} steps, {stats['dec_tok']} sampled tokens in {el:.0f}s ({stats['dec_tok'] / el:.2f} tok/s); "
@@ -888,7 +948,7 @@ def check(a):
     recs = [json.loads(l) for l in open(f"{a.prompts}/prompts.jsonl")]
     long_ = [r for r in recs if 700 <= r["n_tok"] <= 1400][:2]
     seqs = [r["ids"] for r in long_]
-    model = Model(layers, [dev], a.mode, 2, 2048, G=a.group, ram_tier_gb=a.ram_tier_gb, headroom_gib=a.headroom, gpu_tier_cap_gib=a.gpu_tier_cap_gib, stage_slots=a.stage_slots, ram_reserve_gb=a.ram_reserve_gb)
+    model = Model(layers, [dev], a.mode, 2, 2048, G=a.group, ram_tier_gb=a.ram_tier_gb, headroom_gib=a.headroom, gpu_tier_cap_gib=a.gpu_tier_cap_gib, stage_slots=a.stage_slots, ram_reserve_gb=a.ram_reserve_gb, prefetch=a.prefetch, ram_cap_gb=a.ram_cap_gb)
     ndec = a.check_decode
     # reference: whole sequences (prompt + the next ndec "decoded" tokens = taken from the other prompt as filler)
     full = [s + seqs[1 - i][:ndec] for i, s in enumerate(seqs)]
@@ -972,7 +1032,7 @@ def bench(a):
     layers = parse_layers(a.layers)
     dev = torch.device("cuda:0")
     model = Model(layers, [dev], a.mode, a.batch, a.maxctx, G=a.group, native_budget_gib=a.native_vram_gib,
-                  ram_tier_gb=a.ram_tier_gb, headroom_gib=a.headroom, gpu_tier_cap_gib=a.gpu_tier_cap_gib, stage_slots=a.stage_slots, ram_reserve_gb=a.ram_reserve_gb)
+                  ram_tier_gb=a.ram_tier_gb, headroom_gib=a.headroom, gpu_tier_cap_gib=a.gpu_tier_cap_gib, stage_slots=a.stage_slots, ram_reserve_gb=a.ram_reserve_gb, prefetch=a.prefetch, ram_cap_gb=a.ram_cap_gb)
     model.timing = True
     for hm in model.H.values():                         # fill caches with random keys so attention cost is real
         hm.K.normal_(); hm.V.normal_()
@@ -1107,6 +1167,11 @@ def main():
     ap.add_argument("--bench-out", default="")
     ap.add_argument("--bench-warm", type=int, default=10)
     ap.add_argument("--cprofile", action="store_true")
+    ap.add_argument("--mem-trace", action="store_true")
+    ap.add_argument("--prefetch", action="store_true", help="stage each layer's whole RAM tier one MoE layer ahead")
+    ap.add_argument("--stop-at", type=float, default=0, help="unix time: no new prompts 30 min before, stop at it")
+    ap.add_argument("--profile-steps", type=int, default=0, help="after the preflight: CUDA-event profile of N steps")
+    ap.add_argument("--ram-cap-gb", type=float, default=130.0, help="max pinned RAM tier (auto mode)")
     ap.add_argument("--tiers-file", default="")
     ap.add_argument("--stage-slots", type=int, default=32, help="RAM-tier staging slots per buffer per GPU (rounds beyond)")
     ap.add_argument("--ram-reserve-gb", type=float, default=112.0, help="auto RAM tier = MemAvailable - this (cap 130 GB)")
