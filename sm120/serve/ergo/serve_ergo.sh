@@ -25,7 +25,7 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   -e NQ_HOME=/nq -e ERGO_NQ=/nqart -e ERGO_NQ_CODE=/nq/sm120/serve/ergo \
   -e ERGO_NHOT=${NHOT:-70} -e ERGO_HOT=${HOT:-float} \
   -e ERGO_BUILD=/ergobuild/moe -e NQ_BUILD=/ergobuild/nqb -e TORCH_CUDA_ARCH_LIST=12.0a -e CUDA_HOME=/usr/local/cuda \
-  -e TRITON_CACHE_DIR=/ergobuild/triton -e CPATH=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include \
+  -e TRITON_CACHE_DIR=/ergobuild/triton -e CPATH=/ergobuild/inc \
   -e ERGO_LMPF=${LMPF:-1} -e ERGO_LMPF_MIN=${LMPF_MIN:-2048} \
   $EXTRA_ENV \
   -v $NQ:/nq:ro -v $BUILD:/ergobuild -v $ART:/nqart:ro -v /pool/jarrelscy/models:/pool/jarrelscy/models:ro \
