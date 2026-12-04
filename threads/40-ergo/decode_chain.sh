@@ -10,16 +10,17 @@
 #   C3  no enc_layer.py / fin_layer.py process on the host, and no GPU compute app whose command line is one of them
 #   C4  every GPU 0-3 has <= 4 GiB used (the root hai-ml cxr server holds ~1.8 GiB on GPU 1; anything bigger = someone
 #       else's job: wait, never kill)
-#   C5  host MemAvailable >= 215 GB at start (pinned RAM tier = MemAvailable - 115 GB, capped at 130 GB: >= 100 GB
-#       pinned, and >= 90 GB stays available after the load transients). Fallback: once C1-C4 have held for 30 min,
-#       MemAvailable >= 190 GB is accepted (pinned >= 75 GB; logged), so other jobs' RAM cannot park the GPUs forever.
-# Steps (stop at the first failure; RAM guard: MemAvailable < 90 GB on 2 polls 15 s apart -> TERM the step, chain stops):
-#   1  ergo_decode.py run, NQ, 4 GPUs, maxctx 8192, batch 32, ROUTER-EXACT L4: every routed expert whose L4 residual is
+#   C5  host MemAvailable >= 190 GB at start (pinned RAM tier = MemAvailable - 104 GB, capped at 130 GB: >= 86 GB
+#       pinned; >= ~90 GB stays available after the load, >= ~78 during it). Fallback: once C1-C4 have held for 30 min,
+#       MemAvailable >= 185 GB is accepted (logged), so other jobs' RAM cannot park the GPUs forever.
+# Steps (stop at the first failure; RAM guard: MemAvailable < 75 GB on 2 polls 15 s apart -> TERM the step, chain stops;
+#   user hard floor 60 GB):
+#   1  ergo_decode.py run, NQ, 4 GPUs, maxctx 6144, batch 24 (2026-12-04 OOM fix: best L4 share), ROUTER-EXACT L4: every routed expert whose L4 residual is
 #      resident decodes at L4 (GPU tier: top train-share residuals that fit next to base planes + KV + 6 GiB headroom;
 #      pinned RAM tier: the next ones, staged per layer per step on a copy stream), the rest at L2. Target 1.5M decoded
 #      tokens; NQ top-64 log-probs saved per decoded token; per-step per-layer L4 share in RUN/l4frac.f32.
 #      In-process preflight after >= 10 min / 3000 sampled tokens: >= 8 tok/s, mean logp >= -2.0, distinct 4-grams >= 0.5,
-#      L4 share of routed >= 0.70 (exit 3 = preflight failed -> stop). Resumable: rerunning skips finished prompts.
+#      L4 share of routed >= 0.75 (exit 3 = preflight failed -> stop). Resumable: rerunning skips finished prompts.
 #   2  tf_export.py -> TF corpus (8192-token windows)
 #   3  cap_fwd.py --routing-only --gen-top, 4 ranks (one per GPU) -> native ids / p / rho per layer + native top-64
 #      log-probs on the decoded positions
@@ -88,14 +89,14 @@ EOF
     for l in $used; do [ "${l#*,}" -gt 4096 ] && busy="$busy GPU${l%,*}=${l#*,}MiB"; done
     echo "C4 GPU memory used: $(echo $used | tr '\n' ' ') -> ${busy:+busy:}${busy:-ok}"; [ -z "$busy" ] || ok=1
     local av; av=$(avail_gb)
-    local need=215
+    local need=190
     if [ $ok -eq 0 ]; then
         [ -z "$OK14_SINCE" ] && OK14_SINCE=$(date +%s)
-        [ $(( $(date +%s) - OK14_SINCE )) -ge 1800 ] && need=190
+        [ $(( $(date +%s) - OK14_SINCE )) -ge 1800 ] && need=185
     else
         OK14_SINCE=""
     fi
-    echo "C5 host MemAvailable ${av} GB (need >= $need$([ $need -eq 190 ] && echo ', fallback after C1-C4 held 30 min'))"
+    echo "C5 host MemAvailable ${av} GB (need >= $need$([ $need -eq 185 ] && echo ', fallback after C1-C4 held 30 min'))"
     [ "$av" -ge $need ] || ok=1
     return $ok
 }
@@ -108,9 +109,9 @@ guarded() {
         local alive=0
         for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
         [ $alive -eq 0 ] && break
-        if [ "$(avail_gb)" -lt 90 ]; then low=$((low + 1)); else low=0; fi
+        if [ "$(avail_gb)" -lt 75 ]; then low=$((low + 1)); else low=0; fi
         if [ $low -ge 2 ]; then
-            echo "$(ts) RAM GUARD: MemAvailable $(avail_gb) GB < 90 twice -> TERM ${pids[*]}"
+            echo "$(ts) RAM GUARD: MemAvailable $(avail_gb) GB < 75 twice -> TERM ${pids[*]}"
             for p in "${pids[@]}"; do pkill -TERM -P "$p" 2>/dev/null; kill -TERM "$p" 2>/dev/null; done
             sleep 30
             for p in "${pids[@]}"; do pkill -KILL -P "$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; done
@@ -146,9 +147,9 @@ if [ "$GEN" -ge "$TARGET" ]; then
     echo "$(ts) STEP 1 skipped: $GEN decoded tokens already >= target $TARGET"
 else
 echo "$(ts) STEP 1 decode -> $RUN (log $RUN/decode.log; $GEN decoded tokens before)"
-guarded "CUDA_VISIBLE_DEVICES=0,1,2,3 $PY ergo_decode.py run --mode nq --gpus 0,1,2,3 --layers 0-63 --batch 32 \
-    --maxctx 8192 --max-new 7680 --target-gen $TARGET --group 8 --ram-tier-gb -1 --headroom 6 --preflight-s 600 \
-    --preflight-min-gen 3000 --preflight-min-tps 8 --preflight-min-l4 0.70 --report-s 300 --out $RUN >> $RUN/decode.log 2>&1"
+guarded "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0,1,2,3 $PY ergo_decode.py run --mode nq --gpus 0,1,2,3 --layers 0-63 --batch 24 \
+    --maxctx 6144 --max-new 5632 --target-gen $TARGET --group 8 --ram-tier-gb -1 --ram-reserve-gb 104 --headroom 6 --stage-slots 32 \
+    --preflight-s 600 --preflight-min-gen 3000 --preflight-min-tps 8 --preflight-min-l4 0.75 --report-s 300 --out $RUN >> $RUN/decode.log 2>&1"
 rc=$?
 grep -E "PREFLIGHT|tier plan|finished" "$RUN/decode.log" | tail -5
 fi
