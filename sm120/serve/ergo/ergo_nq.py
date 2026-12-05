@@ -782,17 +782,41 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         nr = torch.zeros(T * TOPK, Hc, dtype=torch.bfloat16, device=dev)
         wf, idf = w.reshape(-1).float(), ids.reshape(-1)
 
-        RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per all-reduce (bf16 [RC, H] buffer)
-        buf = torch.empty(RC, H, dtype=torch.bfloat16, device=dev); bri = torch.empty(RC, dtype=torch.long, device=dev)
-        fill = [0]
+        RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per collective (bf16 [RC, H] buffers)
+        ASYNC = RS and os.environ.get("ERGO_PF_ASYNC", "1") == "1"
+        nbuf = 2 if ASYNC else 1
+        bufs = [torch.empty(RC, H, dtype=torch.bfloat16, device=dev) for _ in range(nbuf)]
+        bris = [torch.empty(RC, dtype=torch.long, device=dev) for _ in range(nbuf)]
+        cur = [0]; fill = [0]; pend = [None] * nbuf
+        if ASYNC:
+            from vllm.distributed import get_tp_group
+            pg = get_tp_group().device_group
+            outs = [torch.empty(RC, Hc, dtype=torch.bfloat16, device=dev) for _ in range(nbuf)]
+
+        def finish(k):
+            """complete buffer k's reduce-scatter: norm over the full row (sum of squares all-reduced) on our columns"""
+            work, n = pend[k]; pend[k] = None
+            work.wait()
+            y = outs[k][:n].float(); ri = bris[k][:n]
+            ss = y.square().sum(-1)
+            torch.distributed.all_reduce(ss, group=pg)
+            nr[ri] = (y * torch.rsqrt(ss / H + eps)[:, None] * norm_scale[idf[ri], c0:c0 + Hc]).to(torch.bfloat16)
 
         def flush():
             n = fill[0]
             if not n:
                 return
             _tick("pf_sink")
-            ri = bri[:n]
-            if RS:
+            k = cur[0]; buf = bufs[k]; ri = bris[k][:n]
+            if ASYNC:
+                # issue this buffer's reduce-scatter (NCCL runs on its own stream, overlapping the next groups' math);
+                # it is completed when the buffer comes round again or at the end: the same collective order on all ranks
+                inp = buf[:n].view(n, tp, Hc).transpose(0, 1).contiguous()          # [tp, n, Hc]: chunk r -> rank r
+                w = torch.distributed.reduce_scatter_tensor(outs[k][:n], inp, group=pg, async_op=True)
+                pend[k] = (w, n); cur[0] = (k + 1) % nbuf
+                if pend[cur[0]] is not None:
+                    finish(cur[0])
+            elif RS:
                 y = tensor_model_parallel_reduce_scatter(buf[:n], dim=-1).float()          # [n, H/tp] reduced
                 ss = tensor_model_parallel_all_reduce(y.square().sum(-1))                   # [n] fp32
                 rstd = torch.rsqrt(ss / H + eps)[:, None]
@@ -803,6 +827,15 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             fill[0] = 0
             _tick("pf_flush")
 
+        def drain():
+            flush()
+            if ASYNC:
+                for _ in range(nbuf):
+                    k = cur[0]
+                    if pend[k] is not None:
+                        finish(k)
+                    cur[0] = (k + 1) % nbuf
+
         def sink(ri, y):
             # one expert's route rows. The buffer is always filled to exactly RC rows before a flush, so the number and
             # sizes of the all-reduces depend only on T (never on routing): a routing tie resolved differently on one
@@ -810,7 +843,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             a0, n = 0, len(ri)
             while a0 < n:
                 m = min(n - a0, RC - fill[0])
-                buf[fill[0]:fill[0] + m] = y[a0:a0 + m]; bri[fill[0]:fill[0] + m] = ri[a0:a0 + m]; fill[0] += m; a0 += m
+                bufs[cur[0]][fill[0]:fill[0] + m] = y[a0:a0 + m]; bris[cur[0]][fill[0]:fill[0] + m] = ri[a0:a0 + m]
+                fill[0] += m; a0 += m
                 if fill[0] == RC:
                     flush()
         _tick("start")
@@ -823,7 +857,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             prefill_rows_batched(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
         else:
             prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
-        flush()
+        drain()
         if h is not None:
             RT.lmpf.release(h)
         _tick("pf_tail")
