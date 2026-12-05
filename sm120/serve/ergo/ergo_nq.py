@@ -1214,7 +1214,19 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             for wk in WIN["sh_works"]:
                 wk.wait()
             sc_, eps_ = _SHN[L]; nr3 = nr.view(T, TOPK, Hc); wt = w.float()
-            for o, nk in WIN["offs"]:
+            fr = _knob("wfin_rows", int(os.environ.get("ERGO_WFIN_ROWS", "0")))   # >0: finalize merged ranges of <= fr rows
+            rng = list(WIN["offs"])
+            if fr > 0:                              # fewer, larger collectives (same per-row math)
+                rng, cur_ = [], None
+                for o, nk in WIN["offs"]:
+                    if cur_ is not None and cur_[1] + nk <= fr and cur_[0] + cur_[1] == o:
+                        cur_ = (cur_[0], cur_[1] + nk)
+                    else:
+                        if cur_ is not None:
+                            rng.append(cur_)
+                        cur_ = (o, nk)
+                rng.append(cur_)
+            for o, nk in rng:
                 acc = torch.zeros(nk, Hc, dtype=torch.float32, device=dev)
                 for k in range(TOPK):
                     acc += nr3[o:o + nk, k].float() * wt[o:o + nk, k, None]
