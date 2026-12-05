@@ -144,15 +144,37 @@ def part_c(a, res):
     print("C", json.dumps(res["C"]), flush=True)
 
 
+def part_d(a, res):
+    """Anthropic /v1/messages multi-turn (Claude Code style): the system prompt ends in a changing
+    <total_tokens>N tokens left</total_tokens> line each turn; with the serving.py fix the prefix still matches."""
+    skip = a.skip + a.len + 400000; sysp = "You are Claude Code, an interactive CLI agent. Follow the user's instructions.\n" + \
+        detok(corpus_ids(3000, skip)); skip += 4000
+    msgs = []; turns = []; left = 180000
+    for i, n in enumerate([4000, 1500, 3000, 800, 2500, 1200][:max(3, a.turns - 2)]):
+        msgs.append({"role": "user", "content": detok(corpus_ids(n, skip))}); skip += n + 500
+        body = {"model": "local", "max_tokens": 48, "temperature": 0.0,
+                "system": sysp + f"\n<total_tokens>{left} tokens left</total_tokens>", "messages": msgs}
+        mb = metrics(); t = time.time(); r = post("/v1/messages", body); dt = time.time() - t; md = mdelta(mb, metrics())
+        txt = "".join(c.get("text", "") for c in r.get("content", []) if c.get("type") == "text")
+        msgs.append({"role": "assistant", "content": txt or "ok"})
+        q = sum(v for k, v in md.items() if "prefix_cache_queries" in k); h = sum(v for k, v in md.items() if "prefix_cache_hits" in k)
+        u = r.get("usage", {})
+        tr = dict(turn=i, t=round(dt, 2), input_tokens=u.get("input_tokens"), cache_read=u.get("cache_read_input_tokens"),
+                  hit_rate=round(h / q, 3) if q else None, metrics=md)
+        turns.append(tr); print("D", json.dumps(tr), flush=True)
+        left -= 7000
+    res["D"] = dict(turns=turns)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--len", type=int, default=49152); ap.add_argument("--skip", type=int, default=4200000)
     ap.add_argument("--turns", type=int, default=8); ap.add_argument("--out", default="")
-    ap.add_argument("--parts", default="A,B,C")
+    ap.add_argument("--parts", default="A,B,C,D")
     a = ap.parse_args(); res = {}
     for p in a.parts.split(","):
         try:
-            dict(A=part_a, B=part_b, C=part_c)[p](a, res)
+            dict(A=part_a, B=part_b, C=part_c, D=part_d)[p](a, res)
         except Exception as ex:                     # keep going: one broken part must not hide the others
             import traceback; res[p] = dict(error=repr(ex)); print(p, "ERROR", repr(ex), flush=True); traceback.print_exc()
     if a.out:
