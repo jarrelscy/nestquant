@@ -1,0 +1,160 @@
+"""Prefix-cache gate (correctness + effectiveness + DSpark acceptance after a hit) for the Ergo NQ server.
+
+  python pcache_gate.py [--len 49152] [--skip 4200000] [--turns 8] [--out pcache.json]
+
+A  correctness: one long raw-token prompt P (--len), greedy 64 tokens with per-token logprobs:
+     cold1 / cold2 (fresh cache_salt each: repeat floor), warm_mid (cache P[:mid] first, mid not block aligned, then P:
+     suffix >= 2048 -> LMPFW window starting at num_computed_tokens > 0), warm_small (cache P[:len-1000], then P: suffix
+     < 2048 -> live hot-set path). Pass = same greedy tokens as cold1 and max |dlogprob| within the cold1/cold2 floor
+     (+ 1e-3 slack); the server log 'done:' lines show the LMPFW start (= cached tokens).
+B  effectiveness: tb4-like chat loop (system + growing history; user turns of 0.5-8K tokens of corpus text, assistant
+     replies of 96 tokens appended verbatim) up to ~--maxtok tokens: per-turn TTFT, prompt tokens, cached tokens
+     (usage.prompt_tokens_details when given) and the /metrics prefix-cache counters; template check = longest common
+     prefix of turn n's rendered prompt (+ its reply) with turn n+1's (/tokenize with messages).
+C  DSpark acceptance (spec_decode counters in /metrics) for a 256-token greedy continuation cold vs after a hit.
+"""
+import argparse, json, random, re, time, urllib.request
+import numpy as np
+from common import post, URL, key
+
+
+def corpus_ids(n, skip=0):
+    t = np.load("/data/Jarrel/ergo-nq/corpus/tokens.npy", mmap_mode="r")
+    out = []
+    for w in range(t.shape[0]):
+        out.extend(int(x) for x in t[w] if x > 3)
+        if len(out) >= n + skip:
+            break
+    return out[skip:skip + n]
+
+
+def metrics():
+    req = urllib.request.Request(URL + "/metrics", headers={"Authorization": f"Bearer {key()}"})
+    txt = urllib.request.urlopen(req, timeout=60).read().decode()
+    m = {}
+    for ln in txt.splitlines():
+        if ln.startswith("#"):
+            continue
+        mm = re.match(r'^(vllm:[a-z_]*(?:prefix_cache|spec_decode)[a-z_]*)(\{[^}]*\})?\s+([0-9.eE+-]+)$', ln)
+        if mm:
+            k = mm.group(1) + (re.sub(r'model_name="[^"]*",?|engine="[^"]*",?', "", mm.group(2) or "").replace("{}", ""))
+            m[k] = m.get(k, 0.0) + float(mm.group(3))
+    return m
+
+
+def mdelta(a, b):
+    return {k: round(b[k] - a.get(k, 0.0), 3) for k in b if b[k] - a.get(k, 0.0)}
+
+
+def gen(prompt, salt, n=64, ret_logprobs=True):
+    body = {"model": "local", "prompt": prompt, "max_tokens": n, "temperature": 0.0, "ignore_eos": True}
+    if ret_logprobs:
+        body["logprobs"] = 1
+    if salt:
+        body["cache_salt"] = salt
+    t = time.time(); r = post("/v1/completions", body); dt = time.time() - t
+    c = r["choices"][0]; lp = c.get("logprobs") or {}
+    return dict(text=c["text"], toks=lp.get("tokens"), lps=lp.get("token_logprobs"), t=dt, usage=r.get("usage"))
+
+
+def cmp(a, b):
+    same = a["toks"] == b["toks"]
+    n = min(len(a["lps"]), len(b["lps"]))
+    d = [abs(x - y) for x, y in zip(a["lps"][:n], b["lps"][:n]) if x is not None and y is not None]
+    fd = next((i for i in range(n) if a["toks"][i] != b["toks"][i]), None)
+    return dict(same_tokens=same, first_tok_diff=fd, max_dlp=max(d) if d else None, mean_dlp=float(np.mean(d)) if d else None)
+
+
+def part_a(a, res):
+    P = corpus_ids(a.len, a.skip); tag = f"{random.getrandbits(32):08x}"
+    mid = int(a.len * 0.73) | 1                                  # not block aligned; suffix >= 2048
+    out = {}
+    out["cold1"] = gen(P, f"c1-{tag}"); out["cold2"] = gen(P, f"c2-{tag}")
+    gen(P[:mid], f"wm-{tag}", n=1, ret_logprobs=False); out["warm_mid"] = gen(P, f"wm-{tag}")
+    gen(P[:a.len - 1000], f"ws-{tag}", n=1, ret_logprobs=False); out["warm_small"] = gen(P, f"ws-{tag}")
+    out["warm_full"] = gen(P, f"c1-{tag}")                       # whole prompt cached (only the last block recomputed)
+    floor = cmp(out["cold1"], out["cold2"])
+    rep = dict(len=a.len, mid=mid, floor=floor, times={k: round(v["t"], 2) for k, v in out.items()})
+    ok = True
+    for k in ("warm_mid", "warm_small", "warm_full"):
+        c = cmp(out["cold1"], out[k]); rep[k] = c
+        tol = (floor["max_dlp"] or 0.0) + 1e-3
+        c["pass"] = bool(c["same_tokens"] and (c["max_dlp"] or 0.0) <= tol)
+        ok &= c["pass"]
+    rep["pass"] = ok
+    res["A"] = rep
+    print("A", json.dumps(rep), flush=True)
+
+
+def detok(ids):
+    return post("/detokenize", {"model": "local", "tokens": ids})["prompt"]
+
+
+def tok_msgs(msgs):
+    return post("/tokenize", {"model": "local", "messages": msgs, "add_generation_prompt": True})["tokens"]
+
+
+def part_b(a, res):
+    rng = random.Random(7); skip = a.skip + a.len + 100000
+    sizes = [512, 6000, 1500, 8000, 3000, 700, 5000, 2500, 8000, 1200][:a.turns]
+    msgs = [{"role": "system", "content": "You are a coding agent working in a Linux terminal. Be concise."}]
+    turns = []; prev = None; m0 = metrics()
+    for i, n in enumerate(sizes):
+        txt = detok(corpus_ids(n, skip)); skip += n + 1000
+        msgs.append({"role": "user", "content": f"Turn {i}: here is more of the file, summarise what changed.\n" + txt})
+        toks = tok_msgs(msgs)
+        lcp = None
+        if prev is not None:
+            lcp = next((j for j in range(min(len(prev), len(toks))) if prev[j] != toks[j]), min(len(prev), len(toks)))
+        mb = metrics(); t = time.time()
+        body = {"model": "local", "messages": msgs, "max_tokens": 96, "temperature": 0.0, "stream": True,
+                "stream_options": {"include_usage": True}}
+        r = post("/v1/chat/completions", body, stream=True); t1 = None; reply = []; usage = None
+        for raw in r:
+            ln = raw.decode().strip()
+            if not ln.startswith("data:") or ln.endswith("[DONE]"):
+                continue
+            d = json.loads(ln[5:])
+            usage = d.get("usage") or usage
+            for c in d.get("choices", []):
+                dl = c.get("delta") or {}
+                piece = dl.get("content") or ""
+                if (piece or dl.get("reasoning_content") or dl.get("reasoning")) and t1 is None:
+                    t1 = time.time()
+                reply.append(piece)
+        ttft = (t1 or time.time()) - t
+        md = mdelta(mb, metrics())
+        msgs.append({"role": "assistant", "content": "".join(reply)})
+        after = tok_msgs(msgs[:-1] + [msgs[-1]])            # this turn's prompt + reply as the next turn will render it
+        prev = after
+        tr = dict(turn=i, new_user_tok=n, prompt_tok=len(toks), ttft=round(ttft, 2),
+                  cached=(usage or {}).get("prompt_tokens_details", {}) and usage["prompt_tokens_details"].get("cached_tokens"),
+                  lcp_prev=lcp, metrics=md)
+        turns.append(tr); print("B", json.dumps(tr), flush=True)
+    res["B"] = dict(turns=turns, metrics_total=mdelta(m0, metrics()))
+
+
+def part_c(a, res):
+    P = corpus_ids(32768, a.skip + 2000000); tag = f"{random.getrandbits(32):08x}"
+    m0 = metrics(); c = gen(P, f"dc-{tag}", n=256); m1 = metrics()
+    w = gen(P, f"dc-{tag}", n=256); m2 = metrics()
+    acc = lambda d: {k: v for k, v in d.items() if "spec_decode" in k}
+    res["C"] = dict(cold=acc(mdelta(m0, m1)), warm=acc(mdelta(m1, m2)), same_tokens=c["toks"] == w["toks"],
+                    t_cold=round(c["t"], 2), t_warm=round(w["t"], 2))
+    print("C", json.dumps(res["C"]), flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--len", type=int, default=49152); ap.add_argument("--skip", type=int, default=4200000)
+    ap.add_argument("--turns", type=int, default=8); ap.add_argument("--out", default="")
+    ap.add_argument("--parts", default="A,B,C")
+    a = ap.parse_args(); res = {}
+    for p in a.parts.split(","):
+        dict(A=part_a, B=part_b, C=part_c)[p](a, res)
+    if a.out:
+        json.dump(res, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()
