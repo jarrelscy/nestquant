@@ -150,7 +150,7 @@ def make(EN):
             top = cand[:s.n]
             if s.tier is None:
                 return top
-            slack = int(os.environ.get("ERGO_RING_SLACK", "32"))
+            slack = int(os.environ.get("ERGO_RING_SLACK", "0"))   # 32 cost L4 share 0.71 -> 0.60
             ext = [e for e in cand[s.n:s.n + slack] if (L, e) in s.tmap]
             if ext:
                 nonres = [e for e in top if (L, e) not in s.tmap]
