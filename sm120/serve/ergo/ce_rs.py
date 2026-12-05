@@ -11,6 +11,21 @@ import os
 import torch
 
 _M = {}
+_INST = {}
+
+
+def get(rank, tp, dev, rc, hc, nslot=4):
+    """per-process CERS (collective on first call: every TP rank must call it at the same point)"""
+    k = (rc, hc, nslot)
+    if k not in _INST:
+        from vllm.distributed import get_tp_group
+        import torch.distributed as dist
+        cg = get_tp_group().cpu_group
+
+        def ago(o):
+            out = [None] * tp; dist.all_gather_object(out, o, group=cg); return out
+        _INST[k] = CERS(rank, tp, dev, rc, hc, nslot, ago)
+    return _INST[k]
 
 
 def ext():
@@ -67,9 +82,12 @@ class CERS:
             ev1 = torch.cuda.Event(); ev1.record(s.cs)
         return ev1
 
-    def finish(s, slot, inp, n, out):
-        """compute stream: wait for the peers' chunks of this slot, out[:n] = sum over ranks (rank order)"""
+    def finish(s, slot, inp, n, out, sent=None):
+        """compute stream: wait for the peers' chunks of this slot, out[:n] = sum over ranks (rank order). sent = the
+        event send() returned: inp must outlive our own outgoing copies (the allocator may reuse it after this call)"""
         e = s.epoch[slot]; m = s.m; tp, r = s.tp, s.r
+        if sent is not None:
+            torch.cuda.current_stream().wait_event(sent)
         for q in range(tp):
             if q != r:
                 m.spin(s._flag(r, slot, q), 1, e, s.timeouts)
