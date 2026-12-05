@@ -376,6 +376,10 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     NE, TOPK, H, I = EN.NE, EN.TOPK, EN.H, EN.I
     import os
     _GEMM[0] = EN._knob("pff_gemm", os.environ.get("ERGO_PFF_GEMM", "triton"))   # runtime knob (idle only)
+    for nm, ev in (("UP", "ERGO_PFF_UP"), ("DN", "ERGO_PFF_DN")):                 # tile knobs pff_up / pff_dn "BM,BK,W,S"
+        v = EN._knob("pff_" + nm.lower(), os.environ.get(ev, "64,64,4,3"))
+        bm, bk, w_, st_ = (int(t) for t in v.split(","))
+        setattr(Cfg, nm + "_BM", bm); setattr(Cfg, nm + "_BK", bk); setattr(Cfg, nm + "_W", w_); setattr(Cfg, nm + "_S", st_)
     T = x.shape[0]; dev = x.device; G = Wa.shape[0]
     table = ly.table if table is None else table
     x = x.contiguous()
