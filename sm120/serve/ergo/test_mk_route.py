@@ -43,7 +43,7 @@ cnt = torch.zeros(256, device=dev)
 for T in (1, 2, 4, 8, 9, 16):
     x = torch.randn(T, 8192, device=dev).to(torch.bfloat16)
     lg = torch.mm(x, Wg.t(), out_dtype=torch.float32)
-    i1, w1, xh1, lg1 = MK.router(x, Wg, b, 2.5)
+    i1, w1, xh1, lg1 = MK.router(x, Wg, b, 2.5, version=1)
     i0, w0, _ = MK.route(lg, b, 2.5, x)
     rel = ((lg1 - lg).abs().max() / lg.abs().max()).item()
     def cur():
@@ -56,6 +56,8 @@ for T in (1, 2, 4, 8, 9, 16):
         cnt.index_add_(0, i_.reshape(-1), (~bad).float()[:, None].expand(T, 8).reshape(-1))
         return x.half()
     t_cur = tm(cur); t_route = tm(lambda: (torch.mm(x, Wg.t(), out_dtype=torch.float32), MK.route(lg, b, 2.5, x, cnt=cnt)))
-    t_router = tm(lambda: MK.router(x, Wg, b, 2.5, cnt=cnt))
+    t_router = tm(lambda: MK.router(x, Wg, b, 2.5, cnt=cnt, version=1)); t_router2 = tm(lambda: MK.router(x, Wg, b, 2.5, cnt=cnt))
+    i2, w2, _, lg2 = MK.router(x, Wg, b, 2.5); rel2 = ((lg2 - lg).abs().max() / lg.abs().max()).item()
     print(f"T={T:2d}: logits rel diff {rel:.2e}, ids equal {torch.equal(i1, i0)}, w equal {torch.equal(w1, w0)} | "
-          f"current path {t_cur:5.1f} us, mm+mk_route {t_route:5.1f} us, mk_router {t_router:5.1f} us", flush=True)
+          f"current path {t_cur:5.1f} us, mm+mk_route {t_route:5.1f} us, mk_router {t_router:5.1f} us, mk_router2 {t_router2:5.1f} us "
+          f"(logits rel {rel2:.1e}, ids equal {torch.equal(i2, i0)})", flush=True)

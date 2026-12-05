@@ -99,7 +99,7 @@ def route(logits, bias, rsf, x, cnt=None, pad=None, renorm_mode=None, xh=None):
 _RD = {}
 
 
-def router(x, Wg, bias, rsf, cnt=None, pad=None, renorm_mode=None):
+def router(x, Wg, bias, rsf, cnt=None, pad=None, renorm_mode=None, version=2):
     """fused router GEMV (bf16 x [T, H] . Wg [256, H]^T, fp32) + route(): (ids, w, x fp16, logits)"""
     T = x.shape[0]; dev = x.device
     if dev not in _RD:
@@ -109,7 +109,7 @@ def router(x, Wg, bias, rsf, cnt=None, pad=None, renorm_mode=None):
     xh = torch.empty(x.shape, dtype=torch.float16, device=dev)
     rm = int(os.environ.get("ERGO_MK_RENORM", "0")) if renorm_mode is None else renorm_mode
     ext().router(x, Wg, logits, bias, float(rsf), rm, xh, ids, w, 0 if cnt is None else cnt.data_ptr(),
-                 0 if pad is None else pad.data_ptr(), _RD[dev])
+                 0 if pad is None else pad.data_ptr(), _RD[dev], version)
     return ids, w, xh, logits
 
 

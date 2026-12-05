@@ -849,8 +849,33 @@ def _mk_side(dev):
     return _MKS[dev]
 
 
+class _MkResNormKernel:
+    """stands in for vllm.models.ergo.ops._residual_norm_kernel (looked up at call time by _residual_norm_impl):
+    decode rows (T <= 16, H 8192) run mk_resnorm (4-CTA cluster per row), everything else the original Triton kernel"""
+
+    def __init__(s, orig):
+        s.orig = orig
+
+    def __getitem__(s, grid):
+        def launch(branch, shared, sscale, post_w, bcoef, rcoef, residual, next_w, res_out, next_in, hidden, eps, **kw):
+            T = residual.shape[0]
+            if (T <= MK_TMAX and hidden == 8192 and next_in.dtype == torch.bfloat16 and residual.dtype == torch.float32
+                    and (not kw.get("HAS_SHARED") or shared.dtype == torch.float32)):
+                import mk_decode
+                mk_decode.ext().resnorm(branch, shared if kw.get("HAS_SHARED") else None, sscale if kw.get("HAS_SHARED") else None,
+                                        post_w, bcoef, rcoef, residual, next_w, float(eps), res_out, next_in)
+            else:
+                s.orig[grid](branch, shared, sscale, post_w, bcoef, rcoef, residual, next_w, res_out, next_in, hidden, eps, **kw)
+        return launch
+
+
 def _mk_init():
     """IPC comm setup: eagerly, on every TP rank, before graph capture (warmup hook)"""
+    if os.environ.get("ERGO_MK_RN", "0") == "1":
+        import vllm.models.ergo.ops as _ops
+        if not isinstance(_ops._residual_norm_kernel, _MkResNormKernel):
+            _ops._residual_norm_kernel = _MkResNormKernel(_ops._residual_norm_kernel)
+            log.info("ergo MK: residual_norm -> mk_resnorm for T <= %d", MK_TMAX)
     if _MK and _MKC[0] is None:
         import mk_decode
         _MKC[0] = mk_decode.Comm.get()
