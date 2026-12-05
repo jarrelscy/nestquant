@@ -178,7 +178,7 @@ def test_engine_grant():
                                   vllm_config=types.SimpleNamespace(speculative_config=types.SimpleNamespace(max_num_new_slots_for_drafting=8)))
     sched._select_waiting_queue_for_scheduling = lambda: sched.waiting
     st = EG.State.__new__(EG.State); st.mnbt = 8192; st.n = dict(grants=0); st.warned = 0; st.dead = False; st.req = {}
-    st.saved = None; st.ready = lambda: 32768; st.kv_cap = lambda sched, r, w: w
+    st.saved = None; st.held = []; st.hold_t = {}; st.nohold = None; st.ready = lambda: 32768; st.kv_cap = lambda sched, r, w: w
     st.pre(sched)
     assert sched.max_num_scheduled_tokens == 32768 and sc.max_num_batched_tokens == 32768 + 8, (sched.max_num_scheduled_tokens, sc.max_num_batched_tokens)
     assert sched.max_num_running_reqs == 1
