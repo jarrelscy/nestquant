@@ -1020,7 +1020,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         nr = _palloc((T * TOPK, Hc), torch.bfloat16, dev, zero=True)
         wf, idf = w.reshape(-1).float(), ids.reshape(-1)
 
-        RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per collective (bf16 [RC, H] buffers)
+        RC = _knob("pf_rows", int(os.environ.get("ERGO_PF_ROWS", "8192")))  # route rows per collective (bf16 [RC, H] buffers; runtime knob, change only while idle: a benign summation-order control for KL gates)
         ASYNC = RS and os.environ.get("ERGO_PF_ASYNC", "1") == "1"
         nbuf = _knob("pf_nbuf", int(os.environ.get("ERGO_PF_NBUF", "2"))) if ASYNC else 1   # route-row RS buffers in flight (knob)
         bufs = [_palloc((RC, H), torch.bfloat16, dev) for _ in range(nbuf)]
