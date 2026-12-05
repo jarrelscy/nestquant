@@ -8,7 +8,8 @@
 #      MOUNTS extra "-v src:dst" mounts so symlink targets resolve (default: /nvme1,3,4,5 + /pool/jarrelscy/models if present)
 #      NHOT (level-4 slots per layer), MAXLEN, UTIL, KVMEM (bytes), MNBT (prefill chunk = layer-major window), SEQS,
 #      LMPF (1/0), LMPF_MIN, HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ..."),
-#      SPEC (speculative-config JSON, e.g. DSpark; adds --draft-kv-pool), CG (compilation-config JSON)
+#      SPEC (speculative-config JSON; adds --draft-kv-pool) or SPEC_K (DSpark draft tokens; DRAFT, DRAFT_SAMPLE, REJECT,
+#      DRAFT_POOL_FRAC), CG (compilation-config JSON)
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NQ=${NQ:-$(cd "$HERE/../../.." && pwd)}
@@ -38,7 +39,29 @@ if [ -z "${MOUNTS+x}" ]; then
 fi
 docker rm -f $NAME >/dev/null 2>&1 || true
 KV=( --kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window )
-CGDEF='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'   # CG overrides (spec decode: sizes k+1)
+CGDEF='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'   # CG overrides
+# DSpark (Amazon-FMR/Ergo-dspark): SPEC_K=<draft tokens> builds the recipe's speculative config for SM120: FA2 draft
+# attention (FLASH_ATTN; FA2 has no FP8 KV on SM120, so the draft KV stays BF16: kv_cache_dtype auto), probabilistic
+# drafts + block verification (DRAFT_SAMPLE / REJECT override), draft DRAFT (default the BF16 checkpoint; the FP8 one is
+# /pool/jarrelscy/models/Ergo-dspark-fp8). With any SPEC: ERGO_SPEC=1 (verify-batch predictor counts + reduce-scatter
+# finalize), decode CUDA graphs keyed by request count (the legacy token sizes [1,2,4,8] round to NO verify graph for
+# k+1 > 8), and KVMEM raised by the draft's private pool (--draft-kv-pool is carved out of the KV budget before the
+# shared pool, so without this the 1M shared pool shrinks): ~5120 B/token/GPU (5 layers x 2 KV heads/rank x 128 x K,V
+# BF16) x (SEQS x (1 + DRAFT_POOL_FRAC) x 32.8K window + 2 x MNBT) + 10% + 64 MiB.
+if [ -n "$SPEC_K" ] && [ -z "$SPEC" ]; then
+  DRAFT=${DRAFT:-/pool/jarrelscy/models/Ergo-dspark}
+  SPEC="{\"method\":\"dspark\",\"model\":\"$DRAFT\",\"num_speculative_tokens\":$SPEC_K,\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\",\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\",\"rejection_sample_method\":\"${REJECT:-block}\"}"
+fi
+if [ -n "$SPEC" ]; then
+  EXTRA_ENV="-e ERGO_SPEC=1 $EXTRA_ENV"
+  RS=""; for n in 1 2 4 8 16; do [ $n -le ${SEQS:-4} ] && RS="$RS${RS:+,}$n"; done
+  CGDEF="{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"decode_cudagraph_capture_request_sizes\":[$RS]}"
+  FRAC=${DRAFT_POOL_FRAC:-0}
+  POOLB=$(python3 -c "print(int(5120*(${SEQS:-4}*(1+$FRAC)*32800+2*${MNBT:-8192})*1.1+64*2**20))")
+  [ -n "$KVMEM" ] && KVMEM=$(( KVMEM + POOLB ))
+  EXTRA_ARGS="--draft-kv-pool-cache-fraction $FRAC $EXTRA_ARGS"
+  echo "DSpark: $SPEC | draft pool ~$((POOLB / 2**20)) MiB/GPU (KVMEM ${KVMEM:-unset}) | CG $CGDEF"
+fi
 [ -n "$KVMEM" ] && KV+=( --kv-cache-memory "$KVMEM" )
 docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g $DOCKER_OPTS \
   --ulimit memlock=-1 --ulimit stack=67108864 \

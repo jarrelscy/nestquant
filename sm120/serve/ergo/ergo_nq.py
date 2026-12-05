@@ -386,6 +386,47 @@ def _tick(name, t0=[0.0]):
     t0[0] = t   # prefill chunks up to this many tokens use the decode kernel
 BLOCK = 16                                          # predictor refresh (tokens per stream)
 _WARM = [False]                                     # True while vLLM warms up / captures graphs
+# Speculative decoding (DSpark draft, ERGO_SPEC=1; default off = behaviour unchanged). A verify batch is
+# n_req x (k+1) tokens, so up to SEQS*(k+1) tokens are decode steps, not prefill:
+#   * predictor counts are recorded for T <= ERGO_CNT_MAX (default 64 = 4 x 16) instead of T <= 2*BMAX, weighted 0
+#     for padding rows (forward_context.is_padding: a static buffer slice, graph-safe) and for rows the junk-id clamp
+#     replaced (otherwise padded / dummy rows add counts to experts 0..7);
+#   * ERGO_SPEC_RS=1 (default with ERGO_SPEC): decode-kernel batches of ERGO_SPEC_RS_MIN (2) <= T <= PF_DECODE_MAX
+#     finalize by reduce-scatter of the fp32 route rows + per-shard RMSNorm (row sum of squares all-reduced) +
+#     all-gather, like the prefill path:
+#     ~half the PCIe bytes of all-reducing [(8+1)T, H] fp32 (T = 9: 2.65 MB per layer).
+_SPEC = os.environ.get("ERGO_SPEC", "0") == "1"
+CNT_MAX = int(os.environ.get("ERGO_CNT_MAX", "64")) if _SPEC else 2 * BMAX
+_SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
+SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
+
+
+def _count_weights(bad, T):
+    """[T*TOPK] fp32 weights for the predictor's routing counts: 0 for clamped (junk-id) rows and padding rows"""
+    w = (~bad).float()
+    try:
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+        if is_forward_context_available():
+            p = get_forward_context().is_padding
+            if p is not None and p.shape[0] == T:
+                w = w * (~p).float()
+    except ImportError:                             # unit tests without vLLM
+        pass
+    return w[:, None].expand(T, TOPK).reshape(-1)
+
+
+def finalize_rs_shard(y, ss, w, ids, norm_scale_cols, eps):
+    """Reduce-scatter finalize, one TP rank's column shard. y fp32 [T*TOPK, Hc] = the rank's columns of the reduced
+    route rows, ss fp32 [T*TOPK] = all-reduced row sums of squares over all H columns, w [T, TOPK] route weights,
+    norm_scale_cols fp32 [NE, Hc] -> bf16 [T, Hc]: sum_k w[t,k] * bf16(rmsnorm(row(t,k)) * scale[e]) accumulated in
+    fp32 in k order (= ops.expert_rmsnorm_weighted_sum on these columns)."""
+    T = w.shape[0]
+    rstd = torch.rsqrt(ss / H + eps)[:, None]
+    nr = (y * rstd * norm_scale_cols[ids.reshape(-1)]).to(torch.bfloat16).view(T, TOPK, -1)
+    acc = torch.zeros(T, nr.shape[-1], dtype=torch.float32, device=y.device); wt = w.float()
+    for k in range(TOPK):
+        acc += nr[:, k].float() * wt[:, k, None]
+    return acc.to(torch.bfloat16)
 
 
 class Mailbox:
@@ -747,7 +788,9 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     bad = ((ids < 0) | (ids >= NE)).any(1) | (si[:, 1:] == si[:, :-1]).any(1)
     ids = torch.where(bad[:, None], torch.arange(TOPK, device=dev)[None], ids)
     ly.MB.apply()
-    if T <= 2 * BMAX:
+    if _SPEC and T <= CNT_MAX:
+        RT.cnt[L - L0].index_add_(0, ids.reshape(-1), _count_weights(bad, T))
+    elif T <= 2 * BMAX:
         RT.cnt[L - L0].index_add_(0, ids.reshape(-1), torch.ones(ids.numel(), device=dev))
     elif not torch.cuda.is_current_stream_capturing():
         tail = ids[-min(T, 256):].reshape(-1)       # prompt tail = the seed block of the decode predictor
@@ -873,6 +916,20 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         if _PROF and L == L0 + NL - 1:
             log.info("ergo PF prof (cumulative s): %s", {k: round(v, 2) for k, v in sorted(_PT.items())})
         return res
+    if _SPEC_RS and T >= SPEC_RS_MIN:              # spec-decode verify batches: reduce-scatter finalize (T-only branch)
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tensor_model_parallel_rank
+        from vllm.distributed.communication_op import (tensor_model_parallel_reduce_scatter,
+                                                       tensor_model_parallel_all_gather)
+        tp = get_tensor_model_parallel_world_size()
+        if tp > 1:
+            Hc = H // tp; c0 = get_tensor_model_parallel_rank() * Hc
+            y = tensor_model_parallel_reduce_scatter(buf[:TOPK * T], dim=-1)             # [8T, H/tp] fp32 reduced
+            ss = tensor_model_parallel_all_reduce(y.square().sum(-1))                     # [8T] fp32
+            part = finalize_rs_shard(y, ss, w, ids, norm_scale[:, c0:c0 + Hc], eps)
+            res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
+            res[0].copy_(tensor_model_parallel_all_gather(part, dim=-1))
+            res[1].copy_(tensor_model_parallel_all_reduce(buf[TOPK * T:]))
+            return res
     buf = tensor_model_parallel_all_reduce(buf)
     res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
     routed = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
