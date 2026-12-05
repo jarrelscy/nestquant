@@ -466,6 +466,93 @@ void arrn(std::vector<int64_t> peer, int64_t me, torch::Tensor in, torch::Tensor
     cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "mk_arrn: ", cudaGetErrorString(e));
 }
 
+
+// ---------------- Ergo residual_norm for decode rows: 4-CTA cluster per row (DSMEM reductions) ----------------
+// = vllm/models/ergo/ops._residual_norm_kernel (fp32 per row): optional shared term bf16(bf16(shared / rms(shared) *
+// shared_scale) + branch); branch = rmsnorm(branch) * post_w; res = bcoef * branch + rcoef * res; next = bf16(rmsnorm(res) * next_w)
+#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+__device__ __forceinline__ float to_f(float v) { return v; }
+__device__ __forceinline__ float to_f(__nv_bfloat16 v) { return __bfloat162float(v); }
+template <bool SH, typename TB>
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(256) mk_resnorm(const TB* branch, const float* shared, const float* sscale,
+    const float* post_w, const float* bcoef, const float* rcoef, const float* residual, const float* next_w, float* res_out,
+    __nv_bfloat16* next_in, int H, float eps)
+{
+    cg::cluster_group cl = cg::this_cluster();
+    __shared__ float red[3][8];
+    __shared__ float part[3];
+    const int row = blockIdx.x / 4, q = cl.block_rank(), W = H / 4, c0 = q * W;   // this CTA: cols [c0, c0 + W)
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    constexpr int PT = 8;                                   // W = 2048 = 256 threads x 8
+    float b[PT], sh[PT];
+    const size_t ro = (size_t)row * H + c0 + tid * PT;
+    #pragma unroll
+    for (int i = 0; i < PT; ++i) b[i] = to_f(branch[ro + i]);
+    auto cl_sum = [&](float v, int slot) -> float {
+        #pragma unroll
+        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) red[slot][warp] = v;
+        __syncthreads();
+        if (tid == 0) { float s = 0.f; for (int i = 0; i < 8; ++i) s += red[slot][i]; part[slot] = s; }
+        cl.sync();
+        float tot = 0.f;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) tot += *cl.map_shared_rank(&part[slot], r);   // same order on every CTA
+        return tot;
+    };
+    if constexpr (SH)
+    {
+        float ss = 0.f;
+        #pragma unroll
+        for (int i = 0; i < PT; ++i) { sh[i] = shared[ro + i]; ss += sh[i] * sh[i]; }
+        const float rms = sqrtf(cl_sum(ss, 0) / (float)H + eps);
+        #pragma unroll
+        for (int i = 0; i < PT; ++i)
+        {
+            const float sv = __bfloat162float(__float2bfloat16_rn(sh[i] / rms * sscale[c0 + tid * PT + i]));
+            b[i] = __bfloat162float(__float2bfloat16_rn(b[i] + sv));
+        }
+    }
+    float ssb = 0.f;
+    #pragma unroll
+    for (int i = 0; i < PT; ++i) ssb += b[i] * b[i];
+    const float rstd = rsqrtf(cl_sum(ssb, 1) / (float)H + eps);
+    float ssr = 0.f;
+    #pragma unroll
+    for (int i = 0; i < PT; ++i)
+    {
+        const int c = c0 + tid * PT + i;
+        const float x = b[i] * rstd * post_w[c];
+        const float r = bcoef[c] * x + rcoef[c] * residual[ro + i];
+        b[i] = r; ssr += r * r; res_out[ro + i] = r;
+    }
+    const float rstd2 = rsqrtf(cl_sum(ssr, 2) / (float)H + eps);
+    #pragma unroll
+    for (int i = 0; i < PT; i += 2)
+    {
+        const int c = c0 + tid * PT + i;
+        *(__nv_bfloat162*)(next_in + ro + i) = __floats2bfloat162_rn(b[i] * rstd2 * next_w[c], b[i + 1] * rstd2 * next_w[c + 1]);
+    }
+    cl.sync();   // keep this CTA's smem alive until every peer read it
+}
+void resnorm(torch::Tensor branch, c10::optional<torch::Tensor> shared, c10::optional<torch::Tensor> sscale, torch::Tensor post_w,
+             torch::Tensor bcoef, torch::Tensor rcoef, torch::Tensor residual, torch::Tensor next_w, double eps,
+             torch::Tensor res_out, torch::Tensor next_in)
+{
+    const int T = residual.size(0), H = residual.size(1);
+    TORCH_CHECK(H == 4 * 256 * 8 && next_in.scalar_type() == at::kBFloat16 && residual.scalar_type() == at::kFloat, "resnorm: H 8192");
+    auto st = at::cuda::getCurrentCUDAStream();
+    const bool sh = shared.has_value() && shared->defined();
+#define RN(SHV, TBT) mk_resnorm<SHV, TBT><<<T * 4, 256, 0, st>>>((const TBT*)branch.data_ptr(), SHV ? (const float*)shared->data_ptr() : nullptr, \
+        SHV ? (const float*)sscale->data_ptr() : nullptr, (const float*)post_w.data_ptr(), (const float*)bcoef.data_ptr(), (const float*)rcoef.data_ptr(), \
+        (const float*)residual.data_ptr(), (const float*)next_w.data_ptr(), (float*)res_out.data_ptr(), (__nv_bfloat16*)next_in.data_ptr(), H, (float)eps)
+    if (branch.scalar_type() == at::kBFloat16) { if (sh) RN(true, __nv_bfloat16); else RN(false, __nv_bfloat16); }
+    else { TORCH_CHECK(branch.scalar_type() == at::kFloat); if (sh) RN(true, float); else RN(false, float); }
+#undef RN
+    cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "mk_resnorm: ", cudaGetErrorString(e));
+}
+
 // ---------------- router epilogue: sigmoid + bias top-8, sanitiser, routing counts, fp16 x ----------------
 // grid T blocks x 256 threads. warp 0: top-8 of token t (selection by sigmoid(l) + bias, ties -> lower id; weight =
 // sigmoid(l), renormalised by the k-ordered sum, times rsf). Rows with a non-finite / duplicate pick get ids 0..7
@@ -522,11 +609,17 @@ __global__ void __launch_bounds__(256) mk_route(const float* logits, const float
                                                 const __nv_bfloat16* x, __half* xh, int H, int64_t* ids, float* w,
                                                 float* cnt, const bool* pad)
 {
-    const int t = blockIdx.x;
-    for (int i = threadIdx.x; i < H / 2; i += blockDim.x)
-        ((__half2*)(xh + (size_t)t * H))[i] = __float22half2_rn(__bfloat1622float2(((const __nv_bfloat162*)(x + (size_t)t * H))[i]));
-    if (threadIdx.x >= 32) return;
-    topk_token(logits, bias, rsf, renorm_mode, t, ids, w, cnt, pad, threadIdx.x);
+    // grid (T, NC): block (t, c) casts chunk c of row t (uint4 = 8 values per thread); warp 0 of block (t, 0) runs top-8
+    const int t = blockIdx.x, NC = gridDim.y, n8 = H / 8, per = (n8 + NC - 1) / NC, i0 = blockIdx.y * per;
+    if (blockIdx.y == 0 && threadIdx.x < 32) topk_token(logits, bias, rsf, renorm_mode, t, ids, w, cnt, pad, threadIdx.x);
+    for (int i = i0 + threadIdx.x; i < min(n8, i0 + per); i += blockDim.x)
+    {
+        const uint4 q = __ldg((const uint4*)(x + (size_t)t * H) + i);
+        const __nv_bfloat162* b = (const __nv_bfloat162*)&q; uint4 o; __half2* h = (__half2*)&o;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) h[k] = __float22half2_rn(__bfloat1622float2(b[k]));
+        ((uint4*)(xh + (size_t)t * H))[i] = o;
+    }
 }
 
 // router GEMV + top-8 in one launch: 128 blocks x 64 threads, warp = one expert, all T (<= 16) tokens; logits fp32
@@ -582,18 +675,95 @@ __global__ void __launch_bounds__(64) mk_router(const __nv_bfloat16* x, const __
     if (threadIdx.x == 0) *done = 0;
 }
 
+
+// router GEMV v2: 64 blocks x 4 warps (warp = expert), x staged per 1024-column chunk in smem and shared by the block's
+// 4 experts; lane-sequential fp32 partials + fixed xor tree (deterministic); last block: top-8 per token; the fp16 cast of
+// x is spread over the grid.
+template <int TT>
+__global__ void __launch_bounds__(128) mk_router2(const __nv_bfloat16* x, const __nv_bfloat16* Wg, int T, int H, float* logits,
+                                                  const float* bias, float rsf, int renorm_mode, __half* xh, int64_t* ids,
+                                                  float* w, float* cnt, const bool* pad, int* done)
+{
+    __shared__ __align__(16) __nv_bfloat16 xs[TT * 1024];
+    __shared__ int last;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, e = blockIdx.x * 4 + warp;
+    float acc[TT];
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) acc[t] = 0.f;
+    for (int k0 = 0; k0 < H; k0 += 1024)
+    {
+        __syncthreads();
+        for (int i = threadIdx.x; i < T * 128; i += 128)        // T rows x 128 uint4
+        {
+            const int t = i / 128, c = i % 128;
+            ((uint4*)xs)[t * 128 + c] = __ldg((const uint4*)(x + (size_t)t * H + k0) + c);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int u = 0; u < 4; ++u)                             // lane: uint4 index lane + 32u of the chunk
+        {
+            const int c = lane + 32 * u;
+            const uint4 q = __ldg((const uint4*)(Wg + (size_t)e * H + k0) + c);
+            const __nv_bfloat162* qh = (const __nv_bfloat162*)&q;
+            float wf[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) { const float2 f = __bfloat1622float2(qh[i]); wf[2 * i] = f.x; wf[2 * i + 1] = f.y; }
+            #pragma unroll
+            for (int t = 0; t < TT; ++t)
+                if (t < T)
+                {
+                    const uint4 xq = ((const uint4*)xs)[t * 128 + c];
+                    const __nv_bfloat162* x2 = (const __nv_bfloat162*)&xq;
+                    float d = 0.f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) { const float2 f = __bfloat1622float2(x2[i]); d = fmaf(f.x, wf[2 * i], d); d = fmaf(f.y, wf[2 * i + 1], d); }
+                    acc[t] += d;
+                }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < TT; ++t)
+        if (t < T)
+        {
+            float v = acc[t];
+            #pragma unroll
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) logits[t * 256 + e] = v;
+        }
+    for (int i = blockIdx.x * 128 + threadIdx.x; i < T * H / 8; i += gridDim.x * 128)
+    {
+        const uint4 q = __ldg((const uint4*)x + i);
+        const __nv_bfloat162* b = (const __nv_bfloat162*)&q; uint4 o; __half2* h = (__half2*)&o;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) h[k] = __float22half2_rn(__bfloat1622float2(b[k]));
+        ((uint4*)xh)[i] = o;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) { __threadfence(); last = atomicAdd(done, 1) == (int)gridDim.x - 1; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int t = warp; t < T; t += 4) topk_token(logits, bias, rsf, renorm_mode, t, ids, w, cnt, pad, lane);
+    if (threadIdx.x == 0) *done = 0;
+}
+
 void router(torch::Tensor x, torch::Tensor Wg, torch::Tensor logits, torch::Tensor bias, double rsf, int64_t renorm_mode,
-            torch::Tensor xh, torch::Tensor ids, torch::Tensor w, int64_t cnt_ptr, int64_t pad_ptr, torch::Tensor done)
+            torch::Tensor xh, torch::Tensor ids, torch::Tensor w, int64_t cnt_ptr, int64_t pad_ptr, torch::Tensor done, int64_t version)
 {
     const int T = x.size(0), H = x.size(1);
-    TORCH_CHECK(T >= 1 && T <= 16 && Wg.size(0) == 256 && Wg.size(1) == H && H % 256 == 0, "router: T <= 16, Wg [256, H]");
+    TORCH_CHECK(T >= 1 && T <= 16 && H % 1024 == 0 && Wg.size(0) == 256 && Wg.size(1) == H && H % 256 == 0, "router: T <= 16, Wg [256, H]");
     TORCH_CHECK(x.scalar_type() == at::kBFloat16 && Wg.scalar_type() == at::kBFloat16 && x.is_contiguous() && Wg.is_contiguous(), "router bf16");
     auto st = at::cuda::getCurrentCUDAStream();
 #define RL(TT) mk_router<TT><<<128, 64, 0, st>>>((const __nv_bfloat16*)x.data_ptr(), (const __nv_bfloat16*)Wg.data_ptr(), T, H, \
         (float*)logits.data_ptr(), (const float*)bias.data_ptr(), (float)rsf, (int)renorm_mode, (__half*)xh.data_ptr(), \
         (int64_t*)ids.data_ptr(), (float*)w.data_ptr(), (float*)cnt_ptr, (const bool*)pad_ptr, (int*)done.data_ptr())
-    if (T <= 1) RL(1); else if (T <= 2) RL(2); else if (T <= 4) RL(4); else if (T <= 8) RL(8); else RL(16);
+#define RL2(TT) mk_router2<TT><<<64, 128, 0, st>>>((const __nv_bfloat16*)x.data_ptr(), (const __nv_bfloat16*)Wg.data_ptr(), T, H, \
+        (float*)logits.data_ptr(), (const float*)bias.data_ptr(), (float)rsf, (int)renorm_mode, (__half*)xh.data_ptr(), \
+        (int64_t*)ids.data_ptr(), (float*)w.data_ptr(), (float*)cnt_ptr, (const bool*)pad_ptr, (int*)done.data_ptr())
+    if (version == 2) { if (T <= 1) RL2(1); else if (T <= 2) RL2(2); else if (T <= 4) RL2(4); else if (T <= 8) RL2(8); else RL2(16); }
+    else { if (T <= 1) RL(1); else if (T <= 2) RL(2); else if (T <= 4) RL(4); else if (T <= 8) RL(8); else RL(16); }
 #undef RL
+#undef RL2
     cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "mk_router: ", cudaGetErrorString(e));
 }
 
@@ -603,7 +773,7 @@ void route(torch::Tensor logits, torch::Tensor bias, double rsf, int64_t renorm_
     const int T = x.size(0), H = x.size(1);
     TORCH_CHECK(logits.scalar_type() == at::kFloat && logits.is_contiguous() && logits.size(1) == 256 && bias.scalar_type() == at::kFloat, "logits [T,256] f32");
     TORCH_CHECK(x.scalar_type() == at::kBFloat16 && x.is_contiguous() && xh.scalar_type() == at::kHalf && ids.scalar_type() == at::kLong && w.scalar_type() == at::kFloat, "route dtypes");
-    mk_route<<<T, 256, 0, at::cuda::getCurrentCUDAStream()>>>((const float*)logits.data_ptr(), (const float*)bias.data_ptr(), (float)rsf,
+    mk_route<<<dim3(T, 4), 256, 0, at::cuda::getCurrentCUDAStream()>>>((const float*)logits.data_ptr(), (const float*)bias.data_ptr(), (float)rsf,
         (int)renorm_mode, (const __nv_bfloat16*)x.data_ptr(), (__half*)xh.data_ptr(), H, (int64_t*)ids.data_ptr(), (float*)w.data_ptr(),
         (float*)cnt_ptr, (const bool*)pad_ptr);
     cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "mk_route: ", cudaGetErrorString(e));
@@ -692,5 +862,5 @@ void ar(std::vector<int64_t> peer, int64_t me, torch::Tensor in, torch::Tensor o
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("region_bytes", &region_bytes); m.def("timeouts", &timeouts); m.def("ipc_alloc", &ipc_alloc); m.def("ipc_open", &ipc_open);
-    m.def("fin", &fin); m.def("ar", &ar); m.def("route", &route); m.def("router", &router); m.def("push", &push); m.def("pingpong", &pingpong); m.def("arrn", &arrn);
+    m.def("fin", &fin); m.def("ar", &ar); m.def("route", &route); m.def("router", &router); m.def("push", &push); m.def("pingpong", &pingpong); m.def("arrn", &arrn); m.def("resnorm", &resnorm);
 }
