@@ -691,6 +691,15 @@ class LMW:
             moe = sum(a.elapsed_time(b) for L, a, b in evs if L >= 1) / 1e3
             pr = s.st.setdefault("prof", dict(wall=0.0, blocks_gpu=0.0, n=0))
             pr["wall"] += wall; pr["blocks_gpu"] += gpu; pr["n"] += len(evs)
+            if getattr(s.EN, "_EVT_ON", False) and s.EN._EVT:   # ERGO_PF_EVT=1: MoE tick buckets (pf_tp4 naming)
+                acc = {}; ev = s.EN._EVT
+                for (n0, e0, _), (n1, e1, _) in zip(ev, ev[1:]):
+                    if n1 != "start":
+                        acc[n1] = acc.get(n1, 0.0) + e0.elapsed_time(e1)
+                nv = sum(1 for n, _, _ in ev if n == "start") or 1
+                s.EN._EVT.clear()
+                log.info("Ergo LMPFW rank %d prof MoE ms per call (%d calls): %s", s.rt.rank, nv,
+                         ", ".join(f"{k} {v / nv:.1f}" for k, v in sorted(acc.items())))
             log.info("Ergo LMPFW rank %d prof: window %d tok, wall %.2fs, GPU inside block calls %.2fs (%.1f ms per "
                      "8K-token block call), gaps (host: prep %.2fs cumulative) %.2fs", s.rt.rank, sum(n for _, n in offs),
                      wall, gpu, gpu / max(len(evs), 1) * 1e3 * 8192 / max(offs[0][1], 1), s.st["prep_s"], wall - gpu)
