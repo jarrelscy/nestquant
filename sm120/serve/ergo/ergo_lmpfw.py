@@ -48,6 +48,8 @@ MARGIN = int(os.environ.get("ERGO_LMPFW_MARGIN", "8"))
 PAUSE_S = float(os.environ.get("ERGO_LMPFW_PAUSE_S", "30"))
 WIN_MAX = int(os.environ.get("ERGO_LMPFW_WINDOW", "65536"))
 OFF = "/dev/shm/ergo_lmpfw_off"
+PROF = "/dev/shm/ergo_lmpfw_prof"                                 # exists: per-block CUDA-event timing of exec windows
+GROUP_FILTER = os.environ.get("ERGO_LMPFW_GROUPS", "1") == "1"   # per-layer attention metadata only (0 = all groups)
 MIN_TOK = int(os.environ.get("ERGO_LMPFW_MIN_TOK", os.environ.get("ERGO_LMPF_MIN", "2048")))   # prefill chunks hooked
 
 
@@ -156,7 +158,7 @@ class LMW:
         s.n = dict(op=0, exec=0, plain=0, fallback=0, visits=0, hook_err=0, borrows=0, returns=0, cant=0, below=0,
                    unhooked=0)
         s.st = dict(wait=0.0, sync=0, prep_s=0.0)
-        s.last = {}; s.refill = {}; s.fail_logged = 0
+        s.last = {}; s.refill = {}; s.fail_logged = 0; s._grp = {}
         s.acc = None; s.tot = 0
 
     # ---------- setup ----------
@@ -530,7 +532,26 @@ class LMW:
         R.update_pp_decode_requests(); R.finish_requests(so); R.free_states(so); R.add_requests(so); R.update_requests(so)
         R.block_tables.apply_staged_writes()
 
-    def prep(s, so, rid, idx, nc, nk):
+    def layer_groups(s, L):
+        """R.attn_groups filtered to the attention group of block L (None = all groups): the eager call of block L
+        reads only its own layer's metadata, and the other groups' builders (the 16 FlashInfer global layers' plan,
+        the DSpark draft groups) cost host time on every one of the 64 x K calls of a window"""
+        if not GROUP_FILTER:
+            return None
+        g = s._grp.get(L)
+        if g is None:
+            name = getattr(getattr(getattr(s.layers[L], "attention", None), "attn", None), "layer_name", None)
+            if name is None:
+                g = s._grp[L] = False
+            else:
+                g = s._grp[L] = [[a for a in grp if name in getattr(a, "layer_names", ())] for grp in s.R.attn_groups]
+                if sum(len(x) for x in g) != 1:
+                    log.warning("Ergo LMPFW: layer %d (%s) is in %d attention groups, all groups used", L, name,
+                                sum(len(x) for x in g))
+                    g = s._grp[L] = False
+        return g or None
+
+    def prep(s, so, rid, idx, nc, nk, groups=None):
         from vllm.config.compilation import CUDAGraphMode
         from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
         from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -548,9 +569,13 @@ class LMW:
         bt, sm = R.prepare_attn(ib)
         R.model_state.preprocess_state(ib, bt, R.kv_cache_config, rs.num_computed_tokens.gpu)
         slots = build_slot_mappings_by_layer(sm, R.kv_cache_config)
-        meta = R.model_state.prepare_attn(ib, CUDAGraphMode.NONE, bt, sm, R.attn_groups, R.kv_cache_config)
+        t1 = time.perf_counter()
+        meta = R.model_state.prepare_attn(ib, CUDAGraphMode.NONE, bt, sm, R.attn_groups if groups is None else groups,
+                                          R.kv_cache_config)
         extra = dict(R.model_state.prepare_inputs(ib, rs) or {})
-        s.st["prep_s"] += time.perf_counter() - t
+        t2 = time.perf_counter()
+        s.st["prep_s"] += t2 - t; s.st["prep_meta_s"] = s.st.get("prep_meta_s", 0.0) + t2 - t1
+        s.st["prep_n"] = s.st.get("prep_n", 0) + 1
         return Prep(ib, meta, slots, extra)
 
     def fctx(s, P, nk):
@@ -618,20 +643,38 @@ class LMW:
                 rb[o:o + nk].copy_(e)
                 hb[o:o + nk].copy_(layers[0].attention_norm(rb[o:o + nk]))
         s.begin(info)
+        prof = os.path.exists(PROF)                    # CUDA events per block call (no torch profiler), stats 'prof'
+        evs = []; tw = time.perf_counter()
+        if prof:
+            torch.cuda.synchronize()
         try:
             for L in range(nl):
                 nn_ = layers[L + 1].attention_norm if L + 1 < nl else inner.norm
                 ai = s.auxi.get(L)
+                gL = s.layer_groups(L)
                 for k, (o, nk) in enumerate(offs):
-                    P = s.prep(so, rid, idx, c0 + o, nk)
+                    P = s.prep(so, rid, idx, c0 + o, nk, groups=gL)
                     with s.fctx(P, nk):
                         if ai is not None:
                             aux[ai][o:o + nk].copy_(rb[o:o + nk])
+                        if prof:
+                            e0 = torch.cuda.Event(enable_timing=True); e0.record()
                         r_, h_ = layers[L](P.pos, rb[o:o + nk], hb[o:o + nk], nn_)
                         rb[o:o + nk].copy_(r_); hb[o:o + nk].copy_(h_)
                         del r_, h_
+                        if prof:
+                            e1 = torch.cuda.Event(enable_timing=True); e1.record(); evs.append((L, e0, e1))
         finally:
             s.end()
+        if prof:
+            torch.cuda.synchronize(); wall = time.perf_counter() - tw
+            gpu = sum(a.elapsed_time(b) for _, a, b in evs) / 1e3
+            moe = sum(a.elapsed_time(b) for L, a, b in evs if L >= 1) / 1e3
+            pr = s.st.setdefault("prof", dict(wall=0.0, blocks_gpu=0.0, n=0))
+            pr["wall"] += wall; pr["blocks_gpu"] += gpu; pr["n"] += len(evs)
+            log.info("Ergo LMPFW rank %d prof: window %d tok, wall %.2fs, GPU inside block calls %.2fs (%.1f ms per "
+                     "8K-token block call), gaps (host: prep %.2fs cumulative) %.2fs", s.rt.rank, sum(n for _, n in offs),
+                     wall, gpu, gpu / max(len(evs), 1) * 1e3 * 8192 / max(offs[0][1], 1), s.st["prep_s"], wall - gpu)
         K = len(offs)
         for k, (o, nk) in enumerate(offs):
             P = s.prep(so, rid, idx, c0 + o, nk)
