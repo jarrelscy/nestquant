@@ -1,5 +1,6 @@
-"""1-GPU check: lmpf_fast ring loads (double-buffered, RAM tier fill pass + hit pass) == ergo_nq.LMPF slots, and
-load times. CUDA_VISIBLE_DEVICES=0 python test_lmpf_fast.py [--L 33] [--n 96]"""
+"""1-GPU check of the LMPF ring loaders: slots of lmpf_fast (buffered, O_DIRECT, RAM tier fill + hit) == ergo_nq.LMPF,
+and load GB/s. Run one process per rank at once (--rank r, all on one GPU is fine) for the 4-drive aggregate.
+  CUDA_VISIBLE_DEVICES=0 python test_lmpf_fast.py --rank 0 --Ls 20,33,47 [--n 96] [--modes orig,buf,dio,tier]"""
 import argparse, os, sys, time, types
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("NQ_HOME", os.path.abspath(f"{HERE}/../../.."))
@@ -9,29 +10,41 @@ import ergo_nq as EN, lmpf_fast
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--L", type=int, default=33); ap.add_argument("--n", type=int, default=96)
-    ap.add_argument("--root", default="/pool/jarrelscy/models/Ergo-NQ-serve"); ap.add_argument("--gb", type=float, default=1.0)
-    a = ap.parse_args(); dev = torch.device("cuda:0"); L = a.L
+    ap = argparse.ArgumentParser(); ap.add_argument("--Ls", default="33"); ap.add_argument("--n", type=int, default=96)
+    ap.add_argument("--rank", type=int, default=0); ap.add_argument("--modes", default="orig,buf,dio,tier")
+    ap.add_argument("--root", default="/pool/jarrelscy/models/Ergo-NQ-serve"); ap.add_argument("--start", type=float, default=0)
+    a = ap.parse_args(); dev = torch.device("cuda:0"); Ls = [int(v) for v in a.Ls.split(",")]
     EN.stack_limit()
-    ly = EN.Layer(a.root, L, 0, dev)
-    rt = types.SimpleNamespace(lay={L: ly}, dev=dev, hot=np.zeros((EN.NL, EN.NE), bool), pr=torch.rand(EN.NL, EN.NE))
-    ex = list(range(a.n))
+    lay = {L: EN.Layer(a.root, L, a.rank, dev) for L in Ls}
+    rt = types.SimpleNamespace(lay=lay, dev=dev, hot=np.zeros((EN.NL, EN.NE), bool), pr=torch.rand(EN.NL, EN.NE))
+    rng = np.random.default_rng(a.rank)
+    ex = {L: sorted(rng.choice(EN.NE, a.n, replace=False).tolist()) for L in Ls}
+    while time.time() < a.start:                       # sync start across rank processes
+        time.sleep(0.01)
+    refs = {}
 
-    def load(lm, tag):
-        torch.cuda.synchronize(); t = time.time()
-        ev = lm._load(0, L, ex); ev.synchronize()
-        print(f"{tag}: {(time.time() - t) * 1e3:.1f} ms for {a.n} x {EN.RAW_B / 1e6:.2f} MB "
-              f"({a.n * EN.RAW_B / (time.time() - t) / 1e9:.1f} GB/s) stats {lm.stats}", flush=True)
-        return lm.buf[0, :a.n].clone()
-    ref = load(EN.LMPF(rt, a.n), "orig LMPF")
-    os.environ["ERGO_RING_RAM_GB"] = "0"
-    f0 = load(lmpf_fast.make(EN)(rt, a.n), "fast, no tier")
-    os.environ["ERGO_RING_RAM_GB"] = str(a.gb * EN.NL)        # quota per layer = gb worth of rows
-    lm = lmpf_fast.make(EN)(rt, a.n)
-    f1 = load(lm, "fast, tier fill pass")
-    f2 = load(lm, "fast, tier hit pass")
-    for k, v in (("no tier", f0), ("fill", f1), ("hit", f2)):
-        print(f"{k} == orig: {bool(torch.equal(v, ref))}")
+    def run(lm, tag):
+        torch.cuda.synchronize(); t = time.time(); outs = {}
+        for L in Ls:
+            ev = lm._load(0, L, ex[L]); ev.synchronize(); outs[L] = lm.buf[0, :a.n].clone()
+        dt = time.time() - t; nb = len(Ls) * a.n * EN.RAW_B
+        print(f"rank {a.rank} {tag:10s}: {dt * 1e3:7.1f} ms for {len(Ls)} x {a.n} x {EN.RAW_B / 1e6:.2f} MB = "
+              f"{nb / dt / 1e9:5.1f} GB/s | {({k: v for k, v in lm.stats.items() if k.startswith('tier') or k == 'read_s'})}",
+              flush=True)
+        if refs:
+            print(f"   {tag} == orig: {all(torch.equal(outs[L], refs[L]) for L in Ls)}", flush=True)
+        return outs
+    modes = a.modes.split(",")
+    if "orig" in modes:
+        refs.update(run(EN.LMPF(rt, a.n), "orig"))
+    for m, env in (("buf", dict(ERGO_LMPF_DIO="0", ERGO_RING_RAM_GB="0")), ("dio", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0"))):
+        if m in modes:
+            os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m)
+    if "tier" in modes:
+        os.environ.update(ERGO_LMPF_DIO="1", ERGO_RING_RAM_NL=str(len(Ls)),
+                          ERGO_RING_RAM_GB=str(len(Ls) * a.n * (EN.RAW_B + 8192) / 2**30 * 1.01))
+        lm = lmpf_fast.make(EN)(rt, a.n)
+        run(lm, "tier fill"); run(lm, "tier hit")
 
 
 if __name__ == "__main__":

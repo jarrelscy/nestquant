@@ -80,6 +80,10 @@ def main():
         fl = 2 * 2 * N * EN.H * EN.I
         print(f"{impl:6s} T={T}: {min(ts) * 1e3:7.1f} ms (min of {a.reps}; {fl / min(ts) / 1e12:.1f} TFLOPS eff over the "
               f"layer's {fl / 1e12:.2f} TFLOP)", flush=True)
+        torch.cuda.synchronize(); b0 = torch.cuda.memory_allocated(); torch.cuda.reset_peak_memory_stats()
+        run(impl, None); torch.cuda.synchronize()
+        print(f"   {impl} transient peak (rows path only, excl. moe() buffers): "
+              f"{(torch.cuda.max_memory_allocated() - b0) / 2**30:.2f} GiB", flush=True)
         if impl == "fused":
             prof = {}
             torch.cuda.synchronize(); run(impl, None, prof); torch.cuda.synchronize()

@@ -636,6 +636,13 @@ class Runtime:
         more level-4 slots per layer. The per-layer increase is the minimum over the TP ranks (same hot set size
         everywhere)."""
         res = float(os.environ.get("ERGO_GROW_RESERVE_GB", "3.0"))
+        if os.environ.get("ERGO_GROW_EMPTY", "1") == "1":
+            # warmup's MNBT-sized prefill transients sit in the caching allocator: without this they count against the
+            # slots on top of the reserve that is meant to hold them
+            cached = torch.cuda.memory_reserved(s.dev) - torch.cuda.memory_allocated(s.dev)
+            torch.cuda.empty_cache()
+            log.info("ergo NQ grow: released %.2f GiB cached allocator memory before sizing (reserve %.1f GiB)",
+                     cached / 2**30, res)
         free = torch.cuda.mem_get_info(s.dev)[0] - int(res * 2**30)
         add = max(0, free // SLOT_B // NL)
         try:
