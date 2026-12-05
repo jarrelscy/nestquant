@@ -816,7 +816,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         _tick("start")
         tab, lv, h = lmpf_table(L, ly, ids, lv)
         _tick("lmpf_table")
-        if os.environ.get("ERGO_PF_BATCHED", "1") == "1":
+        impl = os.environ.get("ERGO_PF_IMPL", "gmm")
+        if impl == "gmm":
+            prefill_rows_gmm(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
+        elif impl == "batched":
             prefill_rows_batched(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
         else:
             prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
@@ -1084,4 +1087,94 @@ def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, ro
         _tick("pf_math")
         sink(ri[valid], y[valid])
         _tick("pf_sink")
+    torch.backends.cuda.matmul.allow_tf32 = tf0
+
+
+_PG = {}
+
+
+def _gmm_mod():
+    if "m" not in _PG:
+        import importlib.util
+        sp = importlib.util.spec_from_file_location("nq_pf_gemm", NQ_HOME + "/sm120/pf_gemm.py")
+        m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); _PG["m"] = m
+    return _PG["m"]
+
+
+def _had_rows(v, Hm):
+    """blockwise Had128 over the last dim of a 2-D fp32 tensor (TF32 matmul)"""
+    r, k = v.shape
+    return (v.view(r, k // 128, 128) @ Hm).view(r, k)
+
+
+def _p2rows(v):
+    """exact power-of-two row scale s with v/s in [-2, 2); returns (v/(16 s) as fp16, 16 s)"""
+    s = torch.exp2(torch.floor(torch.log2(v.abs().amax(-1, keepdim=True).clamp_min(1e-30)))) * 16
+    return (v / s).half(), s
+
+
+def prefill_rows_gmm(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, G=None):
+    """Prefill (T > BMAX) on expert-sorted route rows: per group of <= G experts one dense decode (pf_decode) and one
+    Triton grouped GEMM per projection over all of the group's rows (no padding, no per-expert launches); scales and
+    low-rank factors gathered per row; the up low-rank z = x V^T for all 256 experts in one GEMM per layer.
+    Same math as prefill_rows. sink(route_idx, rows fp32) per group."""
+    PG = _gmm_mod()
+    T = x.shape[0]; dev = x.device; Hm = had128(dev); G = G or Wa.shape[0]
+    table = ly.table if table is None else table
+    flat = ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    cnt = torch.bincount(flat, minlength=NE).cpu().tolist()
+    start = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64)
+    exl = [e for e in range(NE) if cnt[e]]
+    lv_t = torch.as_tensor(np.asarray(table_host_lv, np.int64), device=dev)
+    lrp = None
+    if getattr(ly, "lrpad", None) is not None:
+        buf = RT.pfx.get("lrpad") if hasattr(RT, "pfx") and RT.pfx else None
+        if buf is None or buf.device != dev:
+            buf = torch.empty(NE, 4, 3 * H + 3 * I, dtype=torch.half, device=dev)
+            if hasattr(RT, "pfx") and RT.pfx is not None:
+                RT.pfx["lrpad"] = buf
+        buf.copy_(ly.lrpad, non_blocking=True); lrp = buf
+    assert lrp is not None, "prefill_rows_gmm needs the padded low-rank factors (ERGO_PF_LRPAD=1)"
+    tf0 = torch.backends.cuda.matmul.allow_tf32; torch.backends.cuda.matmul.allow_tf32 = True
+    xf = x.float()
+    # up low rank for every expert at once: z_all [T, NE*4] = x @ Vu_all^T
+    z_all = torch.mm(xf, lrp[:, :, :H].reshape(NE * 4, H).float().t())
+    sc_all = torch.where((lv_t == 4)[:, None], ly.sc[4], ly.sc[2])            # [NE, 2H+2I] fp16 (small)
+    l4_all = (lv_t == 4).half()[:, None, None]
+    for g0 in range(0, len(exl), G):
+        grp = exl[g0:g0 + G]; g = len(grp)
+        gt = torch.tensor(grp, device=dev)
+        ext().pf_decode(table, gt.to(torch.int32), Wa, Wd, H, I, 1)
+        a0, a1 = int(start[grp[0]]), int(start[grp[-1] + 1])
+        ri = order[a0:a1]; n = a1 - a0
+        le = torch.repeat_interleave(torch.arange(g, device=dev), torch.tensor([cnt[e] for e in grp], device=dev))
+        eg = gt[le]                                                            # global expert of each row
+        segs, u0 = [], 0
+        for j, e in enumerate(grp):
+            segs.append((j, u0, u0 + cnt[e])); u0 += cnt[e]
+        tl_, nt = PG.tiles(segs, 64, dev)
+        tok = ri // TOPK
+        # up: u = Had(Had(x * su) Q^T) * sv + z U
+        xr, s1 = _p2rows(_had_rows(xf[tok] * sc_all[eg, :H], Hm))
+        u = torch.empty(n, I, dtype=torch.float32, device=dev)
+        PG.gmm(xr, Wa, u, tl_, nt, I, H)
+        u = _had_rows(u * s1, Hm) * sc_all[eg, H:H + I]
+        Pg = lrp[gt]                                                           # [g, 4, 3H+3I] fp16
+        Uu = (Pg[..., H:H + I] + l4_all[gt] * Pg[..., H + I:H + 2 * I]).float()   # [g, 4, I]
+        zu = z_all.view(T, NE, 4)[tok, eg]                                      # [n, 4]
+        u = u + torch.einsum("nk,nki->ni", zu, Uu[le])
+        a = torch.relu(u).square(); del u
+        # down: y = Had(Had(a * su_d) Qd^T) * sv_o + (a V_d^T) U_d
+        hr, s2 = _p2rows(_had_rows(a * sc_all[eg, H + I:H + 2 * I], Hm))
+        y = torch.empty(n, H, dtype=torch.float32, device=dev)
+        PG.gmm(hr, Wd, y, tl_, nt, H, I)
+        y = _had_rows(y * s2, Hm) * sc_all[eg, H + 2 * I:]
+        Vd = Pg[..., H + 2 * I:H + 3 * I].float()                              # [g, 4, I]
+        zd = torch.einsum("ni,nki->nk", a, Vd[le])
+        Ud = Pg[..., H + 3 * I:2 * H + 3 * I].float() + l4_all[gt].float() * Pg[..., 2 * H + 3 * I:].float()   # [g, 4, H]
+        for j, u_, v_ in segs:                                                 # rank-4 outer products per expert block
+            if v_ > u_:
+                y[u_:v_] += zd[u_:v_] @ Ud[j]
+        sink(ri, y)
     torch.backends.cuda.matmul.allow_tf32 = tf0
