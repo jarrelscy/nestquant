@@ -52,6 +52,21 @@ def worker(r, a):
     shared = torch.randn(T, H, generator=g).to(torch.bfloat16).to(dev)
     gate = torch.zeros(EN.NE, H, dtype=torch.bfloat16, device=dev); rb = torch.zeros(EN.NE, device=dev)
     ns = torch.ones(EN.NE, H, dtype=torch.float32, device=dev)
+    if os.environ.get("TP4_SHN", "0") == "1":                    # exercise the shared-norm fold (scale 1, eps 1e-6)
+        for L in Ls:
+            EN._SHN[L] = (torch.ones(H, device=dev), 1e-6)
+    if a.check:                                                    # fold vs all-reduce: boundary output equality
+        cur[0] = Ls[0]
+        with torch.inference_mode():
+            os.environ["ERGO_PF_SHARED_FOLD"] = "0"; r0 = EN.moe(Ls[0], x, gate, rb, ns, shared, EN.TOPK, 1.0, 1e-6).clone()
+            EN._SHN[Ls[0]] = (torch.ones(H, device=dev), 1e-6)
+            os.environ["ERGO_PF_SHARED_FOLD"] = "1"; r1 = EN.moe(Ls[0], x, gate, rb, ns, shared, EN.TOPK, 1.0, 1e-6).clone()
+        sh = r0[1]; sn = (sh / torch.sqrt(sh.square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16).float()
+        b0 = (r0[0].to(torch.bfloat16).float() + sn).to(torch.bfloat16).float(); b1 = r1[0].to(torch.bfloat16).float()
+        if r == 0:
+            print(f"fold check: shared out zero {bool((r1[1] == 0).all())}, boundary branch max abs diff "
+                  f"{float((b1 - b0).abs().max()):.3e} rel {float((b1 - b0).norm() / b0.norm()):.3e}", flush=True)
+        return
     torch.cuda.synchronize(); torch.distributed.barrier()
     if a.rsbench:
         from vllm.distributed import get_tp_group
@@ -132,7 +147,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--L0", type=int, default=31); ap.add_argument("--K", type=int, default=8)
     ap.add_argument("--T", type=int, default=8192); ap.add_argument("--passes", type=int, default=3)
-    ap.add_argument("--rsbench", type=int, default=0)
+    ap.add_argument("--rsbench", type=int, default=0); ap.add_argument("--check", type=int, default=0)
     a = ap.parse_args()
     import torch.multiprocessing as mp
     mp.spawn(worker, args=(a,), nprocs=4, join=True)

@@ -887,7 +887,16 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             bia = [torch.empty(RC, dtype=torch.float32, device=dev) for _ in range(nbuf)]
             tokf = (torch.arange(T * TOPK, device=dev) // TOPK)
         sh_work = None
-        if ASYNC and os.environ.get("ERGO_PF_SHARED_ASYNC", "1") == "1":
+        # ERGO_PF_SHARED_FOLD=1: reduce-scatter the shared partial (96 MB moved at 8K instead of the all-reduce's 192),
+        # normalise our columns (row sum of squares all-reduced) and add bf16(shared / rms * scale) into the routed
+        # columns before the existing all-gather = the boundary's bf16(branch + bf16(...)); the op then returns
+        # shared = 0, which the boundary norm turns into an exact + 0
+        FOLD = ASYNC and RS and os.environ.get("ERGO_PF_SHARED_FOLD", "1") == "1" and L in _SHN
+        if FOLD:
+            sh_cols = torch.empty(T, Hc, dtype=shared.dtype, device=dev)
+            sh_work = torch.distributed.reduce_scatter_tensor(
+                sh_cols, shared.contiguous().view(T, tp, Hc).transpose(0, 1).contiguous(), group=pg, async_op=True)
+        elif ASYNC and os.environ.get("ERGO_PF_SHARED_ASYNC", "1") == "1":
             # the shared expert's partial is ready on entry: all-reduce it now, hidden under the routed MoE compute
             shared = shared.contiguous().clone()
             sh_work = torch.distributed.all_reduce(shared, group=pg, async_op=True)
@@ -1016,9 +1025,20 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             for k in range(TOPK):
                 acc += nr3[:, k].float() * wt[:, k, None]
         out = acc.to(torch.bfloat16)
-        if RS:
+        if FOLD:
+            sh_work.wait()
+            sc_, eps_ = _SHN[L]
+            sf = sh_cols.float(); ss = sf.square().sum(-1)
+            torch.distributed.all_reduce(ss, group=pg)
+            sn = (sf * torch.rsqrt(ss / H + eps_)[:, None] * sc_[c0:c0 + Hc].float()).to(torch.bfloat16)
+            out = (out.float() + sn.float()).to(torch.bfloat16)
             out = tensor_model_parallel_all_gather(out, dim=-1)
-        if sh_work is not None:
+            res[0].copy_(out); res[1].zero_()
+        elif RS:
+            out = tensor_model_parallel_all_gather(out, dim=-1)
+        if FOLD:
+            pass
+        elif sh_work is not None:
             sh_work.wait(); res[0].copy_(out); res[1].copy_(shared)
         else:
             res[0].copy_(out); res[1].copy_(tensor_model_parallel_all_reduce(shared))
@@ -1141,6 +1161,20 @@ def lmpf_table(L, ly, ids, lv):
     return lm.table(L, ly, ids, lv)
 
 
+_SHN = {}                                           # layer_id -> (shared_expert_output_norm.scale, post_ffn_norm eps)
+
+
+def _capture_shared_norm(worker):
+    """for the prefill shared-expert fold: each MoE block's shared output norm scale and boundary eps"""
+    mr = worker.model_runner
+    model = getattr(mr, "model", None) or mr.get_model()
+    for _, m in model.named_modules():
+        ff = getattr(m, "feed_forward", None)
+        if ff is not None and hasattr(ff, "shared_expert_output_norm") and hasattr(ff, "layer_id") and hasattr(m, "post_ffn_norm"):
+            _SHN[int(ff.layer_id)] = (ff.shared_expert_output_norm.scale, float(m.post_ffn_norm.eps))
+    log.info("ergo: shared-norm fold ready for %d MoE layers", len(_SHN))
+
+
 def hook_worker():
     """Worker.execute_model -> RT.on_step after each step; graph warmup gate for the streamer thread"""
     from vllm.v1.worker import gpu_worker as GW
@@ -1172,6 +1206,10 @@ def hook_worker():
     wu0 = W.compile_or_warm_up_model
 
     def compile_or_warm_up_model(self, *a, **k):
+        try:
+            _capture_shared_norm(self)
+        except Exception:
+            log.exception("ergo: shared-norm capture failed (prefill keeps the shared all-reduce)")
         _WARM[0] = True
         while RT.X is not None and not RT.X.idle():
             time.sleep(0.01)
