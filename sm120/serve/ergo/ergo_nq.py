@@ -983,6 +983,11 @@ def hook_worker():
         finally:
             _WARM[0] = False
     W.compile_or_warm_up_model = compile_or_warm_up_model
+    try:                                            # prompt-logprob logits chunk: 1024 x 262144 fp32 gathered = 1 GiB
+        import vllm.v1.worker.gpu.sample.prompt_logprob as PL
+        PL.CHUNK_SIZE = int(os.environ.get("ERGO_PLP_CHUNK", "256"))
+    except Exception:
+        log.exception("ergo: prompt-logprob chunk patch failed")
 
 
 def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, rows_budget=None):
