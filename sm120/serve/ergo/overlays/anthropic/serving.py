@@ -445,6 +445,21 @@ class AnthropicServingMessages(OpenAIServingChat):
         data = source.get("data", "")
         return f"data:{media_type};base64,{data}"
 
+    @staticmethod
+    def _image_placeholder(source: dict[str, Any] | None) -> str | None:
+        """Text-only models (Ergo's chat template rejects image parts, so one image in the history would turn every
+        later request of the conversation into a 400): VLLM_ANTHROPIC_IMAGES=placeholder (default) replaces an image
+        block with a deterministic text note (same image -> same text, so prefix caching still works); =pass keeps the
+        stock image_url conversion."""
+        if os.environ.get("VLLM_ANTHROPIC_IMAGES", "placeholder") != "placeholder":
+            return None
+        source = source or {}
+        if source.get("type") == "url":
+            what = f"url {source.get('url', '')}"
+        else:
+            what = f"{source.get('media_type', 'image')}, {len(source.get('data', '') or '')} base64 chars"
+        return f"[image omitted: this model cannot view images ({what})]"
+
     @classmethod
     def to_chat_completion_request(
         cls,
@@ -645,8 +660,12 @@ class AnthropicServingMessages(OpenAIServingChat):
         if block.type == "text" and block.text:
             content_parts.append({"type": "text", "text": block.text})
         elif block.type == "image" and block.source:
-            image_url = cls._convert_image_source_to_url(block.source)
-            content_parts.append({"type": "image_url", "image_url": {"url": image_url}})
+            ph = cls._image_placeholder(block.source)
+            if ph is not None:
+                content_parts.append({"type": "text", "text": ph})
+            else:
+                image_url = cls._convert_image_source_to_url(block.source)
+                content_parts.append({"type": "image_url", "image_url": {"url": image_url}})
         elif block.type == "thinking" and block.thinking is not None:
             reasoning_parts.append(block.thinking)
         elif block.type == "redacted_thinking":
@@ -715,6 +734,10 @@ class AnthropicServingMessages(OpenAIServingChat):
                     text_parts.append(item.get("text", ""))
                 elif item_type == "image":
                     source = item.get("source", {})
+                    ph = cls._image_placeholder(source)
+                    if ph is not None:
+                        text_parts.append(ph)
+                        continue
                     url = cls._convert_image_source_to_url(source)
                     if url:
                         tool_image_urls.append(url)
