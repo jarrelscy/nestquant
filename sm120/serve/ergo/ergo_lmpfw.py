@@ -262,6 +262,15 @@ class LMW:
             write_json(s.rp, dict(W=s.W, C=RING, mnbt=s.mnbt, borrow=s.Bw, rank=rt.rank, t=time.time()))
             atexit.register(lambda p=s.rp: os.path.exists(p) and os.remove(p))
         EN.LMW[0] = s
+        pin = os.environ.get("ERGO_LMPFW_PIN", "")      # e.g. "8": rank r's process (and its reader threads) on cores
+        if pin:                                         # [r*8, r*8+8) -- isolates the ranks' IO threads from each other
+            try:
+                n = int(pin); cores = set(range(rt.rank * n, rt.rank * n + n)) & set(range(os.cpu_count() or 1))
+                if cores:
+                    os.sched_setaffinity(0, cores)
+                    log.info("Ergo LMPFW rank %d: pinned to cores %s", rt.rank, sorted(cores))
+            except Exception:
+                log.exception("Ergo LMPFW rank %d: pinning failed", rt.rank)
         if os.environ.get("ERGO_TIER_PREFILL", "1") == "1" and hasattr(rt.lmpf, "prefill_tier"):
             try:                                        # fill the RAM tier now, not during the first prompt
                 rt.lmpf.prefill_tier(rt.nhot, float(os.environ.get("ERGO_TIER_PREFILL_FLOOR_GB", "62")),
