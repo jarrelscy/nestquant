@@ -55,6 +55,7 @@ def main():
                    ("gdsasync", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1")),
                    ("gdsasyncstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe)),
                    ("gdsasyncstripeord", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe, ERGO_STRIPE_ORDER="1")),
+                   ("dq", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="0", ERGO_STRIPE=a.stripe, ERGO_STRIPE_ORDER="1", ERGO_LMPF_DQ="1")),
                    ("gdsdq", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_STRIPE=a.stripe, ERGO_STRIPE_ORDER="1", ERGO_LMPF_DQ="1"))):
         if m in modes:
             os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m); os.environ["ERGO_STRIPE"] = ""; os.environ["ERGO_LMPF_ASYNC"] = "0"; os.environ["ERGO_STRIPE_ORDER"] = "0"; os.environ["ERGO_LMPF_DQ"] = "0"
