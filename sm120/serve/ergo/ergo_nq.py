@@ -510,9 +510,12 @@ class Runtime:
                 s.start()
 
     def prior(s):
-        p = os.environ.get("ERGO_PRIOR", os.environ["ERGO_NQ"] + "/serving/prior.json")
-        if os.path.exists(p):
-            d = json.load(open(p)); return np.array([d[str(L)] for L in range(L0, L0 + NL)], np.float64)
+        p = os.environ.get("ERGO_PRIOR", "")
+        for q in ([p] if p else []) + [os.environ["ERGO_NQ"] + "/serving/prior_decode.json", os.environ["ERGO_NQ"] + "/serving/prior.json"]:
+            if q and os.path.exists(q):
+                d = json.load(open(q)); s.mL = d.get("_mL")
+                log.info("ergo NQ: routing prior %s", q)
+                return np.array([d[str(L)] for L in range(L0, L0 + NL)], np.float64)
         log.warning("ergo NQ: no prior %s, initial hot set = experts 0..%d", p, s.nhot - 1)
         return np.tile(np.arange(NE, 0, -1, dtype=np.float64), (NL, 1))
 
@@ -521,6 +524,14 @@ class Runtime:
         top = np.argsort(-pr, 1)[:, :s.nhot]
         s.hot = np.zeros((NL, NE), bool); s.hot[np.arange(NL)[:, None], top] = True
         s.ema = torch.zeros(NL, NE)
+        s.swap_cap = int(os.environ.get("ERGO_SWAP_CAP", "3"))
+        s.net = None
+        npath = os.environ.get("ERGO_NET", os.environ["ERGO_NQ"] + "/serving/predictor/net_cnt.pt")
+        if os.environ.get("ERGO_PRED", "net") == "net" and os.path.exists(npath):
+            s.net = NetPredictor(npath, pr, getattr(s, "mL", None), s.dev)
+            log.info("ergo NQ rank %d: hot-set predictor = net %s (fallback EMA: ERGO_PRED=ema)", s.rank, npath)
+        else:
+            log.info("ergo NQ rank %d: hot-set predictor = EMA count, half-life %g blocks", s.rank, s.hl)
         s.X = Streamer(s)
         t = time.time()
         s.X.run([(L0 + l, int(e)) for l in range(NL) for e in np.nonzero(s.hot[l])[0]], [])
@@ -563,10 +574,24 @@ class Runtime:
                          100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"])
         if s.mode != "float":
             return
+        if not dec and s.net is not None:          # new request: the net's chain state restarts (pred_train features)
+            s.net.reset()
         a = 0.5 ** (1.0 / s.hl)
         s.ema = a * s.ema + (1 - a) * c
-        sc = (s.ema + 1e-4 * s.pr) * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
-        hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
+        if s.net is not None:
+            S = s.net.step(c)
+        else:
+            S = s.ema + 1e-4 * s.pr
+        sc = S * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
+        if s.swap_cap > 0:                          # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
+            R = torch.from_numpy(s.hot)
+            ci, cidx = torch.topk(torch.where(R, torch.full_like(sc, -1e30), sc), s.swap_cap, 1)
+            wo, widx = torch.topk(torch.where(R, -sc, torch.full_like(sc, -1e30)), s.swap_cap, 1)
+            ok = ci > -wo
+            hot = s.hot.copy(); rr = np.arange(NL)[:, None].repeat(s.swap_cap, 1)
+            hot[rr[ok.numpy()], cidx.numpy()[ok.numpy()]] = True; hot[rr[ok.numpy()], widx.numpy()[ok.numpy()]] = False
+        else:
+            hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
         ups = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(hot & ~s.hot))]
         downs = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(~hot & s.hot))]
         s.hot = hot
@@ -575,6 +600,56 @@ class Runtime:
 
     def stats(s):
         return dict(hit=s.hit.tolist(), swaps=s.swaps, nblk=s.nblk, io=dict(s.X.stats) if s.X else None)
+
+
+class NetPredictor:
+    """threads/40-ergo/pred_train.py Net (count target) run online: per block the 13 features of pred_train.features
+    (cnt / sal EMAs at half-lives 1, 4, 16, 64 blocks, this block, blocks since last hit, block position, routing prior),
+    scores = exp(net(X, L)) per layer over the 256 experts."""
+    HL = (1, 4, 16, 64)
+
+    def __init__(s, path, prior_counts, mL, dev):
+        import torch.nn as nn
+        ck = torch.load(path, map_location="cpu")
+        a = ck["args"]; K = ck.get("K", 13); d, nl = a["d"], a["nl"]
+        assert tuple(ck.get("HL", s.HL)) == s.HL and K == 13
+
+        class Net(nn.Module):
+            def __init__(m, d=96, nl=2, heads=4):
+                super().__init__()
+                m.inp = nn.Sequential(nn.Linear(K, d), nn.GELU(), nn.Linear(d, d))
+                m.lemb = nn.Embedding(64, d)
+                enc = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, batch_first=True, norm_first=True)
+                m.tf = nn.TransformerEncoder(enc, nl, enable_nested_tensor=False)
+                m.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1))
+
+            def forward(m, X, L):
+                h = m.inp(X.float()) + m.lemb(L)[:, None]
+                return m.out(m.tf(h))[..., 0]
+        s.net = Net(d, nl).to(dev).eval(); s.net.load_state_dict(ck["state"]); s.dev = dev
+        P = torch.tensor(prior_counts, dtype=torch.float32)
+        s.prior = torch.log(P / P.sum(1, keepdim=True) * NE + 1e-3).to(dev)
+        ml = [mL[str(L)] for L in range(L0, L0 + NL)] if mL else [0.5] * NL
+        s.mL = torch.tensor(ml, dtype=torch.float32, device=dev)[:, None]
+        s.L = torch.arange(L0, L0 + NL, device=dev)
+        s.a = [0.5 ** (1.0 / h) for h in s.HL]
+        s.reset()
+
+    def reset(s):
+        s.em = torch.zeros(8, NL, NE, device=s.dev); s.since = torch.full((NL, NE), 64.0, device=s.dev); s.pos = 0
+
+    @torch.no_grad()
+    def step(s, cnt):
+        """cnt [NL, NE] routing counts of the finished 16-token block -> scores [NL, NE] (cpu)"""
+        c = cnt.to(s.dev).float(); cn = c / 16.0; sal = c / s.mL
+        for i, a in enumerate(s.a):
+            s.em[i] = a * s.em[i] + (1 - a) * cn
+            s.em[4 + i] = a * s.em[4 + i] + (1 - a) * sal
+        s.since = torch.where(c > 0, torch.zeros_like(s.since), (s.since + 1).clamp(max=128))
+        X = torch.stack([torch.log1p(e * 8) for e in s.em] + [cn, torch.log1p(sal), torch.log1p(s.since),
+                        torch.full_like(cn, float(np.log1p(s.pos))), s.prior], -1).half()
+        s.pos += 1
+        return s.net(X, s.L).float().exp().cpu()
 
 
 RT = Runtime()
