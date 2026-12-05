@@ -17,7 +17,7 @@ def main():
     a = ap.parse_args(); dev = torch.device("cuda:0"); Ls = [int(v) for v in a.Ls.split(",")]
     EN.stack_limit()
     lay = {L: EN.Layer(a.root, L, a.rank, dev) for L in Ls}
-    rt = types.SimpleNamespace(lay=lay, dev=dev, hot=np.zeros((EN.NL, EN.NE), bool), pr=torch.rand(EN.NL, EN.NE))
+    rt = types.SimpleNamespace(rank=a.rank, lay=lay, dev=dev, hot=np.zeros((EN.NL, EN.NE), bool), pr=torch.rand(EN.NL, EN.NE))
     rng = np.random.default_rng(a.rank)
     ex = {L: sorted(rng.choice(EN.NE, a.n, replace=False).tolist()) for L in Ls}
     while time.time() < a.start:                       # sync start across rank processes
