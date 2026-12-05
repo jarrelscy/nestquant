@@ -166,15 +166,51 @@ def part_d(a, res):
     res["D"] = dict(turns=turns)
 
 
+def part_e(a, res):
+    """/v1/messages robustness: (1) past assistant thinking renders in the history (count_tokens with vs without a
+    thinking block), (2) an image block in a user turn and in a tool_result does not 400 (adapter placeholder)."""
+    import base64
+    png = base64.b64encode(bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                                         "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")).decode()
+    out = {}
+    base = [{"role": "user", "content": "What is 2+2?"}]
+    for name, asst in (("no_thinking", [{"type": "text", "text": "4"}]),
+                       ("thinking", [{"type": "thinking", "thinking": "Adding two and two gives four.", "signature": "x"},
+                                     {"type": "text", "text": "4"}])):
+        try:
+            r = post("/v1/messages/count_tokens", {"model": "local", "messages": base + [{"role": "assistant", "content": asst},
+                                                                                       {"role": "user", "content": "And 3+3?"}]})
+            out[name] = r.get("input_tokens")
+        except Exception as ex:
+            out[name] = repr(ex)[:200]
+    out["thinking_renders"] = isinstance(out.get("thinking"), int) and isinstance(out.get("no_thinking"), int) and \
+        out["thinking"] > out["no_thinking"]
+    img_user = {"role": "user", "content": [{"type": "text", "text": "Describe this image."},
+                                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}
+    tool_hist = [{"role": "user", "content": "Read the screenshot."},
+                 {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/x.png"}}]},
+                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                               "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}]}]}]
+    tools = [{"name": "Read", "description": "read a file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}}]
+    for name, body in (("image_user", {"messages": [img_user]}), ("image_tool_result", {"messages": tool_hist, "tools": tools})):
+        try:
+            r = post("/v1/messages", dict(body, model="local", max_tokens=32, temperature=0.0))
+            out[name] = "ok: " + "".join(c.get("text", "") for c in r.get("content", []) if c.get("type") == "text")[:80]
+        except Exception as ex:
+            msg = getattr(ex, "read", lambda: b"")()
+            out[name] = "ERROR " + repr(ex)[:80] + " " + (msg.decode()[:200] if msg else "")
+    res["E"] = out; print("E", json.dumps(out), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--len", type=int, default=49152); ap.add_argument("--skip", type=int, default=4200000)
     ap.add_argument("--turns", type=int, default=8); ap.add_argument("--out", default="")
-    ap.add_argument("--parts", default="A,B,C,D")
+    ap.add_argument("--parts", default="E,A,B,C,D")
     a = ap.parse_args(); res = {}
     for p in a.parts.split(","):
         try:
-            dict(A=part_a, B=part_b, C=part_c, D=part_d)[p](a, res)
+            dict(A=part_a, B=part_b, C=part_c, D=part_d, E=part_e)[p](a, res)
         except Exception as ex:                     # keep going: one broken part must not hide the others
             import traceback; res[p] = dict(error=repr(ex)); print(p, "ERROR", repr(ex), flush=True); traceback.print_exc()
     if a.out:
