@@ -928,7 +928,8 @@ def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps, shmod
             cnt.index_add_(0, ids.reshape(-1), _count_weights(bad, T))
         xh = x.half(); w = w.float().contiguous()
     rows = torch.empty(TOPK * T, H, dtype=torch.float32, device=dev)
-    if _MK_RUNS:                                    # mk_moe.cu: mailbox + run table once, ONE call for T <= 16 tokens
+    if _MK_RUNS and T > 1:                          # mk_moe.cu: mailbox + run table once, ONE call for 2 <= T <= 16 tokens
+                                                    # (T = 1: the 1-block run-table kernel costs ~4 us more than the mailbox)
         MK.decode2(sys.modules[__name__], ly.table, RT.W, xh, ids, rows, mb=ly.MB, pers=_MK_PERS)
         if shmod is not None:
             main.wait_stream(side); shared.record_stream(main)
