@@ -103,6 +103,8 @@ if [ "${PF_PROD:-1}" = 1 ]; then
   LMPFW=${LMPFW:-1}
   PFD="-e ERGO_PF_IMPL=fused -e ERGO_RING_RAM_GB=${RING_RAM_GB:-33} -e TORCH_NCCL_HIGH_PRIORITY=1 -e ERGO_LMPFW_BORROW_MAX=1.0"
   PFD="$PFD -e ERGO_LMPFW_WINDOW=131072 -e ERGO_LMPF_ASYNC=1 -e ERGO_LMPFW_WMOE=1 -e ERGO_WFIN_FUSED=1 -e NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-8}"
+  # every prefill chunk of >= 256 new tokens runs full 4-bit LMPFW (user, 2026-12-05; runtime knob /dev/shm/ergo_lmpfw_min_new)
+  PFD="$PFD -e ERGO_LMPFW_MIN_NEW=${LMPFW_MIN:-256} -e ERGO_LMPFW_MIN_TOK=${LMPFW_MIN:-256}"
   if ls /nvme5/ergonq2/layers/L1/tp0.idx.json >/dev/null 2>&1; then
     PFD="$PFD -e ERGO_STRIPE=/nvme{d}/ergonq2 -e ERGO_LMPF_DQ=1"
   else
