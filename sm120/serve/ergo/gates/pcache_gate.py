@@ -151,7 +151,10 @@ def main():
     ap.add_argument("--parts", default="A,B,C")
     a = ap.parse_args(); res = {}
     for p in a.parts.split(","):
-        dict(A=part_a, B=part_b, C=part_c)[p](a, res)
+        try:
+            dict(A=part_a, B=part_b, C=part_c)[p](a, res)
+        except Exception as ex:                     # keep going: one broken part must not hide the others
+            import traceback; res[p] = dict(error=repr(ex)); print(p, "ERROR", repr(ex), flush=True); traceback.print_exc()
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)
 
