@@ -209,6 +209,21 @@ class Layer:
         s.lr_off, s.lr4_off = off(L2), off(L4)
         s.lr = torch.cat(L2 + [torch.zeros(8, dtype=torch.half)]).to(dev)
         s.lr4 = torch.cat(L4 + [torch.zeros(8, dtype=torch.half)]).to(dev)
+        if os.environ.get("ERGO_PF_LRPAD", "1") == "1":
+            # padded rank-4 low-rank factors for the batched prefill: pinned host [NE, 4, H+I+I+I+H+H] fp16 =
+            # Vu | U2u | U4u | Vd | U2d | U4d (zeros beyond each expert's rank); uploaded once per layer visit
+            P = torch.zeros(NE, 4, 3 * H + 3 * I, dtype=torch.half)
+            for e in E:
+                ru, rd = int(s.ru[e]), int(s.rd[e]); a, b = L2[e], L4[e]
+                if ru:
+                    P[e, :ru, :H] = a[:ru * H].view(ru, H); P[e, :ru, H:H + I] = a[ru * H:ru * (H + I)].view(ru, I)
+                    P[e, :ru, H + I:H + 2 * I] = b[:ru * I].view(ru, I)
+                if rd:
+                    o = ru * (H + I)
+                    P[e, :rd, H + 2 * I:H + 3 * I] = a[o:o + rd * I].view(rd, I)
+                    P[e, :rd, H + 3 * I:2 * H + 3 * I] = a[o + rd * I:o + rd * (I + H)].view(rd, H)
+                    P[e, :rd, 2 * H + 3 * I:] = b[ru * I:ru * I + rd * H].view(rd, H)
+            s.lrpad = P.pin_memory()
         # raw residual locations for streaming (pread order up, down into one staging buffer)
         s.p4src = {e: [f.t[f"E{e}.{pn}.p4"][:2] for pn in ("up", "down")] for e in E}
         for e in E:
@@ -219,7 +234,7 @@ class Layer:
 
     def rows(s, level, slot_ptr=None, e=None):
         """table rows [NE or 1, TBL_W] int64"""
-        es = torch.arange(NE) if e is None else torch.tensor([e]); n = len(es)
+        es = torch.arange(NE) if e is None else torch.as_tensor(e).reshape(-1); n = len(es)
         r = torch.zeros(n, TBL_W, dtype=torch.int64)
         p = lambda t: t.data_ptr() + es * t.stride(0) * t.element_size()
         r[:, 0] = level
@@ -356,7 +371,19 @@ except Exception:                                   # unit tests without vLLM
     log = logging.getLogger("ergonq")
 
 L0, NL = 1, 63                                      # MoE layers 1..63
-PF_DECODE_MAX = int(os.environ.get("ERGO_PF_DECODE_MAX", "512"))   # prefill chunks up to this many tokens use the decode kernel
+PF_DECODE_MAX = int(os.environ.get("ERGO_PF_DECODE_MAX", "512"))
+_PROF = os.environ.get("ERGO_PF_PROF") == "1"
+_PT = {}
+
+
+def _tick(name, t0=[0.0]):
+    """ERGO_PF_PROF=1: synchronous wall-time buckets for the prefill path (adds syncs; profiling only)"""
+    if not _PROF:
+        return
+    torch.cuda.synchronize(); t = time.time()
+    if name != "start":
+        _PT[name] = _PT.get(name, 0.0) + t - t0[0]
+    t0[0] = t   # prefill chunks up to this many tokens use the decode kernel
 BLOCK = 16                                          # predictor refresh (tokens per stream)
 _WARM = [False]                                     # True while vLLM warms up / captures graphs
 
@@ -559,7 +586,7 @@ class Runtime:
         """After the KV cache is final: turn free GPU memory (minus ERGO_GROW_RESERVE_GB for prefill transients) into
         more level-4 slots per layer. The per-layer increase is the minimum over the TP ranks (same hot set size
         everywhere)."""
-        res = float(os.environ.get("ERGO_GROW_RESERVE_GB", "1.0"))
+        res = float(os.environ.get("ERGO_GROW_RESERVE_GB", "3.0"))
         free = torch.cuda.mem_get_info(s.dev)[0] - int(res * 2**30)
         add = max(0, free // SLOT_B // NL)
         try:
@@ -572,6 +599,7 @@ class Runtime:
         add = min(add, int(os.environ.get("ERGO_NHOT_MAX", "200")) - s.nhot)
         if add > 0:
             s.pool.grow(add * NL); s.nhot += add; s.topup = True
+        s.mem_base = torch.cuda.memory_allocated(s.dev); torch.cuda.reset_peak_memory_stats(s.dev)
         log.info("ergo NQ rank %d: slot pool grown by %d/layer -> %d hot slots/layer (%.1f GiB pool, %.1f GiB free left)",
                  s.rank, max(add, 0), s.nhot, s.pool.n * SLOT_B / 2**30, torch.cuda.mem_get_info(s.dev)[0] / 2**30)
 
@@ -583,8 +611,11 @@ class Runtime:
             s._end(s.cnt.clone(), dec=False); s.cnt.zero_(); s.tok = 0.0
             if s.lmpf is not None and s.lmpf.stats["routes"]:
                 st = s.lmpf.stats
-                log.info("ergo LMPF: %d visits, level-4 share of prefill routes %.3f, %.1f GB read, ring wait %.1fs, %d sync",
-                         st["visits"], st["routes4"] / st["routes"], st["bytes"] / 1e9, st["wait"], st["sync"])
+                log.info("ergo LMPF: %d visits, level-4 share of prefill routes %.3f, %.1f GB read, ring wait %.1fs, %d sync | "
+                         "torch peak alloc %.2f GiB reserved %.2f GiB free %.2f GiB",
+                         st["visits"], st["routes4"] / st["routes"], st["bytes"] / 1e9, st["wait"], st["sync"],
+                         (torch.cuda.max_memory_allocated(s.dev) - getattr(s, "mem_base", 0)) / 2**30, torch.cuda.memory_reserved(s.dev) / 2**30,
+                         torch.cuda.mem_get_info(s.dev)[0] / 2**30)
             return
         s.tok += ntok / max(nreq, 1)
         if s.tok >= BLOCK:
@@ -736,7 +767,14 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         # per-route normed rows (bf16, = the reference's rounding) written once each, then summed over k in a fixed
         # order: deterministic, so every rank gets bit-identical outputs (an atomic index_add differs per rank in the
         # last bits -> different routing downstream -> TP partial sums of different experts = garbage)
-        nr = torch.zeros(T * TOPK, H, dtype=torch.bfloat16, device=dev)
+        # reduce-scatter finalize (ERGO_PF_RS=1): each rank normalises its H/TP columns of the reduced route rows
+        # (row sum of squares all-reduced, [n] fp32) and all-gathers the [T, H] result: ~half the bytes of a full
+        # all-reduce of the route rows
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tensor_model_parallel_rank
+        from vllm.distributed.communication_op import tensor_model_parallel_reduce_scatter, tensor_model_parallel_all_gather
+        tp = get_tensor_model_parallel_world_size(); RS = os.environ.get("ERGO_PF_RS", "1") == "1" and tp > 1
+        Hc = H // tp if RS else H; c0 = get_tensor_model_parallel_rank() * Hc if RS else 0
+        nr = torch.zeros(T * TOPK, Hc, dtype=torch.bfloat16, device=dev)
         wf, idf = w.reshape(-1).float(), ids.reshape(-1)
 
         RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per all-reduce (bf16 [RC, H] buffer)
@@ -747,10 +785,18 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             n = fill[0]
             if not n:
                 return
-            y = tensor_model_parallel_all_reduce(buf[:n]).float(); ri = bri[:n]
-            nrm = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[idf[ri]]).to(torch.bfloat16)
-            nr[ri] = nrm
+            _tick("pf_sink")
+            ri = bri[:n]
+            if RS:
+                y = tensor_model_parallel_reduce_scatter(buf[:n], dim=-1).float()          # [n, H/tp] reduced
+                ss = tensor_model_parallel_all_reduce(y.square().sum(-1))                   # [n] fp32
+                rstd = torch.rsqrt(ss / H + eps)[:, None]
+                nr[ri] = (y * rstd * norm_scale[idf[ri], c0:c0 + Hc]).to(torch.bfloat16)
+            else:
+                y = tensor_model_parallel_all_reduce(buf[:n]).float()
+                nr[ri] = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[idf[ri]]).to(torch.bfloat16)
             fill[0] = 0
+            _tick("pf_flush")
 
         def sink(ri, y):
             # one expert's route rows. The buffer is always filled to exactly RC rows before a flush, so the number and
@@ -762,7 +808,9 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                 buf[fill[0]:fill[0] + m] = y[a0:a0 + m]; bri[fill[0]:fill[0] + m] = ri[a0:a0 + m]; fill[0] += m; a0 += m
                 if fill[0] == RC:
                     flush()
+        _tick("start")
         tab, lv, h = lmpf_table(L, ly, ids, lv)
+        _tick("lmpf_table")
         if os.environ.get("ERGO_PF_BATCHED", "1") == "1":
             prefill_rows_batched(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
         else:
@@ -770,11 +818,18 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         flush()
         if h is not None:
             RT.lmpf.release(h)
+        _tick("pf_tail")
         res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
-        acc = torch.zeros(T, H, dtype=torch.float32, device=dev); nr3 = nr.view(T, TOPK, H); wt = w.float()
+        acc = torch.zeros(T, Hc, dtype=torch.float32, device=dev); nr3 = nr.view(T, TOPK, Hc); wt = w.float()
         for k in range(TOPK):
             acc += nr3[:, k].float() * wt[:, k, None]
-        res[0].copy_(acc.to(torch.bfloat16)); res[1].copy_(tensor_model_parallel_all_reduce(shared))
+        out = acc.to(torch.bfloat16)
+        if RS:
+            out = tensor_model_parallel_all_gather(out, dim=-1)
+        res[0].copy_(out); res[1].copy_(tensor_model_parallel_all_reduce(shared))
+        _tick("pf_finalize")
+        if _PROF and L == L0 + NL - 1:
+            log.info("ergo PF prof (cumulative s): %s", {k: round(v, 2) for k, v in sorted(_PT.items())})
         return res
     buf = tensor_model_parallel_all_reduce(buf)
     res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
@@ -847,7 +902,8 @@ class LMPF:
         _, ex, _ = s.half[h]
         tab = ly.table.clone(); lv = lv.copy()
         if ex:
-            rows = torch.cat([ly.rows(4, s.buf[h, j].data_ptr(), e) for j, e in enumerate(ex)]).to(tab.device)
+            ptrs = s.buf[h].data_ptr() + torch.arange(len(ex), dtype=torch.int64) * SLOT_B
+            rows = ly.rows(4, ptrs, ex).to(tab.device)
             tab[torch.tensor(ex, device=tab.device)] = rows; lv[ex] = 4
         nxt = L + 1 if L < L0 + NL - 1 else L0
         s.issue(nxt)                                 # into the other half, after its last use (free_ev)
@@ -952,10 +1008,21 @@ def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, ro
         v = flatbuf[ix.clamp(max=flatbuf.numel() - 1)].float()
         return v * mask[:, :, None]
 
+    lrp = None
+    if getattr(ly, "lrpad", None) is not None:
+        buf = RT.pfx.get("lrpad")
+        if buf is None or buf.device != dev:
+            buf = RT.pfx["lrpad"] = torch.empty(NE, 4, 3 * H + 3 * I, dtype=torch.half, device=dev)
+        buf.copy_(ly.lrpad, non_blocking=True); lrp = buf
+    tf0 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True              # Hadamards in TF32 (~5e-4 rel, below the bf16 output rounding)
+
     for grp in groups:
+        _tick("pf_misc")
         g = len(grp); R = max(cnt[e] for e in grp)
         gt = torch.tensor(grp, device=dev)
         ext().pf_decode(table, gt.to(torch.int32), Wa, Wd, H, I, 1)
+        _tick("pf_decode")
         ri = torch.full((g, R), -1, dtype=torch.long, device=dev)
         for j, e in enumerate(grp):
             ri[j, :cnt[e]] = order[start[e]:start[e + 1]]
@@ -964,11 +1031,18 @@ def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, ro
         lv = lv_t[gt]
         sc = torch.where((lv == 4)[:, None], sc4[gt], sc2[gt]).float()  # [g, 2H+2I]
         su_u, sv_u, su_d, sv_o = sc[:, :H], sc[:, H:H + I], sc[:, H + I:H + 2 * I], sc[:, H + 2 * I:]
-        ru, rd = ru_t[gt], rd_t[gt]; o2, o4 = o2_t[gt], o4_t[gt]
-        mu = (k4[None] < ru[:, None]).float(); md = (k4[None] < rd[:, None]).float(); l4 = (lv == 4).float()[:, None, None]
-        Vu = gat(lr, o2, ru, H, mu); Uu = gat(lr, o2 + ru * H, ru, I, mu) + l4 * gat(lr4, o4, ru, I, mu)
-        bd = o2 + ru * (H + I)
-        Vd = gat(lr, bd, rd, I, md); Ud = gat(lr, bd + rd * I, rd, H, md) + l4 * gat(lr4, o4 + ru * I, rd, H, md)
+        l4 = (lv == 4).float()[:, None, None]
+        if lrp is not None:
+            Pg = lrp[gt].float()
+            Vu, Uu = Pg[..., :H], Pg[..., H:H + I] + l4 * Pg[..., H + I:H + 2 * I]
+            Vd, Ud = Pg[..., H + 2 * I:H + 3 * I], Pg[..., H + 3 * I:2 * H + 3 * I] + l4 * Pg[..., 2 * H + 3 * I:]
+        else:
+            ru, rd = ru_t[gt], rd_t[gt]; o2, o4 = o2_t[gt], o4_t[gt]
+            mu = (k4[None] < ru[:, None]).float(); md = (k4[None] < rd[:, None]).float()
+            Vu = gat(lr, o2, ru, H, mu); Uu = gat(lr, o2 + ru * H, ru, I, mu) + l4 * gat(lr4, o4, ru, I, mu)
+            bd = o2 + ru * (H + I)
+            Vd = gat(lr, bd, rd, I, md); Ud = gat(lr, bd + rd * I, rd, H, md) + l4 * gat(lr4, o4 + ru * I, rd, H, md)
+        _tick("pf_gather")
         # up
         xr = ((xs * su_u[:, None]).view(g, R, H // 128, 128) @ Hm).view(g, R, H)
         s1 = torch.exp2(torch.floor(torch.log2(xr.abs().amax(-1, keepdim=True).clamp_min(1e-30))))
@@ -988,4 +1062,7 @@ def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, ro
         del hr
         y = (y.view(g, R, H // 128, 128) @ Hm).view(g, R, H) * sv_o[:, None]
         y = y + torch.bmm(torch.bmm(a, Vd.transpose(1, 2)), Ud)
+        _tick("pf_math")
         sink(ri[valid], y[valid])
+        _tick("pf_sink")
+    torch.backends.cuda.matmul.allow_tf32 = tf0
