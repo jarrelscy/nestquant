@@ -98,7 +98,8 @@ struct FinArgs
     float* out;                 // [2, T, H] fp32: routed (bf16-exact) | shared reduced
     float* Y;                   // local scratch [RMAX, Hc] reduced own-chunk rows
     float* SS;                  // local scratch [8 TMAX] own-chunk row sums of squares
-    int* ctl;                   // [0] epoch, [1] barrier count, [2] barrier generation
+    int* ctl;                   // [0] epoch, [1] barrier count, [2] barrier generation, [3] exit count
+    int psync;                  // grid barrier between the one-destination phases (off for tiny T)
 };
 #define MK_GMAX 64
 
@@ -177,7 +178,7 @@ __global__ void __launch_bounds__(256) mk_fin(FinArgs a)
         const int d = (me + s) % TP;
         push_rows<WIRE16>(a, d, a.peer.p[d] + L.recv + (size_t)me * slab, R8, R, G);
         flag_block(a.peer.p[d], L.flagd, me, e);
-        if (s < TP - 1) gbar(a.ctl);
+        if (a.psync && s < TP - 1) gbar(a.ctl);
     }
     wait_all(my, L.flagd, me, e, G);
     // ---- 2. reduce own chunk rows (rank order), row sums of squares ----
@@ -286,7 +287,7 @@ __global__ void __launch_bounds__(256) mk_fin(FinArgs a)
                 else ds[i - nr16] = __ldcg((const uint4*)gs0 + (i - nr16));
             }
             flag_block(a.peer.p[d], L.flagg, me, e);
-            if (s < TP - 1) gbar(a.ctl);
+            if (a.psync && s < TP - 1) gbar(a.ctl);
         }
     }
     wait_all(my, L.flagg, me, e, G);
@@ -299,8 +300,12 @@ __global__ void __launch_bounds__(256) mk_fin(FinArgs a)
         ((float4*)a.out)[i] = make_float4(r0.x, r0.y, r1.x, r1.y);
         ((float4*)(a.out + (size_t)T * a.H))[i] = __ldcg((const float4*)((const float*)(my + L.gs) + ((size_t)s * MK_TMAX + t) * Hc + o));
     }
-    gbar(a.ctl);
-    if (blockIdx.x == 0 && threadIdx.x == 0) atomicExch(a.ctl, (int)e);
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        __threadfence();
+        if (atomicAdd(a.ctl + 3, 1) == (int)gridDim.x - 1) { a.ctl[3] = 0; __threadfence(); atomicExch(a.ctl, (int)e); }
+    }
 }
 
 // one-shot bf16 all-reduce: grid NB blocks over n elements (n % 8 == 0); fp32 sum in rank order -> bf16
@@ -655,7 +660,7 @@ int64_t ipc_open(std::vector<int64_t> hv)
 }
 
 void fin(std::vector<int64_t> peer, int64_t me, torch::Tensor rows, torch::Tensor shared, torch::Tensor ids, torch::Tensor w,
-         torch::Tensor scale, double eps, torch::Tensor out, torch::Tensor Y, torch::Tensor SS, torch::Tensor ctl, int64_t G, int64_t wire16)
+         torch::Tensor scale, double eps, torch::Tensor out, torch::Tensor Y, torch::Tensor SS, torch::Tensor ctl, int64_t G, int64_t wire16, int64_t psync)
 {
     const int T = shared.size(0), H = shared.size(1);
     TORCH_CHECK(T >= 1 && T <= MK_TMAX && H % (TP * 8) == 0 && G >= 1 && G <= MK_GMAX, "mk_fin: T <= 16, G <= 64");
@@ -667,7 +672,7 @@ void fin(std::vector<int64_t> peer, int64_t me, torch::Tensor rows, torch::Tenso
     a.peer = peers_of(peer); a.me = me; a.T = T; a.H = H; a.Hc = H / TP;
     a.rows = (const float*)rows.data_ptr(); a.shared = (const __nv_bfloat16*)shared.data_ptr();
     a.ids = (const int64_t*)ids.data_ptr(); a.w = (const float*)w.data_ptr(); a.scale = (const float*)scale.data_ptr();
-    a.eps = (float)eps; a.out = (float*)out.data_ptr(); a.Y = (float*)Y.data_ptr(); a.SS = (float*)SS.data_ptr(); a.ctl = (int*)ctl.data_ptr();
+    a.eps = (float)eps; a.out = (float*)out.data_ptr(); a.Y = (float*)Y.data_ptr(); a.SS = (float*)SS.data_ptr(); a.ctl = (int*)ctl.data_ptr(); a.psync = (int)psync;
     auto st = at::cuda::getCurrentCUDAStream();
     if (wire16) mk_fin<true><<<G, 256, 0, st>>>(a);
     else mk_fin<false><<<G, 256, 0, st>>>(a);

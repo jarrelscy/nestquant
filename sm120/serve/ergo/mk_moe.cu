@@ -418,6 +418,7 @@ struct MoeArgs
     int* hmax;         // Ergo: [S] float bits of max |h32[s]| (zero on entry/exit)
     int* cnt_all;      // Ergo: [1] K2 finisher counter (zero on entry/exit)
     const void* Rg;    // mk: precomputed RunInfo[64] (mk_mbruns); nullptr = per-block route()
+    int porder;        // mk persistent static order: 0 run-major, 1 row-block-major (finishers spread out)
 };
 
 struct RunInfo { int e, level, ntok, nruns; int slot[8]; float w[8]; const int64_t* ent; };
@@ -812,7 +813,7 @@ template <int G, int CPW, int MODE>
 __global__ void __launch_bounds__(256, NQ_MINB) nq_moe_p(MoeArgs a, int NX, int NY, int* wq)
 {
     extern __shared__ uint32_t smem[];
-    __shared__ RunInfo R[64];
+    __shared__ RunInfo R[128];
     __shared__ int nr, last, item;
     if (a.Rg)
     {
@@ -829,6 +830,18 @@ __global__ void __launch_bounds__(256, NQ_MINB) nq_moe_p(MoeArgs a, int NX, int 
     }
     __syncthreads();
     const int total = nr * NX * NY;
+    if (wq == nullptr)                  // mk: static striding over the items (no work-counter atomics)
+    {
+        for (int it = blockIdx.x; it < total; it += gridDim.x)
+        {
+            int z, bx, by;
+            if (a.porder) { z = it % nr; const int r = it / nr; by = r % NY; bx = r / NY; }
+            else { z = it / (NX * NY); const int r = it % (NX * NY); bx = r % NX; by = r / NX; }
+            do_item<G, CPW, MODE>(a, R[z], nr, z, bx, by, NY, smem, &last);
+            __syncthreads();
+        }
+        return;
+    }
     while (true)
     {
         if (threadIdx.x == 0) item = atomicAdd(wq, 1);
@@ -1142,6 +1155,59 @@ void pf_decode(torch::Tensor table, torch::Tensor experts, torch::Tensor Wa, tor
     cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "pf_decode: ", cudaGetErrorString(e));
 }
 std::vector<int64_t> codes() { return {NQ_RK_CODES | 1, NQ_BK_CODES | 1}; }
+// mk: run table for S = B*topk <= 128 entries (B <= 16 tokens), one thread per entry (block of >= S threads). An
+// expert with more than 8 picks becomes several runs of <= 8 tokens (the MMA N dim): entry with in-expert position p
+// belongs to sub-run p/8; sub-runs are numbered by the entry index of their first member. For B <= 8 this is exactly
+// route()'s order (runs by first occurrence, slots in entry order).
+__device__ void route16(const MoeArgs& a, RunInfo* R)
+{
+    __shared__ int64_t se[128]; __shared__ int sv[128], spos[128], sstart[128], srank[128];
+    const int S = a.B * a.topk, i = threadIdx.x;
+    if (i < 128)
+    {
+        int64_t ee = -1 - i; int ok = 0;
+        if (i < S)
+        {
+            const int64_t x = a.sel[i];
+            const int lv = (int)__ldg(a.table + x * TBL_W);
+            if (__half2float(a.rw[i]) != 0.f && lv > 0) { ee = x; ok = 1; }
+        }
+        se[i] = ee; sv[i] = ok;
+    }
+    __syncthreads();
+    if (i < S && sv[i])
+    {
+        int p = 0; for (int j = 0; j < i; ++j) p += (sv[j] && se[j] == se[i]);
+        spos[i] = p; sstart[i] = (p % 8) == 0;
+    }
+    else if (i < 128) { spos[i] = 0; sstart[i] = 0; }
+    __syncthreads();
+    if (i < 128)
+    {
+        int r = 0; for (int j = 0; j < i; ++j) r += sstart[j];
+        srank[i] = r;
+        if (i == 127) R[0].nruns = r + sstart[127];
+    }
+    __syncthreads();
+    if (i < S && sv[i])
+    {
+        const int c = spos[i] / 8;
+        int st = i;                                   // first member of this entry's sub-run
+        for (int j = 0, q = 0; j <= i; ++j) if (sv[j] && se[j] == se[i]) { if (q == c * 8) { st = j; break; } ++q; }
+        RunInfo* Q = R + srank[st];
+        if (st == i)
+        {
+            int cnt = 0; for (int j = 0; j < S; ++j) cnt += (sv[j] && se[j] == se[i]);
+            Q->e = (int)se[i]; Q->ent = a.table + se[i] * TBL_W;
+            int lv = (int)Q->ent[0]; if (a.force_level) lv = a.force_level; Q->level = lv;
+            Q->ntok = min(8, cnt - c * 8);
+        }
+        Q->slot[spos[i] % 8] = i; Q->w[spos[i] % 8] = __half2float(a.rw[i]);
+    }
+    __syncthreads();
+    if (i == 0) R[0].nruns = R[0].nruns;           // (nruns written above by thread 127; R[0] fields by its leader)
+}
+
 // mk: mailbox apply (all E rows) then one warp writes the deduplicated run table for this call into a.Rg
 __global__ void __launch_bounds__(256) mk_mbruns(MoeArgs a, int64_t* table, const int64_t* stage, const int* seq, int* applied,
                                                  int* applied_host, int E)
@@ -1157,7 +1223,7 @@ __global__ void __launch_bounds__(256) mk_mbruns(MoeArgs a, int64_t* table, cons
     }
     __syncthreads();
     __threadfence();
-    if (threadIdx.x < 32) route(a, -1, (RunInfo*)a.Rg, threadIdx.x);
+    route16(a, (RunInfo*)a.Rg);
 }
 static MoeArgs mk_args(torch::Tensor x, torch::Tensor sel, torch::Tensor rw, torch::Tensor table, torch::Tensor out,
                        torch::Tensor acc_gu, torch::Tensor h, torch::Tensor acc_d, torch::Tensor cnt_gu, torch::Tensor cnt_d,
@@ -1170,8 +1236,8 @@ static MoeArgs mk_args(torch::Tensor x, torch::Tensor sel, torch::Tensor rw, tor
     a.acc_gu = (float*)acc_gu.data_ptr(); a.h = (half*)h.data_ptr(); a.acc_d = (float*)acc_d.data_ptr(); a.out = (float*)out.data_ptr();
     a.cnt_gu = (int*)cnt_gu.data_ptr(); a.cnt_d = (int*)cnt_d.data_ptr(); a.zd = (float*)zd.data_ptr(); a.cnt_h = (int*)cnt_h.data_ptr();
     a.h32 = (float*)h32.data_ptr(); a.hmax = (int*)hmax.data_ptr(); a.cnt_all = (int*)cnt_all.data_ptr(); a.Rg = Rg.data_ptr();
-    TORCH_CHECK(Rg.numel() * Rg.element_size() >= (int64_t)sizeof(RunInfo) * 64, "Rg too small");
-    TORCH_CHECK(a.B <= 8 && a.B * a.topk <= 64 && x.scalar_type() == at::kHalf && sel.scalar_type() == at::kLong, "mk moe args");
+    TORCH_CHECK(Rg.numel() * Rg.element_size() >= (int64_t)sizeof(RunInfo) * 128, "Rg too small");
+    TORCH_CHECK(a.B <= 16 && a.B * a.topk <= 128 && x.scalar_type() == at::kHalf && sel.scalar_type() == at::kLong, "mk moe args");
     return a;
 }
 void mbruns(torch::Tensor x, torch::Tensor sel, torch::Tensor rw, torch::Tensor table, torch::Tensor out, torch::Tensor acc_gu,
@@ -1215,8 +1281,10 @@ void moe_forward2(torch::Tensor x, torch::Tensor sel, torch::Tensor rw, torch::T
         {
             kfp f = mode == 0 ? pickp<0>(G, cpw) : pickp<1>(G, cpw);
             TORCH_CHECK(f, "no kernel");
-            int nb = std::min(resident_blocks((const void*)f, 32 * sb, shm) * (int)pers / 100, NX * NY * S);
-            f<<<std::max(nb, 1), 32 * sb, shm, st>>>(a, NX, NY, (int*)wq.data_ptr() + 2 * mode);
+            // pers > 0: work counter; pers < 0: static striding (|pers| % of resident blocks); +1000: row-block-major order
+            const int pp = (int)(pers > 0 ? pers : -pers) % 1000; a.porder = (pers > 0 ? pers : -pers) >= 1000;
+            int nb = std::min(resident_blocks((const void*)f, 32 * sb, shm) * pp / 100, NX * NY * S);
+            f<<<std::max(nb, 1), 32 * sb, shm, st>>>(a, NX, NY, pers > 0 ? (int*)wq.data_ptr() + 2 * mode : nullptr);
         }
         cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "moe_forward2: ", cudaGetErrorString(e));
     }
