@@ -161,7 +161,7 @@ def make(EN):
             hot = s.rt.hot[L - EN.L0]
             pr = s.rt.pr[L - EN.L0].numpy()
             lc = getattr(s, "lastc", {}).get(L)
-            if lc is not None and os.environ.get("ERGO_RING_PICK", "prev") == "prev":
+            if lc is not None and os.environ.get("ERGO_RING_PICK", "prior") == "prev":
                 # the layer's routing counts at its previous visit (previous chunk of this prompt, or the previous
                 # prompt), with the prior as tie-break: the decode predictor moves the hot set away from the prefill
                 # prior, so prior-ranked rings covered fewer prefill routes (L4 share 0.71 -> 0.59 once it ran)
