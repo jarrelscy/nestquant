@@ -88,6 +88,26 @@ def make(EN):
                             s._town.numel() / 2**30, s.tquota)
             s.stats.update(tier_hit=0, tier_fill=0, tier_miss=0, read_s=0.0)
 
+        def pick(s, L):
+            """top-n non-hot by prior, but tier-resident experts just below the cut (within ERGO_RING_SLACK) replace the
+            lowest-prior non-resident picks: the decode hot set moves the cut between prefills, which otherwise turns
+            tier rows into misses (49% hits vs 64% quota in-server)"""
+            hot = s.rt.hot[L - EN.L0]
+            pr = s.rt.pr[L - EN.L0].numpy()
+            cand = [int(e) for e in np.argsort(-pr) if not hot[e]]
+            top = cand[:s.n]
+            if s.tier is None:
+                return top
+            slack = int(os.environ.get("ERGO_RING_SLACK", "32"))
+            ext = [e for e in cand[s.n:s.n + slack] if (L, e) in s.tmap]
+            if ext:
+                nonres = [e for e in top if (L, e) not in s.tmap]
+                k = min(len(ext), len(nonres))
+                if k:
+                    drop = set(nonres[len(nonres) - k:])
+                    top = [e for e in top if e not in drop] + ext[:k]
+            return top
+
         def _fd(s, ly):
             k = ly.f.path
             if k not in s.fds:
