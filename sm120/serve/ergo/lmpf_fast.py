@@ -1,40 +1,102 @@
-"""LMPF ring loader with a double-buffered staging pipeline (ERGO_LMPF_IMPL=fast, the default) and an optional pinned
-host-RAM tier for the ring residuals (ERGO_RING_RAM_GB = GB per rank, default 0 = off).
+"""LMPF ring loader: double-buffered staging (ERGO_LMPF_IMPL=fast, the default), O_DIRECT reads (ERGO_LMPF_DIO=1,
+default) and an optional pinned host-RAM tier for the ring residuals (ERGO_RING_RAM_GB = GB per rank, default 0).
 
-ergo_nq.LMPF._load reads a batch of 16 residuals (NVMe / page cache -> pinned), issues their H2D + repack, then
+ergo_nq.LMPF._load reads a batch of 16 residuals (buffered pread -> pinned), issues their H2D + repack, then
 synchronises the loader stream before reading the next batch into the same pinned buffers: reads and copies never
 overlap. Here two staging sets alternate (per-set events instead of a stream sync), so batch i+1 is read while batch
 i is copied/repacked.
 
-RAM tier: one pinned [n, RAW_B] buffer per rank, n = GB / RAW_B, split evenly over the 63 MoE layers (every layer is
+O_DIRECT: the p4 tensors are not 4 KiB aligned in the shard files, so each of an expert's two residual ranges (up.p4,
+down.p4) is read as its aligned span into a padded, page-aligned pinned row [UPS | DNS] (RAW_B + 8 KiB) and the H2D
+copies take the payload at the file offset's in-page delta. Bypasses the page cache (the 4-rank ring set, ~135 GB, does
+not stay cached: buffered misses ran at ~2.8 GB/s/rank in-server; O_DIRECT measured 26-35 GB/s aggregate over the 4
+drives for the layer-major pattern, bench_nvme.py).
+
+RAM tier: one pinned [n, ROW] buffer per rank, n = GB / ROW, split evenly over the 63 MoE layers (every layer is
 visited once per prefill chunk, so every ring row is worth the same per byte). Filled lazily: the first time a layer's
-ring load misses and the layer still has quota, the residual is pread straight into its tier row (no staging copy)
-and later visits H2D from that row (~37 GB/s pinned) instead of re-reading NVMe / page cache. The ring pick is the
-top-n non-hot experts by the routing prior, so the set per layer is stable and the hit rate after the first pass is
-quota / ring size (2x96 ring, 25 GB/rank: 71/96 = 74%). Same bytes, same slots, same table rows: outputs are
-bit-identical to LMPF.
+ring load misses and the layer still has quota, the residual is read straight into its tier row and later visits H2D
+from it (~49 GB/s measured). Ring pick = top-n non-hot by prior, stable per layer: hit rate after the first pass =
+quota / ring (2x96 ring, 25 GB/rank: 71/96 = 74%). Same bytes, same slots, same table rows as LMPF (bit-identical).
 """
 import os
+import numpy as np
 import torch
+
+AL = 4096
+
+
+def _pinned_rows(n, row):
+    """n page-aligned pinned rows of `row` bytes (row % AL == 0) -> (owner tensor, [row views])"""
+    t = torch.empty(n * row + AL, dtype=torch.uint8).pin_memory()
+    o = (-t.data_ptr()) % AL
+    return t, [t[o + i * row:o + (i + 1) * row] for i in range(n)]
 
 
 def make(EN):
+    RAW_UP, RAW_B = EN.RAW_UP, EN.RAW_B
+    RAW_DN = RAW_B - RAW_UP
+    UPS = (RAW_UP + 2 * AL - 1) // AL * AL                  # aligned span of an unaligned range of RAW_UP bytes
+    DNS = (RAW_DN + 2 * AL - 1) // AL * AL
+    ROW = UPS + DNS
+
     class LMPFFast(EN.LMPF):
         def __init__(s, rt, n):
             super().__init__(rt, n)
             nb = len(s.hb)
-            s.hb2 = [torch.empty(EN.RAW_B, dtype=torch.uint8).pin_memory() for _ in range(nb)]
-            s.gb2 = [torch.empty(EN.RAW_B, dtype=torch.uint8, device=rt.dev) for _ in range(nb)]
+            s.dio = os.environ.get("ERGO_LMPF_DIO", "1") == "1"
+            s.fds = {}
+            if s.dio:
+                s._own = [_pinned_rows(nb, ROW) for _ in range(2)]
+                s.hbs = [o[1] for o in s._own]
+            else:
+                s.hbs = [s.hb, [torch.empty(RAW_B, dtype=torch.uint8).pin_memory() for _ in range(nb)]]
+            s.gbs = [s.gb, [torch.empty(RAW_B, dtype=torch.uint8, device=rt.dev) for _ in range(nb)]]
             gb = float(os.environ.get("ERGO_RING_RAM_GB", "0"))
-            nt = int(gb * 2**30 // EN.RAW_B)
+            rb = ROW if s.dio else RAW_B
+            nt = int(gb * 2**30 // rb)
             s.tier, s.tmap, s.tq = None, {}, {}
-            s.tquota = nt // EN.NL if nt else 0
+            nl = int(os.environ.get("ERGO_RING_RAM_NL", EN.NL))    # layers sharing the tier (tests: fewer)
+            s.tquota = nt // nl if nt else 0
             if s.tquota:
-                s.tier = torch.empty(s.tquota * EN.NL, EN.RAW_B, dtype=torch.uint8).pin_memory()
+                s._town, s.tier = _pinned_rows(s.tquota * nl, rb)
                 s.tnext = 0
-                EN.log.info("ergo LMPF RAM tier: %d rows (%.1f GiB pinned), %d per layer", s.tquota * EN.NL,
-                            s.tier.numel() / 2**30, s.tquota)
-            s.stats.update(tier_hit=0, tier_fill=0, tier_miss=0)
+                EN.log.info("ergo LMPF RAM tier: %d rows (%.1f GiB pinned), %d per layer", s.tquota * nl,
+                            s._town.numel() / 2**30, s.tquota)
+            s.stats.update(tier_hit=0, tier_fill=0, tier_miss=0, read_s=0.0)
+
+        def _fd(s, ly):
+            k = ly.f.path
+            if k not in s.fds:
+                try:
+                    s.fds[k] = os.open(os.path.realpath(k), os.O_RDONLY | os.O_DIRECT)
+                except OSError:
+                    s.fds[k] = None
+            return s.fds[k]
+
+        def _read(s, ly, e, row):
+            """residual of expert e into pinned row (padded layout if dio)"""
+            if not s.dio:
+                ly.read_raw(e, row.numpy()); return
+            fd = s._fd(ly)
+            mv = memoryview(row.numpy())
+            for (o, n), base in zip(ly.p4src[e], (0, UPS)):
+                a = o - o % AL; m = (o + n - a + AL - 1) // AL * AL; k = 0
+                if fd is None:                       # no O_DIRECT on this filesystem: buffered, same layout
+                    while k < n:
+                        r = os.preadv(ly.f.fd, [mv[base + o % AL + k:base + o % AL + n]], o + k); assert r > 0; k += r
+                    continue
+                while k < o + n - a:
+                    r = os.preadv(fd, [mv[base + k:base + m]], a + k)
+                    assert r > 0, (ly.f.path, e, a + k)
+                    k += r
+
+        def _h2d(s, ly, e, row, g):
+            if not s.dio:
+                g.copy_(row, non_blocking=True); return
+            (ou, _), (od, _) = ly.p4src[e]
+            du, dd = ou % AL, od % AL
+            g[:RAW_UP].copy_(row[du:du + RAW_UP], non_blocking=True)
+            g[RAW_UP:].copy_(row[UPS + dd:UPS + dd + RAW_DN], non_blocking=True)
 
         def _src(s, L, e):
             """(pinned row to H2D from, needs read): tier row if resident / newly assigned, else None"""
@@ -50,13 +112,14 @@ def make(EN):
             return None, True
 
         def _load(s, h, L, ex):
+            import time
             torch.cuda.set_device(s.rt.dev)
             if s.free_ev[h] is not None:
                 s.free_ev[h].synchronize()
             ly = s.rt.lay[L]; nb = len(s.hb)
-            sets = [(s.hb, s.gb), (s.hb2, s.gb2)]; evs = [None, None]
+            evs = [None, None]
             for bi, b0 in enumerate(range(0, len(ex), nb)):
-                k = bi & 1; hb, gb = sets[k]
+                k = bi & 1; hb, gb = s.hbs[k], s.gbs[k]
                 if evs[k] is not None:
                     evs[k].synchronize()                 # the GPU has consumed this staging set (2 batches ago)
                 grp = ex[b0:b0 + nb]
@@ -71,13 +134,15 @@ def make(EN):
                     if need:
                         reads.append((row, e))
                 if reads:
-                    list(s.io.map(lambda a: ly.read_raw(a[1], a[0].numpy()), reads))
+                    t = time.time()
+                    list(s.io.map(lambda a: s._read(ly, a[1], a[0]), reads))
+                    s.stats["read_s"] += time.time() - t
                 with torch.cuda.stream(s.st):
                     for j, e in enumerate(grp):
-                        gb[j].copy_(srcs[j], non_blocking=True)
+                        s._h2d(ly, e, srcs[j], gb[j])
                         EN.Layer.fill_slot(gb[j], s.buf[h, b0 + j], ly.inv)
                     evs[k] = torch.cuda.Event(); evs[k].record(s.st)
             ev = torch.cuda.Event(); ev.record(s.st)
-            s.stats["bytes"] += len(ex) * EN.RAW_B
+            s.stats["bytes"] += len(ex) * RAW_B
             return ev
     return LMPFFast

@@ -266,7 +266,10 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     sumax = sc_all[:, :H].abs().amax(1).float()
     amx = x.abs().amax(1).float()
     tf0 = torch.backends.cuda.matmul.allow_tf32; torch.backends.cuda.matmul.allow_tf32 = True
-    z_all = torch.mm(x.float(), lrp[:, :, :H].reshape(NE * 4, H).float().t())    # [T, NE*4] = x Vu^T (TF32)
+    VuT = lrp[:, :, :H].reshape(NE * 4, H).float().t()
+    z_all = torch.empty(T, NE * 4, dtype=torch.float32, device=dev)              # [T, NE*4] = x Vu^T (TF32)
+    for r0 in range(0, T, 2048):                                                  # no [T, H] fp32 copy of x
+        torch.mm(x[r0:r0 + 2048].float(), VuT, out=z_all[r0:r0 + 2048])
     torch.backends.cuda.matmul.allow_tf32 = tf0
     tok_all = (order // TOPK).to(torch.int32)
     eg_all = flat[order].to(torch.int32)
