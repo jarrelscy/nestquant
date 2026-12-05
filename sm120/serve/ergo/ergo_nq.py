@@ -342,9 +342,7 @@ def prefill_rows(ly, table_host_lv, x, ids, Wa, Wd, out=None, G=16, sink=None, t
             if sink is None:
                 out[rows] = y.to(out.dtype)
             else:
-                gr.append(rows); gy.append(y)
-        if sink is not None:
-            sink(torch.cat(gr), torch.cat(gy))
+                sink(rows, y)
     return None if sink is not None else out
 
 
@@ -626,7 +624,7 @@ class NetPredictor:
             def forward(m, X, L):
                 h = m.inp(X.float()) + m.lemb(L)[:, None]
                 return m.out(m.tf(h))[..., 0]
-        s.net = Net(d, nl).to(dev).eval(); s.net.load_state_dict(ck["state"]); s.dev = dev
+        s.net = Net(d, nl).float().to(dev).eval(); s.net.load_state_dict(ck["state"]); s.dev = dev   # vLLM loads under default dtype bf16
         P = torch.tensor(prior_counts, dtype=torch.float32)
         s.prior = torch.log(P / P.sum(1, keepdim=True) * NE + 1e-3).to(dev)
         ml = [mL[str(L)] for L in range(L0, L0 + NL)] if mL else [0.5] * NL
@@ -665,7 +663,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     T = x.shape[0]; ly = RT.lay[L]; dev = x.device
     logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
     w, ids = ergo_route(logits, router_bias, top_k, scale)
-    ids = ids.long()
+    ids = ids.long().clamp_(0, NE - 1)                  # warmup / capture dummy inputs (NaN logits) give junk ids
     ly.MB.apply()
     if T <= 2 * BMAX:
         RT.cnt[L - L0].index_add_(0, ids.reshape(-1), torch.ones(ids.numel(), device=dev))
@@ -685,12 +683,32 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         acc = torch.zeros(T, H, dtype=torch.float32, device=dev)
         wf, idf = w.reshape(-1).float(), ids.reshape(-1)
 
-        def sink(ri, y):
-            y = tensor_model_parallel_all_reduce(y.to(torch.bfloat16)).float()
+        RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per all-reduce (bf16 [RC, H] buffer)
+        buf = torch.empty(RC, H, dtype=torch.bfloat16, device=dev); bri = torch.empty(RC, dtype=torch.long, device=dev)
+        fill = [0]
+
+        def flush():
+            n = fill[0]
+            if not n:
+                return
+            y = tensor_model_parallel_all_reduce(buf[:n]).float(); ri = bri[:n]
             nrm = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[idf[ri]]).to(torch.bfloat16)
             acc.index_add_(0, ri // TOPK, nrm.float() * wf[ri, None])
+            fill[0] = 0
+
+        def sink(ri, y):
+            # one expert's route rows. The buffer is always filled to exactly RC rows before a flush, so the number and
+            # sizes of the all-reduces depend only on T (never on routing): a routing tie resolved differently on one
+            # rank can then corrupt a route row but never desynchronise the collectives (= hang).
+            a0, n = 0, len(ri)
+            while a0 < n:
+                m = min(n - a0, RC - fill[0])
+                buf[fill[0]:fill[0] + m] = y[a0:a0 + m]; bri[fill[0]:fill[0] + m] = ri[a0:a0 + m]; fill[0] += m; a0 += m
+                if fill[0] == RC:
+                    flush()
         tab, lv, h = lmpf_table(L, ly, ids, lv)
         prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
+        flush()
         if h is not None:
             RT.lmpf.release(h)
         res = torch.empty(2, T, H, dtype=torch.float32, device=dev)

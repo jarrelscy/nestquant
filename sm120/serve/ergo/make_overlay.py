@@ -97,6 +97,10 @@ rep('''        if self.fuses_shared_expert:
                 float(self.routed_scaling_factor), float(self.eps))
             return res[0].to(x.dtype), res[1]
         shared = self._shared_expert(x)''')
+rep('''            params_dtype=torch.float32,
+            prefix=f"{prefix}.embed_tokens",''', '''            # ERGO_EMBED_BF16=1 (serve default): BF16 embedding table (user spec: embed/head BF16; -1 GiB per GPU)
+            params_dtype=torch.bfloat16 if os.environ.get("ERGO_EMBED_BF16", "0") == "1" else torch.float32,
+            prefix=f"{prefix}.embed_tokens",''')
 if "\nimport os\n" not in s:
     rep('from collections import defaultdict\n', 'import os\nfrom collections import defaultdict\n')
 open(dst, "w").write(s)
