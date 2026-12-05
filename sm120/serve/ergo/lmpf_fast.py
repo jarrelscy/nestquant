@@ -160,6 +160,13 @@ def make(EN):
             tier rows into misses (49% hits vs 64% quota in-server)"""
             hot = s.rt.hot[L - EN.L0]
             pr = s.rt.pr[L - EN.L0].numpy()
+            lc = getattr(s, "lastc", {}).get(L)
+            if lc is not None and os.environ.get("ERGO_RING_PICK", "prev") == "prev":
+                # the layer's routing counts at its previous visit (previous chunk of this prompt, or the previous
+                # prompt), with the prior as tie-break: the decode predictor moves the hot set away from the prefill
+                # prior, so prior-ranked rings covered fewer prefill routes (L4 share 0.71 -> 0.59 once it ran)
+                c = lc.cpu().numpy().astype(np.float64)
+                pr = c / max(c.sum(), 1.0) + float(os.environ.get("ERGO_RING_PRIOR_W", "0.25")) * pr
             cand = [int(e) for e in np.argsort(-pr) if not hot[e]]
             top = cand[:s.n]
             if s.tier is None:
@@ -173,6 +180,12 @@ def make(EN):
                     drop = set(nonres[len(nonres) - k:])
                     top = [e for e in top if e not in drop] + ext[:k]
             return top
+
+        def table(s, L, ly, ids, lv):
+            if not hasattr(s, "lastc"):
+                s.lastc = {}
+            s.lastc[L] = torch.bincount(ids.reshape(-1), minlength=EN.NE)   # GPU; read at this layer's next issue
+            return super().table(L, ly, ids, lv)
 
         def _fd(s, ly):
             k = ly.f.path
