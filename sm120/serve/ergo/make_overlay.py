@@ -101,6 +101,57 @@ rep('''            params_dtype=torch.float32,
             prefix=f"{prefix}.embed_tokens",''', '''            # ERGO_EMBED_BF16=1 (serve default): BF16 embedding table (user spec: embed/head BF16; -1 GiB per GPU)
             params_dtype=torch.bfloat16 if os.environ.get("ERGO_EMBED_BF16", "0") == "1" else torch.float32,
             prefix=f"{prefix}.embed_tokens",''')
+# ERGO_MK_AR=1 (decode megakernel, default off): the attention wo partials skip vLLM's all-reduce; the block boundary
+# runs ergo_mk_arrn (P2P all-reduce fused with residual_norm for T <= 16 tokens, NCCL + residual_norm otherwise)
+rep('''            reduce_results=not sequence_parallel,
+            quant_config=quant_config,
+            prefix=f"{prefix}.wo",''', '''            reduce_results=not sequence_parallel and not _ERGO_MK_AR,
+            quant_config=quant_config,
+            prefix=f"{prefix}.wo",''')
+rep('''    direct_register_custom_op(op_name="ergo_nq_moe", op_func=_ergo_nq_moe, mutates_args=[], fake_impl=_ergo_nq_moe_fake)
+''', '''    direct_register_custom_op(op_name="ergo_nq_moe", op_func=_ergo_nq_moe, mutates_args=[], fake_impl=_ergo_nq_moe_fake)
+
+    def _ergo_mk_arrn(x: torch.Tensor, residual: torch.Tensor, post_w: torch.Tensor, bcoef: torch.Tensor,
+                      rcoef: torch.Tensor, next_w: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+        return _ENQ.mk_arrn(x, residual, post_w, bcoef, rcoef, next_w, eps)
+
+    def _ergo_mk_arrn_fake(x, residual, post_w, bcoef, rcoef, next_w, eps):
+        return torch.empty_like(residual), torch.empty_like(x)
+
+    direct_register_custom_op(op_name="ergo_mk_arrn", op_func=_ergo_mk_arrn, mutates_args=[], fake_impl=_ergo_mk_arrn_fake)
+''')
+rep('''_ERGO_NQ = bool(os.environ.get("ERGO_NQ"))
+''', '''_ERGO_NQ = bool(os.environ.get("ERGO_NQ"))
+_ERGO_MK_AR = _ERGO_NQ and os.environ.get("ERGO_MK_AR", "0") == "1"
+''')
+rep('''        residual, ffn_input = residual_norm(
+            self.attention(positions, attention_input),
+            residual,
+            self.post_attention_norm.weight,
+            self.post_attention_residual.branch_coefficient,
+            self.post_attention_residual.residual_coefficient,
+            self.ffn_norm.weight,
+            self.post_attention_norm.eps,
+        )''', '''        if _ERGO_MK_AR:
+            residual, ffn_input = torch.ops.vllm.ergo_mk_arrn(
+                self.attention(positions, attention_input),
+                residual,
+                self.post_attention_norm.weight,
+                self.post_attention_residual.branch_coefficient,
+                self.post_attention_residual.residual_coefficient,
+                self.ffn_norm.weight,
+                float(self.post_attention_norm.eps),
+            )
+        else:
+            residual, ffn_input = residual_norm(
+                self.attention(positions, attention_input),
+                residual,
+                self.post_attention_norm.weight,
+                self.post_attention_residual.branch_coefficient,
+                self.post_attention_residual.residual_coefficient,
+                self.ffn_norm.weight,
+                self.post_attention_norm.eps,
+            )''')
 if "\nimport os\n" not in s:
     rep('from collections import defaultdict\n', 'import os\nfrom collections import defaultdict\n')
 open(dst, "w").write(s)

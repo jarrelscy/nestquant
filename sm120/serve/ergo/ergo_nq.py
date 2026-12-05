@@ -839,6 +839,15 @@ def _mk_pad(T):
     return None
 
 
+def mk_arrn(x, residual, post_w, bcoef, rcoef, next_w, eps):
+    """attention boundary (ERGO_MK_AR=1 overlay): wo partials bf16 [T, H] -> all-reduce + residual_norm"""
+    if x.shape[0] <= MK_TMAX and _MKC[0] is not None:
+        return _MKC[0].arrn(x.contiguous(), residual.contiguous(), post_w, bcoef, rcoef, next_w, eps)
+    from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
+    from vllm.models.ergo.ops import residual_norm
+    return residual_norm(tensor_model_parallel_all_reduce(x), residual, post_w, bcoef, rcoef, next_w, eps)
+
+
 def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps):
     import mk_decode as MK
     T = x.shape[0]; dev = x.device
