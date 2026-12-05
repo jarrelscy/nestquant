@@ -13,6 +13,7 @@ passes over [rows, H] per group, three Triton kernels per expert group:
 Hadamards in the epilogues are tensor-core dots of the fp16-rounded block (exact power-of-two row scale, max in
 [2^14, 2^15)) against the +-1 matrix: the same 10-bit mantissa rounding as the TF32 Hadamards of the gmm path.
 """
+import os
 import torch, triton, triton.language as tl
 
 RSQ = 0.08838834764831845           # 1 / sqrt(128)
@@ -305,7 +306,13 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
                 EN.ext().pf_decode(table, gex[gi * G:gi * G + len(grp)], WB[b][0], WB[b][1], H, I, 1)
                 done[b].record(st)
         dec(0)
+    # ERGO_PFF_THROTTLE=n: the host stays at most n groups ahead of the GPU (event sync releases the GIL). Otherwise it
+    # runs far ahead, fills the CUDA launch queue and then blocks inside launches holding the GIL, starving the LMPF
+    # loader thread (36 ms of its 65 ms per visit in the TP4 harness).
+    thr = int(os.environ.get("ERGO_PFF_THROTTLE", "2")); gev = []
     for gi, grp in enumerate(groups):
+        if thr > 0 and len(gev) >= thr:
+            gev[-thr].synchronize()
         g0 = gi * G
         ge = gex[g0:g0 + len(grp)]
         e0 = ev() if prof is not None else None
@@ -324,6 +331,8 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
             free[gi % 2].record(cur)
         e2 = ev() if prof is not None else None
         sink(order[a0:a1], ybuf[:n])
+        if thr > 0:
+            gev.append(torch.cuda.Event()); gev[-1].record()
         if prof is not None:
             e3 = ev()
             prof.setdefault("pf_decode", []).append((e0, e1)); prof.setdefault("kernels", []).append((e1, e2))

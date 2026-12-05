@@ -56,6 +56,14 @@ int64_t pread_batch(std::vector<int64_t> fd, std::vector<int64_t> off, std::vect
     for (auto& t : th) t.join();
     return bad.load();
 }
+#include <cuda_runtime_api.h>
+// all H2D copies of one loader batch in one call (no per-copy python / GIL round trip)
+int64_t h2d_batch(std::vector<int64_t> dst, std::vector<int64_t> src, std::vector<int64_t> len, int64_t stream) {
+    for (size_t i = 0; i < dst.size(); ++i)
+        if (cudaMemcpyAsync((void*)dst[i], (const void*)src[i], (size_t)len[i], cudaMemcpyHostToDevice,
+                            (cudaStream_t)stream) != cudaSuccess) return (int64_t)i + 1;
+    return 0;
+}
 """
 
 
@@ -68,8 +76,8 @@ def _io():
                 from torch.utils.cpp_extension import load_inline
                 b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfio"
                 os.makedirs(b, exist_ok=True)
-                m = load_inline("ergo_lmpf_io", cpp_sources=[_IO_SRC], functions=["pread_batch"], build_directory=b,
-                                extra_cflags=["-O2"], verbose=False)
+                m = load_inline("ergo_lmpf_io2", cpp_sources=[_IO_SRC], functions=["pread_batch", "h2d_batch"], build_directory=b,
+                                extra_cflags=["-O2"], with_cuda=True, verbose=False)
             except Exception as ex:                       # build problems: keep the python path
                 import logging; logging.getLogger("ergonq").warning("lmpf native io unavailable: %s", ex)
         _IO.append(m)
@@ -97,9 +105,14 @@ def _pinned_rows(n, row):
     which rounds every block up to a power of two (a 25 GB tier pinned 32 GiB)."""
     import ctypes
     t = torch.empty(n * row + AL, dtype=torch.uint8)
-    rc = _cudart().cudaHostRegister(ctypes.c_void_p(t.data_ptr()), ctypes.c_size_t(t.numel()), ctypes.c_uint(1))  # portable
-    if rc != 0:                                  # fall back to the caching allocator
+    lib = _cudart()
+    rc = lib.cudaHostRegister(ctypes.c_void_p(t.data_ptr()), ctypes.c_size_t(t.numel()), ctypes.c_uint(1))  # portable
+    if rc != 0:                                  # fall back to the caching allocator (clear the error first)
+        lib.cudaGetLastError()
         t = t.pin_memory()
+    else:                                        # unregister before the host memory can be reused
+        import weakref
+        weakref.finalize(t, lib.cudaHostUnregister, ctypes.c_void_p(t.data_ptr()))
     o = (-t.data_ptr()) % AL
     return t, [t[o + i * row:o + (i + 1) * row] for i in range(n)]
 
@@ -123,6 +136,7 @@ def make(EN):
             else:
                 s.hbs = [s.hb, [torch.empty(RAW_B, dtype=torch.uint8).pin_memory() for _ in range(nb)]]
             s.gbs = [s.gb, [torch.empty(RAW_B, dtype=torch.uint8, device=rt.dev) for _ in range(nb)]]
+            s.gbt = [torch.empty(nb, RAW_B, dtype=torch.uint8, device=rt.dev) for _ in range(2)]   # batched staging
             gb = float(os.environ.get("ERGO_RING_RAM_GB", "0"))
             rb = ROW if s.dio else RAW_B
             nt = int(gb * 2**30 // rb)
@@ -210,14 +224,18 @@ def make(EN):
         def _load(s, h, L, ex):
             import time
             torch.cuda.set_device(s.rt.dev)
+            T0 = time.time()
             if s.free_ev[h] is not None:
                 s.free_ev[h].synchronize()
+            T1 = time.time(); s.stats["t_free"] = s.stats.get("t_free", 0.0) + T1 - T0
             ly = s.rt.lay[L]; nb = len(s.hb)
             evs = [None, None]
             for bi, b0 in enumerate(range(0, len(ex), nb)):
                 k = bi & 1; hb, gb = s.hbs[k], s.gbs[k]
                 if evs[k] is not None:
+                    tq = time.time()
                     evs[k].synchronize()                 # the GPU has consumed this staging set (2 batches ago)
+                    s.stats["t_evsync"] = s.stats.get("t_evsync", 0.0) + time.time() - tq
                 grp = ex[b0:b0 + nb]
                 srcs, reads = [], []
                 for j, e in enumerate(grp):
@@ -244,12 +262,37 @@ def make(EN):
                     else:
                         list(s.io.map(lambda a: s._read(ly, a[1], a[0]), reads))
                     s.stats["read_s"] += time.time() - t
+                tl_ = time.time()
                 with torch.cuda.stream(s.st):
-                    for j, e in enumerate(grp):
-                        s._h2d(ly, e, srcs[j], gb[j])
-                        EN.Layer.fill_slot(gb[j], s.buf[h, b0 + j], ly.inv)
+                    if s.nio is not None and os.environ.get("ERGO_LMPF_BATCH", "1") == "1":
+                        # one native call for all H2D copies, then the repack of the whole batch as 2-D strided launches
+                        # (= Layer.fill_slot per expert, bit-identical)
+                        m = len(grp); G_ = s.gbt[k]; D, S_, N_ = [], [], []
+                        for j, e in enumerate(grp):
+                            row = srcs[j]; g0 = G_[j].data_ptr()
+                            if s.dio:
+                                (ou, _), (od, _) = ly.p4src[e]
+                                D += [g0, g0 + RAW_UP]; S_ += [row.data_ptr() + ou % AL, row.data_ptr() + UPS + od % AL]
+                                N_ += [RAW_UP, RAW_DN]
+                            else:
+                                D.append(g0); S_.append(row.data_ptr()); N_.append(RAW_B)
+                        rc = s.nio.h2d_batch(D, S_, N_, s.st.cuda_stream)
+                        assert rc == 0, ("lmpf h2d_batch failed", rc)
+                        sl = s.buf[h, b0:b0 + m]
+                        sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B].zero_()
+                        R = EN.nqr()
+                        R.repack(G_[:m, :RAW_UP], ly.inv["up"], EN.NREC, EN.BITS_UP, sl[:, :EN.P4UP_B], EN.NREC, 0)
+                        R.repack(G_[:m, RAW_UP:RAW_B], ly.inv["down"], EN.NREC, EN.BITS_DN,
+                                 sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B], EN.NREC, 0)
+                    else:
+                        for j, e in enumerate(grp):
+                            s._h2d(ly, e, srcs[j], gb[j])
+                            EN.Layer.fill_slot(gb[j], s.buf[h, b0 + j], ly.inv)
                     evs[k] = torch.cuda.Event(); evs[k].record(s.st)
+                s.stats["t_launch"] = s.stats.get("t_launch", 0.0) + time.time() - tl_
             ev = torch.cuda.Event(); ev.record(s.st)
+            ev.synchronize() if os.environ.get("ERGO_LMPF_TIMEDONE") == "1" else None
+            s.stats["t_total"] = s.stats.get("t_total", 0.0) + time.time() - T0
             s.stats["bytes"] += len(ex) * RAW_B
             return ev
     return LMPFFast
