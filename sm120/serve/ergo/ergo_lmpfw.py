@@ -264,7 +264,7 @@ class LMW:
         EN.LMW[0] = s
         if os.environ.get("ERGO_TIER_PREFILL", "1") == "1" and hasattr(rt.lmpf, "prefill_tier"):
             try:                                        # fill the RAM tier now, not during the first prompt
-                rt.lmpf.prefill_tier(rt.nhot, float(os.environ.get("ERGO_TIER_PREFILL_FLOOR_GB", "70")),
+                rt.lmpf.prefill_tier(rt.nhot, float(os.environ.get("ERGO_TIER_PREFILL_FLOOR_GB", "62")),
                                      float(os.environ.get("ERGO_TIER_PREFILL_MBPS", "1500")))
             except Exception:
                 log.exception("Ergo LMPFW rank %d: tier prefill not started", rt.rank)
@@ -502,6 +502,12 @@ class LMW:
 
     def begin(s, info):
         s.active = True; s.curL = None; s.cur = None; s.wrap = not info.get("last", True)
+        lm = s.rt.lmpf; L0 = s.EN.L0                    # first MoE layer's reads now: under embedding + layer 0 +
+        if s.bwi is not None and (lm.half[L0 % 2] is None or lm.half[L0 % 2][0] != L0):   # L1's attention
+            try:
+                lm.issue(L0); s.st["early"] = s.st.get("early", 0) + 1
+            except Exception:
+                log.exception("Ergo LMPFW rank %d: early issue of L%d failed", s.rt.rank, L0)
 
     def end(s):
         if s.cur is not None:
