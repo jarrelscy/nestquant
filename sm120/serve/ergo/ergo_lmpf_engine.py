@@ -109,7 +109,7 @@ class State:
         c=s.candidate(sched)
         if c is None:return
         r,left=c
-        if left<=s.mnbt or left<BUD_MIN():return
+        if left<=s.mnbt:return                       # (the port had "or left<BUD_MIN()": BUD_MIN = 2^40 with bud off -> no grant ever)
         st=s.req.get(r.request_id)
         if st is not None and st['m'] not in ('full','bud'):return
         if st is None and decide(r.num_tokens-r.num_computed_tokens,MIN_NEW(),BUD_MIN(),BUDGET_S()) is None:return

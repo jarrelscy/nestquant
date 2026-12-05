@@ -163,5 +163,29 @@ def test_engine_kvcap():
     print("engine kv_cap OK")
 
 
+def test_engine_grant():
+    """full mode: a lone 64K prompt gets a W-token window; input budget raised and restored"""
+    r = types.SimpleNamespace(request_id="a", num_computed_tokens=0, num_prompt_tokens=65536, num_tokens=65536,
+                              has_encoder_inputs=False, lora_request=None, pooling_params=None,
+                              status=types.SimpleNamespace(name="WAITING"))
+
+    class Q(list):
+        def peek_request(s):
+            return s[0]
+    sc = types.SimpleNamespace(max_num_batched_tokens=8192)
+    sched = types.SimpleNamespace(running=[], waiting=Q([r]), skipped_waiting=None, max_num_scheduled_tokens=8192,
+                                  max_num_running_reqs=4, scheduler_config=sc, requests={"a": r},
+                                  vllm_config=types.SimpleNamespace(speculative_config=types.SimpleNamespace(max_num_new_slots_for_drafting=8)))
+    sched._select_waiting_queue_for_scheduling = lambda: sched.waiting
+    st = EG.State.__new__(EG.State); st.mnbt = 8192; st.n = dict(grants=0); st.warned = 0; st.dead = False; st.req = {}
+    st.saved = None; st.ready = lambda: 32768; st.kv_cap = lambda sched, r, w: w
+    st.pre(sched)
+    assert sched.max_num_scheduled_tokens == 32768 and sc.max_num_batched_tokens == 32768 + 8, (sched.max_num_scheduled_tokens, sc.max_num_batched_tokens)
+    assert sched.max_num_running_reqs == 1
+    st.restore(sched)
+    assert sched.max_num_scheduled_tokens == 8192 and sc.max_num_batched_tokens == 8192 and sched.max_num_running_reqs == 4
+    print("engine grant OK")
+
+
 if __name__ == "__main__":
-    test_helpers(); test_borrow(); test_engine_kvcap(); print("ALL OK")
+    test_helpers(); test_borrow(); test_engine_kvcap(); test_engine_grant(); print("ALL OK")

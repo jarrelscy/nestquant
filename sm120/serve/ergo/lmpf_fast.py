@@ -117,6 +117,51 @@ def _pinned_rows(n, row):
     return t, [t[o + i * row:o + (i + 1) * row] for i in range(n)]
 
 
+def drive_of(path):
+    """mount name of a shard's real path (/nvme3/... -> nvme3)"""
+    p = os.path.realpath(path).split("/")
+    return p[1] if len(p) > 1 else "?"
+
+
+def skew_rows(need, drv, speed, total):
+    """per-(layer, rank) RAM-tier rows so the slowest drive of every layer reads as little as possible: every (L, r)
+    misses at most tau * speed[drive] rows; tau bisected so the rows sum to total (each layer is bounded by its slowest
+    rank, the layers run one after another). need[L][r] = rows the ring loads, drv[L][r] = drive name. -> {(L, r): rows}"""
+    keys = [(L, r) for L in need for r in need[L]]
+
+    def rows(t):
+        return {k: int(max(0, min(need[k[0]][k[1]], need[k[0]][k[1]] - t * speed[drv[k[0]][k[1]]]))) for k in keys}
+    lo, hi = 0.0, max(need[L][r] / speed[drv[L][r]] for L, r in keys)
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if sum(rows(mid).values()) > total:
+            lo = mid
+        else:
+            hi = mid
+    q = rows(hi); left = total - sum(q.values())
+    for k in sorted(keys, key=lambda k: (need[k[0]][k[1]] - q[k]) / speed[drv[k[0]][k[1]]], reverse=True):
+        if left <= 0:
+            break
+        if q[k] < need[k[0]][k[1]]:
+            q[k] += 1; left -= 1
+    return q
+
+
+def skew_plan(EN, rank, rows_per_rank, spec):
+    """ERGO_RING_RAM_SKEW = "nvme5:13,nvme1:7.5,nvme3:7,nvme4:7" (GB/s per drive): the 4 ranks' tier rows (same total as
+    the uniform split: 4 x rows_per_rank) placed by skew_rows; need = NE - ERGO_NHOT per (layer, rank). -> {L: rows} of
+    this rank (identical computation on every rank)"""
+    speed = {k: float(v) for k, v in (x.split(":") for x in spec.split(","))}
+    root = os.environ["ERGO_NQ"]; tp = EN.TP; nh = int(os.environ.get("ERGO_NHOT", "50"))
+    Ls = list(range(EN.L0, EN.L0 + int(os.environ.get("ERGO_RING_RAM_NL", EN.NL))))
+    drv = {L: {r: drive_of(f"{root}/layers/L{L}/tp{r}.safetensors") for r in range(tp)} for L in Ls}
+    if any(d not in speed for L in Ls for d in drv[L].values()):
+        return None
+    need = {L: {r: EN.NE - nh for r in range(tp)} for L in Ls}
+    q = skew_rows(need, drv, speed, tp * rows_per_rank)
+    return {L: q[L, rank] for L in Ls}
+
+
 def make(EN):
     RAW_UP, RAW_B = EN.RAW_UP, EN.RAW_B
     RAW_DN = RAW_B - RAW_UP
@@ -143,8 +188,19 @@ def make(EN):
             s.tier, s.tmap, s.tq = None, {}, {}
             nl = int(os.environ.get("ERGO_RING_RAM_NL", EN.NL))    # layers sharing the tier (tests: fewer)
             s.tquota = nt // nl if nt else 0
+            s.tql = None                                  # per-layer quota (ERGO_RING_RAM_SKEW), else tquota everywhere
+            sk = os.environ.get("ERGO_RING_RAM_SKEW", "")
+            if s.tquota and sk:
+                try:
+                    q = skew_plan(EN, rt.rank, nt, sk)
+                    if q is not None:
+                        s.tql = q; nt = sum(q.values())
+                        EN.log.info("ergo LMPF RAM tier skew (%s): rank %d %d rows (%.1f GB), per layer %d..%d", sk, rt.rank,
+                                    nt, nt * rb / 1e9, min(q.values()), max(q.values()))
+                except Exception:
+                    EN.log.exception("ergo LMPF RAM tier skew failed, uniform quota")
             if s.tquota:
-                s._town, s.tier = _pinned_rows(s.tquota * nl, rb)
+                s._town, s.tier = _pinned_rows(nt if s.tql is not None else s.tquota * nl, rb)
                 s.tnext = 0
                 EN.log.info("ergo LMPF RAM tier: %d rows (%.1f GiB pinned), %d per layer", s.tquota * nl,
                             s._town.numel() / 2**30, s.tquota)
@@ -228,7 +284,7 @@ def make(EN):
             k = (L, e)
             if k in s.tmap:
                 return s.tier[s.tmap[k]], False
-            if s.tq.get(L, 0) < s.tquota:
+            if s.tq.get(L, 0) < (s.tquota if s.tql is None else s.tql.get(L, 0)):
                 s.tq[L] = s.tq.get(L, 0) + 1; s.tmap[k] = s.tnext; s.tnext += 1
                 s.stats["tier_fill"] += 1
                 return s.tier[s.tmap[k]], True
