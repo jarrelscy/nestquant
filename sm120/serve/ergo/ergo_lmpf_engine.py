@@ -119,8 +119,43 @@ class State:
             return
         _,w=windows(left,max(W,s.mnbt),s.mnbt)
         if w<=s.mnbt:return
+        w=s.kv_cap(sched,r,w)
+        if w<=s.mnbt:return
         s.saved=(sched.max_num_scheduled_tokens,sched.max_num_running_reqs)
         sched.max_num_scheduled_tokens=w;sched.max_num_running_reqs=max(1,len(sched.running));s.n['grants']+=1
+    def kv_cap(s,sched,r,w):
+        """largest w' <= w (steps of mnbt) whose KV slots fit the free blocks of every pool: sliding-window layers (Ergo
+        SWA 512) and the DSpark draft's SWA layers hold KV for every token of the step, so a window needs w tokens of
+        their blocks (prod chunks need mnbt); near 1M the shared pool has only ~mnbt of slack and a too-large grant
+        would self-preempt the request (= recompute from scratch). A running request's out-of-window blocks are freed
+        first (what allocate_slots does anyway); a waiting one is probed under a dummy id (no prefix hits assumed:
+        conservative). Any error -> mnbt (no window)."""
+        km=sched.kv_cache_manager;co=km.coordinator;probe='__ergo_lmpfw_probe__'
+        run=r.request_id in co.single_type_managers[0].req_to_blocks
+        rid=r.request_id if run else probe;comp=r.num_computed_tokens
+        la=int(getattr(sched,'num_lookahead_tokens',0) or 0)
+        try:
+            if run:co.remove_skipped_blocks(rid,max(0,comp-int(getattr(r,'num_in_flight_tokens',0) or 0)),num_prompt_tokens=r.num_prompt_tokens)
+            def fits(x):
+                nm=comp+x
+                need=co.get_num_blocks_to_allocate_by_pool(request_id=rid,num_tokens=min(nm+la,km.max_model_len),
+                    new_computed_blocks=km.empty_kv_cache_blocks.blocks,num_encoder_tokens=0,total_computed_tokens=comp,
+                    num_local_computed_tokens=comp,num_tokens_main_model=nm,prefill_end=max(r.num_prompt_tokens,r.num_tokens-1))
+                return km._fits_free_blocks(need,False)
+            w0=w
+            while w>s.mnbt and not fits(w):w-=s.mnbt
+            if w<w0:
+                s.n['kv_capped']=s.n.get('kv_capped',0)+1
+                if s.n['kv_capped']<=5 or s.n['kv_capped']%100==0:log.info('Ergo LMPFW: window %d -> %d (KV blocks, %s at %d)',w0,w,r.request_id,comp)
+            return w
+        except Exception:
+            if s.warned<6:s.warned+=1;log.exception('Ergo LMPFW: KV capacity check failed, no window')
+            return s.mnbt
+        finally:
+            if not run:
+                for m in co.single_type_managers:
+                    d=getattr(m,'req_to_blocks',None)
+                    if d is not None:d.pop(probe,None)
     def restore(s,sched):
         if s.saved is not None:sched.max_num_scheduled_tokens,sched.max_num_running_reqs=s.saved;s.saved=None
     def post(s,sched,out):
