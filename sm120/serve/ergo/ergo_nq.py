@@ -729,6 +729,11 @@ class Runtime:
                 if _MK:                             # bounded P2P spins that hit MK_SPIN_NS (5 s) since boot; must stay 0
                     import mk_decode
                     mkto = mk_decode.ext().timeouts()
+                    if mkto > getattr(s, "_mkto", 0):   # a timed-out wait continues on stale buffers -> output may be WRONG
+                        log.error("ergo MK P2P wait TIMEOUT: rank %d, %d new (total %d) in decode blocks %d-%d (layer not "
+                                  "recorded: device-global counter); outputs since the last check may be wrong",
+                                  s.rank, mkto - getattr(s, "_mkto", 0), mkto, getattr(s, "_mkto_blk", 0), s.nblk)
+                    s._mkto, s._mkto_blk = mkto, s.nblk
                 log.info("ergo hot %% of activated (decode): resident %.1f predicted %.1f | %d blk %d swaps | io %.1f GB %.0fs read | mk_timeouts %d",
                          100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"], mkto)
         if s.mode != "float":
