@@ -469,7 +469,8 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     sc_all = torch.where(is4[:, None], ly.sc[4], ly.sc[2]).contiguous()          # [NE, 2H+2I] fp16
     l4f = is4.float()
     sumax = sc_all[:, :H].abs().amax(1).float()
-    amx = x.abs().amax(1).float()
+    amx = torch.cat([x[r0:r0 + 8192].abs().amax(1) for r0 in range(0, T, 8192)]).float()   # no [T, H] abs transient
+                                                                                              # (1 GiB at a 64K window)
     tf0 = torch.backends.cuda.matmul.allow_tf32; torch.backends.cuda.matmul.allow_tf32 = True
     VuT = lrp[:, :, :H].reshape(NE * 4, H).float().t()
     z_all = EN._palloc((T, NE * 4), torch.float32, dev)                           # [T, NE*4] = x Vu^T (TF32)
