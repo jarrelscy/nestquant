@@ -35,13 +35,17 @@ def _had(v, HP):
 
 
 @triton.jit
-def _prep_up(X, TOK, EG, SC, AMX, SUMAX, HP, XS, S1, n, sxt, scw, H: tl.constexpr, BM: tl.constexpr):
+def _prep_up(X, TOK, EG, SC, AMX, SUMAX, HP, XS, S1, n, sxt, scw, H: tl.constexpr, BM: tl.constexpr,
+             SMALL: tl.constexpr):
     pid = tl.program_id(0)
     rm = pid * BM + tl.arange(0, BM); msk = rm < n
     tok = tl.load(TOK + rm, mask=msk, other=0).to(tl.int64)
     e = tl.load(EG + rm, mask=msk, other=0).to(tl.int64)
     bnd = tl.load(AMX + tok, mask=msk, other=1.0) * tl.load(SUMAX + e, mask=msk, other=1.0) * 11.3137085
-    s1 = _p2(bnd) * 0.0009765625                               # |Had(x su)| / s1 < 2^11
+    if SMALL:
+        s1 = _p2(bnd) * 16.0                                   # |Had(x su)| / s1 < 1/8 (fp16 GEMM output cannot overflow)
+    else:
+        s1 = _p2(bnd) * 0.0009765625                           # |Had(x su)| / s1 < 2^11
     tl.store(S1 + rm, s1, mask=msk)
     c = tl.arange(0, 128)
     hp = tl.load(HP + c[:, None] * 128 + c[None, :])
@@ -107,6 +111,64 @@ def _down(A, W, TJ, TM0, TM1, GE, S2, SC, ZD, LRP, L4, HP, OUT, so,
         a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
         acc = tl.dot(a, b, acc)
         a_p += BK; w_p += BK
+    c = tl.arange(0, 128)
+    hp = tl.load(HP + c[:, None] * 128 + c[None, :])
+    acc = acc * tl.load(S2 + rm, mask=msk, other=1.0)[:, None]
+    e = tl.load(GE + j).to(tl.int64)
+    acc = _had(acc, hp) * tl.load(SC + e * scw + H + 2 * I + rn).to(tl.float32)[None, :]
+    l4 = tl.load(L4 + e)
+    lb = LRP + e * 4 * lrw
+    for kk in tl.static_range(4):
+        z = tl.load(ZD + rml * 4 + kk, mask=msk, other=0.)
+        ud = tl.load(lb + kk * lrw + H + 3 * I + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + 2 * H + 3 * I + rn).to(tl.float32)
+        acc += z[:, None] * ud[None, :]
+    tl.store(OUT + rml[:, None] * so + rn[None, :], acc.to(OUT.dtype.element_ty), mask=msk[:, None])
+
+
+@triton.jit
+def _up_epi(U, TJ, TM0, TM1, GE, S1, SC, ZA, LRP, L4, HP, HR, AMB, ZDP, TOK,
+            scw, lrw, zaw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr):
+    """the _up epilogue on a precomputed fp16 GEMM output U [n, I] (ERGO_PFF_GEMM=cublas)"""
+    NB: tl.constexpr = I // 128
+    pid = tl.program_id(0)
+    pm = pid // NB; pn = pid % NB
+    j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
+    rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
+    rn = pn * 128 + tl.arange(0, 128)
+    acc = tl.load(U + rml[:, None] * I + rn[None, :], mask=msk[:, None], other=0.).to(tl.float32)
+    c = tl.arange(0, 128)
+    hp = tl.load(HP + c[:, None] * 128 + c[None, :])
+    acc = acc * tl.load(S1 + rm, mask=msk, other=1.0)[:, None]
+    e = tl.load(GE + j).to(tl.int64)
+    acc = _had(acc, hp) * tl.load(SC + e * scw + H + rn).to(tl.float32)[None, :]
+    tok = tl.load(TOK + rm, mask=msk, other=0).to(tl.int64)
+    l4 = tl.load(L4 + e)
+    lb = LRP + e * 4 * lrw
+    for kk in tl.static_range(4):
+        z = tl.load(ZA + tok * zaw + e * 4 + kk, mask=msk, other=0.)
+        uu = tl.load(lb + kk * lrw + H + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + H + I + rn).to(tl.float32)
+        acc += z[:, None] * uu[None, :]
+    acc = tl.maximum(acc, 0.)
+    acc = acc * acc
+    for kk in tl.static_range(4):
+        vd = tl.load(lb + kk * lrw + H + 2 * I + rn).to(tl.float32)
+        tl.store(ZDP + rml * (NB * 4) + pn * 4 + kk, tl.sum(acc * vd[None, :], 1), mask=msk)
+    hr = _had(acc * tl.load(SC + e * scw + H + I + rn).to(tl.float32)[None, :], hp)
+    tl.store(HR + rml[:, None] * I + rn[None, :], hr, mask=msk[:, None])
+    tl.store(AMB + rml * NB + pn, tl.max(tl.abs(hr), 1), mask=msk)
+
+
+@triton.jit
+def _down_epi(Y, TJ, TM0, TM1, GE, S2, SC, ZD, LRP, L4, HP, OUT, so,
+              scw, lrw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr):
+    """the _down epilogue on a precomputed fp16 GEMM output Y [n, H] (ERGO_PFF_GEMM=cublas)"""
+    NB: tl.constexpr = H // 128
+    pid = tl.program_id(0)
+    pm = pid // NB; pn = pid % NB
+    j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
+    rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
+    rn = pn * 128 + tl.arange(0, 128)
+    acc = tl.load(Y + rml[:, None] * H + rn[None, :], mask=msk[:, None], other=0.).to(tl.float32)
     c = tl.arange(0, 128)
     hp = tl.load(HP + c[:, None] * 128 + c[None, :])
     acc = acc * tl.load(S2 + rm, mask=msk, other=1.0)[:, None]
@@ -220,8 +282,31 @@ def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, 
         if prof is not None:
             e = torch.cuda.Event(enable_timing=True); e.record(); evs.append(e)
     mark()
+    cub = os.environ.get("ERGO_PFF_GEMM", "triton") == "cublas"
     _prep_up[(triton.cdiv(n, C.PREP_BM),)](x, tok, eg, sc_all, amx, sumax, HP, xs, s1, n, sxt, scw, H=H, BM=C.PREP_BM,
-                                          num_warps=4)
+                                          SMALL=cub, num_warps=4)
+    if cub:
+        # per-expert cuBLAS fp16 GEMMs (fp32 accumulate, fp16 out: inputs scaled into [-1/8, 1/8)), epilogues as tile kernels
+        segs = ws["segs"]; u16 = ws["u16"]; y16 = ws["y16"]
+        mark()
+        for j, a_, b_ in segs:
+            if b_ > a_:
+                torch.mm(xs[a_:b_], Wa[j].t(), out=u16[a_:b_])
+        _up_epi[(nt_up * (I // 128),)](u16, tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f, HP,
+                                        hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, num_warps=4)
+        mark()
+        _mid[(triton.cdiv(n, 32),)](hr, amb, zdp, a16, s2, zd, n, I=I, BM=32, num_warps=4)
+        mark()
+        for j, a_, b_ in segs:
+            if b_ > a_:
+                torch.mm(a16[a_:b_], Wd[j].t(), out=y16[a_:b_])
+        _down_epi[(nt_dn * (H // 128),)](y16, tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
+                                          out, out.stride(0), scw, lrw, H=H, I=I, BM=C.DN_BM, num_warps=4)
+        mark()
+        if prof is not None:
+            for k, a_, b_ in (("k_prep", 0, 1), ("k_up", 1, 2), ("k_mid", 2, 3), ("k_down", 3, 4)):
+                prof.setdefault(k, []).append((evs[a_], evs[b_]))
+        return
     mark()
     _up[(nt_up * (I // 128),)](xs, Wa, tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f, HP,
                                 hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, BK=C.UP_BK, GM=1,
@@ -325,6 +410,14 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
         e1 = ev() if prof is not None else None
         a0, a1 = int(start[grp[0]]), int(start[grp[-1] + 1]); n = a1 - a0
         tup = tl_all[:, ou[gi]:ou[gi + 1]]; tdn = tl_all[:, nu_tot + od[gi]:nu_tot + od[gi + 1]]
+        if os.environ.get("ERGO_PFF_GEMM", "triton") == "cublas":
+            if "u16" not in ws:
+                ws["u16"] = torch.empty(R, I, dtype=torch.float16, device=dev)
+                ws["y16"] = torch.empty(R, H, dtype=torch.float16, device=dev)
+            sg, u0 = [], 0
+            for j, e in enumerate(grp):
+                sg.append((j, u0, u0 + cnt[e])); u0 += cnt[e]
+            ws["segs"] = sg
         run_group(x, x.stride(0), tok_all[a0:a1], eg_all[a0:a1], ge, n, Wg, Wdg, tup, tup.shape[1], tdn, tdn.shape[1],
                   sc_all, amx, sumax, z_all, lrp, l4f, ybuf, ws, H, I, prof=prof)
         if ovl:
