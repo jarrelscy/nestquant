@@ -83,11 +83,11 @@ fi
 # at 4-bit (>= 2048 new tokens; /dev/shm/ergo_lmpfw_min_new), O_DIRECT ring reads from the speed-proportional stripes
 # (stripe_nvme.py -> /nvme{d}/ergonq2) with per-drive queues + read-ahead, 33 GB/rank pinned RAM tier, window-level MoE
 # (KL-gated), fused expert GEMMs, more NCCL channels for the route-row reduce-scatter. Measured 2026-12-05 (GDS=0, 51 hot
-# slots): 8K 1,112-1,153 tok/s, 64K 2,170 tok/s. EXTRA_ENV entries come later on the docker command line and override.
+# slots; NQ_DET): 8K 1,233-1,265 tok/s, 32K 2,131, 64K 2,221 (fused window finalize), 128K 2,020. EXTRA_ENV overrides.
 if [ "${PF_PROD:-1}" = 1 ]; then
   LMPFW=${LMPFW:-1}
   PFD="-e ERGO_PF_IMPL=fused -e ERGO_RING_RAM_GB=${RING_RAM_GB:-33} -e TORCH_NCCL_HIGH_PRIORITY=1 -e ERGO_LMPFW_BORROW_MAX=1.0"
-  PFD="$PFD -e ERGO_LMPFW_WINDOW=131072 -e ERGO_LMPF_ASYNC=1 -e ERGO_LMPFW_WMOE=1 -e NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-8}"
+  PFD="$PFD -e ERGO_LMPFW_WINDOW=131072 -e ERGO_LMPF_ASYNC=1 -e ERGO_LMPFW_WMOE=1 -e ERGO_WFIN_FUSED=1 -e NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-8}"
   if ls /nvme5/ergonq2/layers/L1/tp0.idx.json >/dev/null 2>&1; then
     PFD="$PFD -e ERGO_STRIPE=/nvme{d}/ergonq2 -e ERGO_LMPF_DQ=1"
   else
