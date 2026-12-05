@@ -818,6 +818,15 @@ _MK = os.environ.get("ERGO_MK", "0") == "1"
 _MK_ROUTE = os.environ.get("ERGO_MK_ROUTE", "1") == "1"
 MK_TMAX = 16
 _MKC = [None]
+_MK_SHOVL = os.environ.get("ERGO_MK_SHOVL", "0") == "1"   # overlay passes x as `shared`; computed here
+SHMOD = {}                                          # layer -> ErgoMoEFeedForward (overlay registers every MoE layer)
+_MKS = {}
+
+
+def _mk_side(dev):
+    if dev not in _MKS:
+        _MKS[dev] = torch.cuda.Stream(device=dev)
+    return _MKS[dev]
 
 
 def _mk_init():
@@ -850,9 +859,15 @@ def mk_arrn(x, residual, post_w, bcoef, rcoef, next_w, eps):
     return residual_norm(tensor_model_parallel_all_reduce(x), residual, post_w, bcoef, rcoef, next_w, eps)
 
 
-def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps):
+def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps, shmod=None, gate_kernel=None):
     import mk_decode as MK
     T = x.shape[0]; dev = x.device
+    if shmod is not None:                           # shared expert on a side stream, overlapping router + NQ decode
+        main = torch.cuda.current_stream(dev); side = _mk_side(dev)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            shared = shmod._shared_expert(x)
+        logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
     counting = (T <= CNT_MAX) if _SPEC else (T <= 2 * BMAX)
     cnt = RT.cnt[L - L0] if counting else None
     if _MK_ROUTE:
@@ -872,6 +887,8 @@ def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps):
         j = min(T, i + BMAX)
         decode(ly.table, RT.W, xh[i:j].contiguous() if T > BMAX else xh, ids[i:j].contiguous() if T > BMAX else ids,
                out=rows[TOPK * i:TOPK * j])
+    if shmod is not None:
+        main.wait_stream(side); shared.record_stream(main)
     return _MKC[0].fin(rows, shared.contiguous(), ids, w, norm_scale, eps)
 
 
@@ -886,8 +903,13 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     _wt = LMW[0].table(L, ly) if LMW[0] is not None else None   # (table, host levels) of a windowed-LMPF visit
     if L == L0 and T > 2 * BMAX and not torch.cuda.is_current_stream_capturing():
         RT.lmpf_min = _knob("lmpf_min", int(os.environ.get("ERGO_LMPF_MIN", "2048")))
+    mk = _MK and T <= MK_TMAX and _MKC[0] is not None and _wt is None
+    if _MK_SHOVL and mk:                            # shared expert starts before the router logits
+        return _mk_moe(L, ly, x, None, router_bias, norm_scale, None, scale, eps, shmod=SHMOD[L], gate_kernel=gate_kernel)
+    if _MK_SHOVL:
+        shared = SHMOD[L]._shared_expert(x)
     logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
-    if _MK and T <= MK_TMAX and _MKC[0] is not None and _wt is None:   # decode megakernel path (mk_decode.py)
+    if mk:                                          # decode megakernel path (mk_decode.py)
         return _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps)
     w, ids = ergo_route(logits, router_bias, top_k, scale)
     ids = ids.long()

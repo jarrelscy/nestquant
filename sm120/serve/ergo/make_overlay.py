@@ -83,6 +83,7 @@ rep('''    def process_weights_after_loading(self) -> None:
         if _ERGO_NQ:
             dev = self.gate_kernel.device
             _ENQ.RT.add_layer(self.layer_id, get_tensor_model_parallel_rank(), dev)
+            _ENQ.SHMOD[self.layer_id] = self        # shared expert run inside the op (ERGO_MK_SHOVL side stream)
             return
         if isinstance(self.experts, DeepGemmMegaMoEExperts):
             return''')
@@ -92,7 +93,7 @@ rep('''        if self.fuses_shared_expert:
             return torch.ops.vllm.ergo_mega_moe(x, self.prefix), None
         if _ERGO_NQ:
             res = torch.ops.vllm.ergo_nq_moe(
-                x, self._shared_expert(x), self.gate_kernel, self.router_bias,
+                x, x if _ERGO_MK_SHOVL else self._shared_expert(x), self.gate_kernel, self.router_bias,
                 self.experts.routed_experts.expert_output_norm_scale, self.layer_id, self.top_k,
                 float(self.routed_scaling_factor), float(self.eps))
             return res[0].to(x.dtype), res[1]
@@ -123,6 +124,7 @@ rep('''    direct_register_custom_op(op_name="ergo_nq_moe", op_func=_ergo_nq_moe
 rep('''_ERGO_NQ = bool(os.environ.get("ERGO_NQ"))
 ''', '''_ERGO_NQ = bool(os.environ.get("ERGO_NQ"))
 _ERGO_MK_AR = _ERGO_NQ and os.environ.get("ERGO_MK_AR", "0") == "1"
+_ERGO_MK_SHOVL = _ERGO_NQ and os.environ.get("ERGO_MK_SHOVL", "0") == "1"   # shared expert computed in the op
 ''')
 rep('''        residual, ffn_input = residual_norm(
             self.attention(positions, attention_input),
