@@ -7,6 +7,7 @@
 #                                               sha256-checked, then the file in DIR becomes a symlink): more SSD bandwidth
 #                                               for the 4-bit hot-set swaps and layer-major prefill
 #   ./start_ergo.sh up DIR                     serve on :${PORT:-8001} (OpenAI API, model names ergo-nq / local); env knobs: serve_ergo.sh
+#                                               DSpark FP8 draft (SPEC_K 3) from DIR/draft; without it: no speculative decoding
 #   ./start_ergo.sh down
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +24,10 @@ case "$cmd" in
   up)
     [ -f "$DIR/layers/L1/manifest.json" ] && [ -f "$DIR/model/config.json" ] || { echo "no weights at $DIR (run: $0 download $DIR)"; exit 1; }
     M="-v $DIR:$DIR:ro"
+    if [ -z "${DRAFT:-}" ]; then
+      if [ -f "$DIR/draft/config.json" ]; then export DRAFT="$DIR/draft"
+      else echo "note: no $DIR/draft: serving without speculative decoding"; export SPEC_K=""; fi
+    fi
     for t in $(find "$DIR/layers" -type l -exec readlink {} \; 2>/dev/null | awk -F/ '{print "/"$2}' | sort -u); do M="$M -v $t:$t:ro"; done
     ART="$DIR" MOUNTS="${MOUNTS:-$M}" BUILD="${BUILD:-$DIR/.build}" bash "$HERE/serve_ergo.sh"
     echo "waiting for :${PORT:-8001}/health (first start: JIT build + 50 GB/GPU load + hot set, ~10-20 min)"
@@ -32,5 +37,5 @@ case "$cmd" in
       sleep 5
     done; echo "not ready after 60 min: docker logs ${NAME:-ergo-nq}"; exit 1 ;;
   down) docker stop ${NAME:-ergo-nq} ;;
-  *) sed -n 2,11p "$0" ;;
+  *) sed -n 2,12p "$0" ;;
 esac

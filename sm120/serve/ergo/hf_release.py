@@ -7,9 +7,12 @@ Repo layout (what serve_ergo.sh / start_ergo.sh expect after `hf download`):
   layers/L{1..63}/tp{0..3}.safetensors
   model/                            non-expert weights (BF16/F32 originals, FP8 applied at load), config.json without
                                     quantization_config, tokenizer, chat template, generation config, LICENSE.md
-  serving/prior.json                routing prior (initial hot set)
-  serving/predictor/                hot-set predictor (decode_v1, when it lands)
-Never staged: decode traces, prompts, capture data, PV, work dirs.
+  serving/prior.json                routing prior (initial hot set, prefill)
+  serving/prior_decode.json         routing prior for decode (preferred by ergo_nq.py when present)
+  serving/predictor/net_cnt.pt      hot-set predictor (decode_v1) + eval_slots.json (its slot/hot-share evaluation)
+  draft/                            DSpark draft (Amazon-FMR/Ergo-dspark) converted to block FP8 by dspark_fp8.py, same
+                                    license (LICENSE.md copied verbatim next to it)
+Never staged: decode traces, prompts, capture data, PV, work dirs (aggregate routing priors / the predictor net only).
 
   python hf_release.py plan  [--stage DIR]           build the staging tree, print file list + sizes (no upload)
   python hf_release.py upload --stage DIR            create the public repo (if missing) and upload_large_folder
@@ -21,7 +24,9 @@ NONEXP = "/pool/jarrelscy/models/Ergo-nonexpert"
 ORIG = "/pool/jarrelscy/models/Ergo-mxfp4"
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "jarrelscy/Ergo-NestQuant-1.5-4bit"
+DRAFT = "/pool/jarrelscy/models/Ergo-dspark-fp8"
 FORBID = ("decode", "trace", "prompt", "ergo-nq-cap", "tfcap", "/pv", "ergo-nq-work")
+ALLOW = ("serving/prior_decode.json", "serving/predictor/")   # aggregate artifacts whose names contain "decode"
 
 
 def plan():
@@ -42,12 +47,14 @@ def plan():
         f[f"model/{n}"] = f"{NONEXP}/{n}"
     f["model/tokenizer.model"] = f"{ORIG}/tokenizer.model"
     f["serving/prior.json"] = f"{ART}/serving/prior.json"
-    pd = "/data/Jarrel/ergo-nq/pred/decode_v1"
-    for n in sorted(os.listdir(pd)) if os.path.isdir(pd) else []:
-        if n.endswith((".pt", ".json", ".py", ".md")):
-            f[f"serving/predictor/{n}"] = f"{pd}/{n}"
+    f["serving/prior_decode.json"] = f"{ART}/serving/prior_decode.json"
+    for n in ("net_cnt.pt", "eval_slots.json"):                 # = /data/Jarrel/ergo-nq/pred/decode_v1 (weights + eval only)
+        f[f"serving/predictor/{n}"] = f"{ART}/serving/predictor/{n}"
+    for n in ("config.json", "model.safetensors", "LICENSE.md"):
+        f[f"draft/{n}"] = f"{DRAFT}/{n}"
     for k, v in f.items():
-        assert not any(b in os.path.realpath(v) for b in FORBID if b != "decode" or "decode_v1" not in v), (k, v)
+        rp = os.path.realpath(v)
+        assert not any(b in rp for b in FORBID if not (b == "decode" and k.startswith(ALLOW))), (k, v)
     return f
 
 
@@ -64,6 +71,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["plan", "upload"])
     ap.add_argument("--stage", default="/pool/jarrelscy/models/Ergo-NQ-hf-stage")
+    ap.add_argument("--workers", type=int, default=2)            # few workers: /pool shares the NVMe drives with serving
     a = ap.parse_args()
     f = plan()
     miss = [k for k, v in f.items() if not os.path.exists(v)]
@@ -85,7 +93,7 @@ def main():
         from huggingface_hub import HfApi
         api = HfApi()
         api.create_repo(REPO, repo_type="model", private=False, exist_ok=True)
-        api.upload_large_folder(repo_id=REPO, repo_type="model", folder_path=a.stage, num_workers=8)
+        api.upload_large_folder(repo_id=REPO, repo_type="model", folder_path=a.stage, num_workers=a.workers)
         print("uploaded")
 
 
