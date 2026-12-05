@@ -113,7 +113,12 @@ __device__ __forceinline__ void gbar(int* ctl)
         const int g = *gen;
         __threadfence();
         if (atomicAdd(ctl + 1, 1) == (int)gridDim.x - 1) { ctl[1] = 0; __threadfence(); atomicAdd(ctl + 2, 1); }
-        else while (*gen == g) {}
+        else
+        {   // bounded like the cross-GPU spins: a block that never arrives (non-co-resident grid, corrupted count) bumps
+            // g_mk_timeouts after MK_SPIN_NS instead of hanging the server (state is then broken: logged as ERROR)
+            const uint64_t t0 = gtime();
+            while (*gen == g) if (gtime() - t0 > MK_SPIN_NS) { atomicAdd(&g_mk_timeouts, 1); break; }
+        }
         __threadfence();
     }
     __syncthreads();
