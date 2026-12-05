@@ -1264,8 +1264,17 @@ def prefill_rows_gmm(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, G=None
         Vd = Pg[..., H + 2 * I:H + 3 * I].float()                              # [g, 4, I]
         zd = torch.einsum("ni,nki->nk", a, Vd[le])
         Ud = Pg[..., H + 3 * I:2 * H + 3 * I].float() + l4_all[gt].float() * Pg[..., 2 * H + 3 * I:].float()   # [g, 4, H]
-        for j, u_, v_ in segs:                                                 # rank-4 outer products per expert block
-            if v_ > u_:
-                y[u_:v_] += zd[u_:v_] @ Ud[j]
+        if os.environ.get("ERGO_PF_LRGMM", "1") == "1":
+            # rank-4 down low rank as one grouped GEMM (K padded to 16; exact power-of-two row scale for fp16)
+            zs, s3 = _p2rows(zd)
+            z16 = torch.zeros(n, 16, dtype=torch.float16, device=dev); z16[:, :4] = zs
+            U16 = torch.zeros(g, H, 16, dtype=torch.float16, device=dev); U16[:, :, :4] = Ud.transpose(1, 2).half()
+            ylr = torch.empty(n, H, dtype=torch.float32, device=dev)
+            PG.gmm(z16, U16, ylr, tl_, nt, H, 16, BK=16)
+            y += ylr * s3
+        else:
+            for j, u_, v_ in segs:                                             # rank-4 outer products per expert block
+                if v_ > u_:
+                    y[u_:v_] += zd[u_:v_] @ Ud[j]
         sink(ri, y)
     torch.backends.cuda.matmul.allow_tf32 = tf0
