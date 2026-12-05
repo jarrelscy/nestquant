@@ -188,6 +188,18 @@ std::vector<int64_t> dq_wait(int64_t id, int64_t min_n) {
     out.insert(out.end(), d->done.begin(), d->done.end()); d->done.clear();
     return out;
 }
+// cuFileDriverOpen probes every visible GPU and leaves a ~550 MiB primary context on each (measured: 3 foreign
+// contexts per rank = 1.6 GiB per GPU = ~5 hot slots/layer). Our reads only target the own device's registered
+// memory, so release the other devices' primary contexts (ERGO_GDS_TRIM=1). Returns the number of devices reset.
+int64_t gds_trim(int64_t own) {
+    int n = 0; cudaGetDeviceCount(&n); int64_t k = 0;
+    for (int d = 0; d < n; ++d) {
+        if (d == own) continue;
+        if (cudaSetDevice(d) == cudaSuccess && cudaDeviceReset() == cudaSuccess) ++k;
+    }
+    cudaSetDevice((int)own);
+    return k;
+}
 // batched async copies with cudaMemcpyDefault (UVA: device staging rows or pinned host tier rows)
 int64_t copy_batch(std::vector<int64_t> dst, std::vector<int64_t> src, std::vector<int64_t> len, int64_t stream) {
     for (size_t i = 0; i < dst.size(); ++i)
@@ -208,12 +220,18 @@ def _gds():
         b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfgds2"
         os.makedirs(b, exist_ok=True)
         m = load_inline("ergo_lmpf_gds", cpp_sources=[_GDS_SRC],
-                        functions=["gds_open", "gds_handle", "gds_bufreg", "gds_batch", "copy_batch", "dq_create", "dq_submit", "dq_wait"], build_directory=b,
+                        functions=["gds_open", "gds_handle", "gds_bufreg", "gds_batch", "copy_batch", "dq_create", "dq_submit", "dq_wait", "gds_trim"], build_directory=b,
                         extra_cflags=["-O2", f"-I{h}/include"],
                         extra_ldflags=[f"-L{h}/lib", "-lcufile", f"-Wl,-rpath,{h}/lib"], with_cuda=True, verbose=False)
         e = m.gds_open()
         if e:
             raise RuntimeError(f"ERGO_GDS=1: {e} (cufile.json at CUFILE_ENV_PATH_JSON={os.environ.get('CUFILE_ENV_PATH_JSON')})")
+        if os.environ.get("ERGO_GDS_TRIM", "0") == "1" and torch.cuda.device_count() > 1:
+            own = torch.cuda.current_device()
+            busy = [d for d in range(torch.cuda.device_count()) if d != own and torch.cuda.memory_reserved(d) > 0]
+            if not busy:                            # never reset a device torch itself uses in this process
+                k = m.gds_trim(own)
+                import logging; logging.getLogger("ergonq").info("ergo GDS: released %d foreign primary contexts (own dev %d)", k, own)
         _GDS.append(m)
     return _GDS[0]
 
