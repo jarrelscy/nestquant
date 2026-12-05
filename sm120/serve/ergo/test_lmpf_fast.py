@@ -1,6 +1,6 @@
 """1-GPU check of the LMPF ring loaders: slots of lmpf_fast (buffered, O_DIRECT, RAM tier fill + hit) == ergo_nq.LMPF,
 and load GB/s. Run one process per rank at once (--rank r, all on one GPU is fine) for the 4-drive aggregate.
-  CUDA_VISIBLE_DEVICES=0 python test_lmpf_fast.py --rank 0 --Ls 20,33,47 [--n 96] [--modes orig,buf,dio,tier,gds,gdstier]
+  CUDA_VISIBLE_DEVICES=0 python test_lmpf_fast.py --rank 0 --Ls 20,33,47 [--n 96] [--modes orig,buf,dio,tier,gds,gdstier,stripe,gdsstripe]
   gds/gdstier: ERGO_GDS=1 (cuFile; needs ERGO_CUFILE_HOME, CUFILE_ENV_PATH_JSON)"""
 import argparse, os, sys, time, types
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,6 +14,7 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--Ls", default="33"); ap.add_argument("--n", type=int, default=96)
     ap.add_argument("--rank", type=int, default=0); ap.add_argument("--modes", default="orig,buf,dio,tier")
     ap.add_argument("--root", default="/pool/jarrelscy/models/Ergo-NQ-serve"); ap.add_argument("--start", type=float, default=0)
+    ap.add_argument("--stripe", default="/nvme{d}/ergonq2")
     a = ap.parse_args(); dev = torch.device("cuda:0"); Ls = [int(v) for v in a.Ls.split(",")]
     EN.stack_limit()
     lay = {L: EN.Layer(a.root, L, a.rank, dev) for L in Ls}
@@ -39,9 +40,11 @@ def main():
     if "orig" in modes:
         refs.update(run(EN.LMPF(rt, a.n), "orig"))
     for m, env in (("buf", dict(ERGO_LMPF_DIO="0", ERGO_RING_RAM_GB="0")), ("dio", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0")),
-                   ("gds", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1"))):
+                   ("gds", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1")),
+                   ("stripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="0", ERGO_STRIPE=a.stripe)),
+                   ("gdsstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_STRIPE=a.stripe))):
         if m in modes:
-            os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m)
+            os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m); os.environ["ERGO_STRIPE"] = ""
     if "tier" in modes:
         os.environ.update(ERGO_LMPF_DIO="1", ERGO_RING_RAM_NL=str(len(Ls)),
                           ERGO_RING_RAM_GB=str(len(Ls) * a.n * (EN.RAW_B + 8192) / 2**30 * 1.01))
