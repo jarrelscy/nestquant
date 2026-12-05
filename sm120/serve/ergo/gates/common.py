@@ -8,9 +8,13 @@ def key():
     k = os.environ.get("VLLM_API_KEY")
     if k:
         return k
-    for line in open("/home/jarrelscy/homeassistant/.env"):
-        if line.startswith("VLLM_API_KEY="):
-            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    for f, pre in (("/home/jarrelscy/homeassistant/.env", "VLLM_API_KEY="), ("/home/jarrelscy/.bashrc", "export VLLM_API_KEY=")):
+        try:
+            for line in open(f):
+                if line.startswith(pre):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+        except OSError:
+            pass
     return ""
 
 
