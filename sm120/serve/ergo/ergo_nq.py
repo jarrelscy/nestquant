@@ -1101,9 +1101,23 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             shared = shared.contiguous().clone()
             sh_work = torch.distributed.all_reduce(shared, group=pg, async_op=True)
 
+        CE = None
+        if ASYNC and not N8 and _knob("pf_ce", int(os.environ.get("ERGO_PF_CE", "0"))) == 1 and nbuf <= 4 and RC <= 8192:
+            import ce_rs                            # copy-engine RS (no SMs): same collective points on every rank
+            CE = ce_rs.get(get_tensor_model_parallel_rank(), tp, dev, 8192, Hc, 4)
+
         def finish(k):
             """complete buffer k's reduce-scatter: norm over the full row (sum of squares all-reduced) on our columns"""
             work, n = pend[k]; pend[k] = None
+            if CE is not None:
+                cinp, sent = work
+                CE.finish(k, cinp, n, outs[k][:n], sent)
+                del cinp
+                y = outs[k][:n].float(); ri = bris[k][:n]
+                ss = y.square().sum(-1)
+                torch.distributed.all_reduce(ss, group=pg)
+                nr[ri] = (y * torch.rsqrt(ss / H + eps)[:, None] * norm_scale[idf[ri], c0:c0 + Hc]).to(torch.bfloat16)
+                return
             if N8:
                 for wk in work:
                     wk.wait()
@@ -1150,7 +1164,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                     # complete the other buffer BEFORE issuing this one's RS: finish() ends in a blocking ss all-reduce
                     # on the NCCL stream, which otherwise queues behind the new RS and stalls compute for a whole RS
                     finish(nx)
-                w = torch.distributed.reduce_scatter_tensor(outs[k][:n], inp, group=pg, async_op=True)
+                if CE is not None:
+                    w = (inp, CE.send(k, inp, n))
+                else:
+                    w = torch.distributed.reduce_scatter_tensor(outs[k][:n], inp, group=pg, async_op=True)
                 pend[k] = (w, n); cur[0] = nx
                 if pend[cur[0]] is not None:
                     finish(cur[0])
