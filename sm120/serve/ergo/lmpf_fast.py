@@ -26,6 +26,54 @@ AL = 4096
 
 
 _CRT = []
+_IO = []
+_IO_SRC = r"""
+#include <torch/extension.h>
+#include <thread>
+#include <atomic>
+#include <unistd.h>
+#include <errno.h>
+// all reads of one loader batch in native threads, GIL released: jobs (fd, file offset, bytes, dst address)
+int64_t pread_batch(std::vector<int64_t> fd, std::vector<int64_t> off, std::vector<int64_t> len,
+                    std::vector<int64_t> dst, int64_t nthreads) {
+    py::gil_scoped_release nogil;
+    const int64_t n = (int64_t)fd.size();
+    std::atomic<int64_t> next(0), bad(0);
+    auto work = [&]() {
+        for (int64_t j; (j = next.fetch_add(1)) < n;) {
+            int64_t k = 0;
+            while (k < len[j]) {
+                ssize_t r = pread((int)fd[j], (char*)dst[j] + k, (size_t)(len[j] - k), (off_t)(off[j] + k));
+                if (r < 0 && errno == EINTR) continue;
+                if (r == 0) break;                       // aligned span past EOF: payload already complete
+                if (r < 0) { bad.fetch_add(1); break; }
+                k += r;
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int64_t t = 0; t < std::min(nthreads, n); ++t) th.emplace_back(work);
+    for (auto& t : th) t.join();
+    return bad.load();
+}
+"""
+
+
+def _io():
+    """native batched pread (ERGO_LMPF_NATIVE_IO=1, default); None -> python thread-pool reads"""
+    if not _IO:
+        m = None
+        if os.environ.get("ERGO_LMPF_NATIVE_IO", "1") == "1":
+            try:
+                from torch.utils.cpp_extension import load_inline
+                b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfio"
+                os.makedirs(b, exist_ok=True)
+                m = load_inline("ergo_lmpf_io", cpp_sources=[_IO_SRC], functions=["pread_batch"], build_directory=b,
+                                extra_cflags=["-O2"], verbose=False)
+            except Exception as ex:                       # build problems: keep the python path
+                import logging; logging.getLogger("ergonq").warning("lmpf native io unavailable: %s", ex)
+        _IO.append(m)
+    return _IO[0]
 
 
 def _cudart():
@@ -87,6 +135,10 @@ def make(EN):
                 EN.log.info("ergo LMPF RAM tier: %d rows (%.1f GiB pinned), %d per layer", s.tquota * nl,
                             s._town.numel() / 2**30, s.tquota)
             s.stats.update(tier_hit=0, tier_fill=0, tier_miss=0, read_s=0.0)
+            si = float(os.environ.get("ERGO_SWITCH_INTERVAL", "0.0005"))    # GIL handoff latency (python default 5 ms)
+            if si > 0:
+                import sys; sys.setswitchinterval(si)
+            s.nio = _io() if s.dio else None
 
         def pick(s, L):
             """top-n non-hot by prior, but tier-resident experts just below the cut (within ERGO_RING_SLACK) replace the
@@ -179,7 +231,18 @@ def make(EN):
                         reads.append((row, e))
                 if reads:
                     t = time.time()
-                    list(s.io.map(lambda a: s._read(ly, a[1], a[0]), reads))
+                    fd = s._fd(ly) if s.nio is not None else None
+                    if fd is not None:
+                        J = [[], [], [], []]
+                        for row, e in reads:
+                            for (o, nb_), base in zip(ly.p4src[e], (0, UPS)):
+                                a = o - o % AL
+                                J[0].append(fd); J[1].append(a); J[2].append((o + nb_ - a + AL - 1) // AL * AL)
+                                J[3].append(row.data_ptr() + base)
+                        nbad = s.nio.pread_batch(J[0], J[1], J[2], J[3], len(s.hb))
+                        assert nbad == 0, ("lmpf native pread failed", ly.f.path, nbad)
+                    else:
+                        list(s.io.map(lambda a: s._read(ly, a[1], a[0]), reads))
                     s.stats["read_s"] += time.time() - t
                 with torch.cuda.stream(s.st):
                     for j, e in enumerate(grp):

@@ -866,6 +866,20 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             from vllm.distributed import get_tp_group
             pg = get_tp_group().device_group
             outs = [torch.empty(RC, Hc, dtype=torch.bfloat16, device=dev) for _ in range(nbuf)]
+        # ERGO_PF_COMM=norm8: exchange the route rows only in fp8 (all-to-all of column chunks, exact power-of-two scale
+        # per row and chunk) to get each route's full-row sum of squares (bias-corrected by the senders' exact fp8
+        # rounding error), then accumulate the weighted normed rows of this rank's own (exact, bf16) partials into a
+        # [T, H] fp32 sum and reduce-scatter only that: ~384 + 192 MB moved per 8K layer instead of 768
+        N8 = ASYNC and os.environ.get("ERGO_PF_COMM", "rs") == "norm8"
+        if N8:
+            outs = None; nr = None
+            P8 = torch.zeros(T, H, dtype=torch.float32, device=dev)
+            snd = [torch.empty(tp * RC * Hc, dtype=torch.uint8, device=dev) for _ in range(nbuf)]   # flat: [tp, n, Hc]
+            rcv = [torch.empty(tp * RC * Hc, dtype=torch.uint8, device=dev) for _ in range(nbuf)]
+            ssc = [torch.empty(tp * RC, dtype=torch.float32, device=dev) for _ in range(nbuf)]
+            rsc = [torch.empty(tp * RC, dtype=torch.float32, device=dev) for _ in range(nbuf)]
+            bia = [torch.empty(RC, dtype=torch.float32, device=dev) for _ in range(nbuf)]
+            tokf = (torch.arange(T * TOPK, device=dev) // TOPK)
         sh_work = None
         if ASYNC and os.environ.get("ERGO_PF_SHARED_ASYNC", "1") == "1":
             # the shared expert's partial is ready on entry: all-reduce it now, hidden under the routed MoE compute
@@ -875,6 +889,18 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         def finish(k):
             """complete buffer k's reduce-scatter: norm over the full row (sum of squares all-reduced) on our columns"""
             work, n = pend[k]; pend[k] = None
+            if N8:
+                for wk in work:
+                    wk.wait()
+                ri = bris[k][:n]
+                rq = rcv[k][:tp * n * Hc].view(torch.float8_e4m3fn).view(tp, n, Hc)
+                yc = (rq.float() * rsc[k][:tp * n].view(tp, n, 1)).sum(0)           # [n, Hc] approx. full sum, our cols
+                st = torch.stack([yc.square().sum(-1), bia[k][:n]])                  # [2, n]
+                torch.distributed.all_reduce(st, group=pg)
+                nsq = (st[0] - st[1]).clamp_min(0)                                    # unbiased full-row sum of squares
+                c = wf[ri] * torch.rsqrt(nsq / H + eps)
+                P8.index_add_(0, tokf[ri], bufs[k][:n].float() * c[:, None] * norm_scale[idf[ri]])
+                return
             work.wait()
             y = outs[k][:n].float(); ri = bris[k][:n]
             ss = y.square().sum(-1)
@@ -887,7 +913,20 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                 return
             _tick("pf_sink")
             k = cur[0]; buf = bufs[k]; ri = bris[k][:n]
-            if ASYNC:
+            if N8:
+                v = buf[:n].float().view(n, tp, Hc)
+                am = v.abs().amax(-1).clamp_min(1e-30)                                   # [n, tp]
+                sc = torch.exp2(torch.floor(torch.log2(am))) / 128                     # |v / sc| < 256 < 448
+                q = (v / sc[..., None]).to(torch.float8_e4m3fn)
+                bia[k][:n] = ((q.float() * sc[..., None] - v).square()).sum((1, 2))
+                snd[k][:tp * n * Hc].view(torch.float8_e4m3fn).view(tp, n, Hc).copy_(q.transpose(0, 1))
+                ssc[k][:tp * n].view(tp, n).copy_(sc.t())
+                w1 = torch.distributed.all_to_all_single(rcv[k][:tp * n * Hc], snd[k][:tp * n * Hc], group=pg, async_op=True)
+                w2 = torch.distributed.all_to_all_single(rsc[k][:tp * n], ssc[k][:tp * n], group=pg, async_op=True)
+                pend[k] = ((w1, w2), n); cur[0] = (k + 1) % nbuf
+                if pend[cur[0]] is not None:
+                    finish(cur[0])
+            elif ASYNC:
                 # issue this buffer's reduce-scatter (NCCL runs on its own stream, overlapping the next groups' math);
                 # it is completed when the buffer comes round again or at the end: the same collective order on all ranks
                 inp = buf[:n].view(n, tp, Hc).transpose(0, 1).contiguous()          # [tp, n, Hc]: chunk r -> rank r
@@ -954,9 +993,17 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             RT.lmpf.release(h)
         _tick("pf_tail")
         res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
-        acc = torch.zeros(T, Hc, dtype=torch.float32, device=dev); nr3 = nr.view(T, TOPK, Hc); wt = w.float()
-        for k in range(TOPK):
-            acc += nr3[:, k].float() * wt[:, k, None]
+        if N8:
+            if os.environ.get("ERGO_PF_N8_OUT", "fp32") == "fp32":
+                acc = torch.empty(T, Hc, dtype=torch.float32, device=dev)
+                torch.distributed.reduce_scatter_tensor(acc, P8.view(T, tp, Hc).transpose(0, 1).contiguous(), group=pg)
+            else:
+                acc = tensor_model_parallel_reduce_scatter(P8.to(torch.bfloat16), dim=-1).float()
+            del P8
+        else:
+            acc = torch.zeros(T, Hc, dtype=torch.float32, device=dev); nr3 = nr.view(T, TOPK, Hc); wt = w.float()
+            for k in range(TOPK):
+                acc += nr3[:, k].float() * wt[:, k, None]
         out = acc.to(torch.bfloat16)
         if RS:
             out = tensor_model_parallel_all_gather(out, dim=-1)
