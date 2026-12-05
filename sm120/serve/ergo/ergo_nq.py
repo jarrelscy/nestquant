@@ -815,6 +815,19 @@ class NetPredictor:
 
 
 RT = Runtime()
+_DEF = [None]                                       # list: the prefill branch appends its finalize closure, returns None
+_CARVE = [None]                                     # callable(shape, dtype) -> tensor | None: per-call transient buffers
+
+
+def _palloc(shape, dtype, dev, zero=False):
+    """prefill-branch buffer: from the ergo_lmpfw carve (borrowed slots) when set, else the caching allocator"""
+    c = _CARVE[0]
+    t = c(shape, dtype) if c is not None else None
+    if t is None:
+        return torch.zeros(shape, dtype=dtype, device=dev) if zero else torch.empty(shape, dtype=dtype, device=dev)
+    return t.zero_() if zero else t
+
+
 _LMPFW = os.environ.get("ERGO_LMPFW", "0") == "1"
 LMW = [None]                                        # ergo_lmpfw.LMW (windowed layer-major prefill, ERGO_LMPFW=1)
 
@@ -968,19 +981,19 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         from vllm.distributed.communication_op import tensor_model_parallel_reduce_scatter, tensor_model_parallel_all_gather
         tp = get_tensor_model_parallel_world_size(); RS = os.environ.get("ERGO_PF_RS", "1") == "1" and tp > 1
         Hc = H // tp if RS else H; c0 = get_tensor_model_parallel_rank() * Hc if RS else 0
-        nr = torch.zeros(T * TOPK, Hc, dtype=torch.bfloat16, device=dev)
+        nr = _palloc((T * TOPK, Hc), torch.bfloat16, dev, zero=True)
         wf, idf = w.reshape(-1).float(), ids.reshape(-1)
 
         RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per collective (bf16 [RC, H] buffers)
         ASYNC = RS and os.environ.get("ERGO_PF_ASYNC", "1") == "1"
         nbuf = _knob("pf_nbuf", int(os.environ.get("ERGO_PF_NBUF", "2"))) if ASYNC else 1   # route-row RS buffers in flight (knob)
-        bufs = [torch.empty(RC, H, dtype=torch.bfloat16, device=dev) for _ in range(nbuf)]
-        bris = [torch.empty(RC, dtype=torch.long, device=dev) for _ in range(nbuf)]
+        bufs = [_palloc((RC, H), torch.bfloat16, dev) for _ in range(nbuf)]
+        bris = [_palloc((RC,), torch.long, dev) for _ in range(nbuf)]
         cur = [0]; fill = [0]; pend = [None] * nbuf
         if ASYNC:
             from vllm.distributed import get_tp_group
             pg = get_tp_group().device_group
-            outs = [torch.empty(RC, Hc, dtype=torch.bfloat16, device=dev) for _ in range(nbuf)]
+            outs = [_palloc((RC, Hc), torch.bfloat16, dev) for _ in range(nbuf)]
         # ERGO_PF_COMM=norm8: exchange the route rows only in fp8 (all-to-all of column chunks, exact power-of-two scale
         # per row and chunk) to get each route's full-row sum of squares (bias-corrected by the senders' exact fp8
         # rounding error), then accumulate the weighted normed rows of this rank's own (exact, bf16) partials into a
@@ -1002,7 +1015,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         # shared = 0, which the boundary norm turns into an exact + 0
         FOLD = ASYNC and RS and os.environ.get("ERGO_PF_SHARED_FOLD", "1") == "1" and L in _SHN
         if FOLD:
-            sh_cols = torch.empty(T, Hc, dtype=shared.dtype, device=dev)
+            sh_cols = _palloc((T, Hc), shared.dtype, dev)
             sh_work = torch.distributed.reduce_scatter_tensor(
                 sh_cols, shared.contiguous().view(T, tp, Hc).transpose(0, 1).contiguous(), group=pg, async_op=True)
         elif ASYNC and os.environ.get("ERGO_PF_SHARED_ASYNC", "1") == "1":
@@ -1117,44 +1130,49 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             prefill_rows_batched(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
         else:
             prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
-        drain()
-        if h is not None:
-            RT.lmpf.release(h)
-        _tick("pf_tail")
-        res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
-        if N8:
-            if os.environ.get("ERGO_PF_N8_OUT", "fp32") == "fp32":
-                acc = torch.empty(T, Hc, dtype=torch.float32, device=dev)
-                torch.distributed.reduce_scatter_tensor(acc, P8.view(T, tp, Hc).transpose(0, 1).contiguous(), group=pg)
+        def _tail():                                # finalize (deferrable: ergo_lmpfw pipelines it behind the next
+            # sub-chunk's attention + MoE compute)
+            drain()
+            if h is not None:
+                RT.lmpf.release(h)
+            _tick("pf_tail")
+            res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
+            if N8:
+                if os.environ.get("ERGO_PF_N8_OUT", "fp32") == "fp32":
+                    acc = torch.empty(T, Hc, dtype=torch.float32, device=dev)
+                    torch.distributed.reduce_scatter_tensor(acc, P8.view(T, tp, Hc).transpose(0, 1).contiguous(), group=pg)
+                else:
+                    acc = tensor_model_parallel_reduce_scatter(P8.to(torch.bfloat16), dim=-1).float()
             else:
-                acc = tensor_model_parallel_reduce_scatter(P8.to(torch.bfloat16), dim=-1).float()
-            del P8
-        else:
-            acc = torch.zeros(T, Hc, dtype=torch.float32, device=dev); nr3 = nr.view(T, TOPK, Hc); wt = w.float()
-            for k in range(TOPK):
-                acc += nr3[:, k].float() * wt[:, k, None]
-        out = acc.to(torch.bfloat16)
-        if FOLD:
-            sh_work.wait()
-            sc_, eps_ = _SHN[L]
-            sf = sh_cols.float(); ss = sf.square().sum(-1)
-            torch.distributed.all_reduce(ss, group=pg)
-            sn = (sf * torch.rsqrt(ss / H + eps_)[:, None] * sc_[c0:c0 + Hc].float()).to(torch.bfloat16)
-            out = (out.float() + sn.float()).to(torch.bfloat16)
-            out = tensor_model_parallel_all_gather(out, dim=-1)
-            res[0].copy_(out); res[1].zero_()
-        elif RS:
-            out = tensor_model_parallel_all_gather(out, dim=-1)
-        if FOLD:
-            pass
-        elif sh_work is not None:
-            sh_work.wait(); res[0].copy_(out); res[1].copy_(shared)
-        else:
-            res[0].copy_(out); res[1].copy_(tensor_model_parallel_all_reduce(shared))
-        _tick("pf_finalize")
-        if _PROF[0] and L == L0 + NL - 1:
-            log.info("ergo PF prof (cumulative s): %s", {k: round(v, 2) for k, v in sorted(_PT.items())})
-        return res
+                acc = torch.zeros(T, Hc, dtype=torch.float32, device=dev); nr3 = nr.view(T, TOPK, Hc); wt = w.float()
+                for k in range(TOPK):
+                    acc += nr3[:, k].float() * wt[:, k, None]
+            out = acc.to(torch.bfloat16)
+            if FOLD:
+                sh_work.wait()
+                sc_, eps_ = _SHN[L]
+                sf = sh_cols.float(); ss = sf.square().sum(-1)
+                torch.distributed.all_reduce(ss, group=pg)
+                sn = (sf * torch.rsqrt(ss / H + eps_)[:, None] * sc_[c0:c0 + Hc].float()).to(torch.bfloat16)
+                out = (out.float() + sn.float()).to(torch.bfloat16)
+                out = tensor_model_parallel_all_gather(out, dim=-1)
+                res[0].copy_(out); res[1].zero_()
+            elif RS:
+                out = tensor_model_parallel_all_gather(out, dim=-1)
+            if FOLD:
+                pass
+            elif sh_work is not None:
+                sh_work.wait(); res[0].copy_(out); res[1].copy_(shared)
+            else:
+                res[0].copy_(out); res[1].copy_(tensor_model_parallel_all_reduce(shared))
+            _tick("pf_finalize")
+            if _PROF[0] and L == L0 + NL - 1:
+                log.info("ergo PF prof (cumulative s): %s", {k: round(v, 2) for k, v in sorted(_PT.items())})
+            return res
+        if _DEF[0] is not None:
+            _DEF[0].append(_tail)
+            return None
+        return _tail()
     if _SPEC_RS and T >= SPEC_RS_MIN:              # spec-decode verify batches: reduce-scatter finalize (T-only branch)
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tensor_model_parallel_rank
         from vllm.distributed.communication_op import (tensor_model_parallel_reduce_scatter,
