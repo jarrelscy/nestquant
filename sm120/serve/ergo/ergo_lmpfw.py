@@ -247,6 +247,12 @@ class LMW:
             write_json(s.rp, dict(W=s.W, C=RING, mnbt=s.mnbt, borrow=s.Bw, rank=rt.rank, t=time.time()))
             atexit.register(lambda p=s.rp: os.path.exists(p) and os.remove(p))
         EN.LMW[0] = s
+        if os.environ.get("ERGO_TIER_PREFILL", "1") == "1" and hasattr(rt.lmpf, "prefill_tier"):
+            try:                                        # fill the RAM tier now, not during the first prompt
+                rt.lmpf.prefill_tier(rt.nhot, float(os.environ.get("ERGO_TIER_PREFILL_FLOOR_GB", "70")),
+                                     float(os.environ.get("ERGO_TIER_PREFILL_MBPS", "1500")))
+            except Exception:
+                log.exception("Ergo LMPFW rank %d: tier prefill not started", rt.rank)
         log.info("Ergo LMPFW rank %d: on, window %d tokens (mnbt %d, %d B/token, aux layers %s), ring 2 x %d, borrow <= %d "
                  "of %d chunk-0 slots (window borrow %d = %.2f GiB), ready %s", rt.rank, s.W, s.mnbt, s.ptok,
                  list(s.auxi), RING, s.B, n0, s.Bw, s.Bw * EN.SLOT_B / 2**30, s.key and s.rp)
