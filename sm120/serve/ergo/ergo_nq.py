@@ -418,6 +418,7 @@ _WARM = [False]                                     # True while vLLM warms up /
 #     ~half the PCIe bytes of all-reducing [(8+1)T, H] fp32 (T = 9: 2.65 MB per layer).
 _SPEC = os.environ.get("ERGO_SPEC", "0") == "1"
 _BLK_DIV = float(os.environ.get("ERGO_BLK_DIV", "1"))
+_PRED_ASYNC = os.environ.get("ERGO_PRED_ASYNC", "0") == "1"   # predictor net on a side stream, applied a step later
 CNT_MAX = int(os.environ.get("ERGO_CNT_MAX", "64")) if _SPEC else 2 * BMAX
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
 SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
@@ -695,6 +696,9 @@ class Runtime:
                 if "tier_hit" in st:
                     log.info("ergo LMPF RAM tier: hit %d fill %d miss %d", st["tier_hit"], st["tier_fill"], st["tier_miss"])
             return
+        np_ = getattr(s, "_npend", None)
+        if np_ is not None and np_[1].query():     # ERGO_PRED_ASYNC: the net's scores have landed -> hot-set update
+            s._net_done()
         pend = getattr(s, "_pend", None)
         if pend is not None and pend[1].query():   # previous block's counts have landed on the host (no sync)
             s._pend = None; s._end(pend[0].clone())
@@ -714,6 +718,8 @@ class Runtime:
             s._pend = (s._cpin, ev)
 
     def _end(s, cnt, dec=True):
+        if getattr(s, "_npend", None) is not None:  # ERGO_PRED_ASYNC: previous block's scores first (keeps the order;
+            s._npend[1].synchronize(); s._net_done()   # also before net.reset() frees state the side stream may use)
         c = cnt.cpu()
         if dec:
             cn = c.numpy(); applied = np.zeros((NL, NE), bool)
@@ -746,12 +752,33 @@ class Runtime:
         a = 0.5 ** (1.0 / s.hl)
         s.ema = a * s.ema + (1 - a) * c
         use_net = s.net is not None and _knob("pred", "net") == "net"
+        if s.net is not None and _PRED_ASYNC and dec:
+            # ERGO_PRED_ASYNC=1: the net runs on a side stream and its scores land in pinned memory; the hot-set update
+            # happens at a later engine step once its event has completed (no device sync on the decode critical path)
+            dv = s.net.dev; side = s._pside if hasattr(s, "_pside") else torch.cuda.Stream(dv)
+            s._pside = side
+            side.wait_stream(torch.cuda.current_stream(dv))
+            with torch.cuda.stream(side):
+                Sg = s.net.step_dev(c)
+                if not hasattr(s, "_spin"):
+                    s._spin = torch.empty(Sg.shape, dtype=torch.float32).pin_memory()
+                s._spin.copy_(Sg, non_blocking=True); ev = torch.cuda.Event(); ev.record(side)
+            s._npend = (use_net, ev)
+            return
         if s.net is not None:
             Sn = s.net.step(c)                     # always stepped, so its state is current when switched back on
         if use_net:
             S = Sn
         else:
             S = s.ema + 1e-4 * s.pr
+        s._select(S)
+
+    def _net_done(s):
+        use_net, ev = s._npend; s._npend = None
+        S = s._spin.clone() if use_net else s.ema + 1e-4 * s.pr
+        s._select(S)
+
+    def _select(s, S):
         sc = S * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
         s.score = sc                                # slot-borrow victims (ergo_lmpfw): lowest-score residents
         if getattr(s, "topup", False) or int(s.hot.sum(1).min()) < s.nhot:   # after grow(): fill up to nhot by score
@@ -815,7 +842,12 @@ class NetPredictor:
     @torch.no_grad()
     def step(s, cnt):
         """cnt [NL, NE] routing counts of the finished 16-token block -> scores [NL, NE] (cpu)"""
-        c = cnt.to(s.dev).float(); cn = c / 16.0; sal = c / s.mL
+        return s.step_dev(cnt).cpu()
+
+    @torch.no_grad()
+    def step_dev(s, cnt):
+        """as step, scores stay on the device (ERGO_PRED_ASYNC: run on a side stream)"""
+        c = cnt.to(s.dev, non_blocking=True).float(); cn = c / 16.0; sal = c / s.mL
         for i, a in enumerate(s.a):
             s.em[i] = a * s.em[i] + (1 - a) * cn
             s.em[4 + i] = a * s.em[4 + i] + (1 - a) * sal
@@ -823,7 +855,7 @@ class NetPredictor:
         X = torch.stack([torch.log1p(e * 8) for e in s.em] + [cn, torch.log1p(sal), torch.log1p(s.since),
                         torch.full_like(cn, float(np.log1p(s.pos))), s.prior], -1).half()
         s.pos += 1
-        return s.net(X, s.L).float().exp().cpu()
+        return s.net(X, s.L).float().exp()
 
 
 RT = Runtime()
