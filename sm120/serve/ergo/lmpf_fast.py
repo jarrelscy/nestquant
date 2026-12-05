@@ -67,6 +67,87 @@ int64_t h2d_batch(std::vector<int64_t> dst, std::vector<int64_t> src, std::vecto
 """
 
 
+_GDS = []
+_GDS_SRC = r"""
+#include <torch/extension.h>
+#include <thread>
+#include <atomic>
+#include <string>
+#include <cuda_runtime_api.h>
+#include <cufile.h>
+// GPUDirect Storage (cuFile) reads of one loader batch, NVMe -> GPU memory with no host bounce. cuFileRead is
+// synchronous: when gds_batch returns the bytes are in GPU memory (ordering vs. the loader stream is the caller's
+// staging-set events, exactly as for the pinned rows of the pread path).
+static std::string err(CUfileError_t e) { return std::to_string((int)e.err) + "/" + std::to_string((int)e.cu_err); }
+std::string gds_open() { auto e = cuFileDriverOpen(); return e.err == CU_FILE_SUCCESS ? "" : "cuFileDriverOpen " + err(e); }
+// fd must be O_DIRECT; returns handle as int64 (0 on failure, message in msg)
+std::vector<std::string> gds_handle(int64_t fd) {
+    CUfileDescr_t d; memset(&d, 0, sizeof(d));
+    d.handle.fd = (int)fd; d.type = CU_FILE_HANDLE_TYPE_OPAQUE_FD;
+    CUfileHandle_t h;
+    auto e = cuFileHandleRegister(&h, &d);
+    if (e.err != CU_FILE_SUCCESS) return {"", "cuFileHandleRegister " + err(e)};
+    return {std::to_string((int64_t)h), ""};
+}
+std::string gds_bufreg(int64_t ptr, int64_t len) {
+    auto e = cuFileBufRegister((void*)ptr, (size_t)len, 0);
+    return e.err == CU_FILE_SUCCESS ? "" : "cuFileBufRegister " + err(e);
+}
+// jobs: (handle, registered GPU base, offset into it, file offset, bytes); returns #failed jobs.
+// Short reads at EOF are fine (aligned span past EOF; the payload itself is complete).
+int64_t gds_batch(std::vector<int64_t> fh, std::vector<int64_t> base, std::vector<int64_t> boff,
+                  std::vector<int64_t> off, std::vector<int64_t> len, int64_t dev, int64_t nthreads) {
+    py::gil_scoped_release nogil;
+    const int64_t n = (int64_t)fh.size();
+    std::atomic<int64_t> next(0), bad(0);
+    auto work = [&]() {
+        cudaSetDevice((int)dev);
+        for (int64_t j; (j = next.fetch_add(1)) < n;) {
+            int64_t k = 0;
+            while (k < len[j]) {
+                ssize_t r = cuFileRead((CUfileHandle_t)fh[j], (void*)base[j], (size_t)(len[j] - k),
+                                       (off_t)(off[j] + k), (off_t)(boff[j] + k));
+                if (r == 0) break;
+                if (r < 0) { bad.fetch_add(1); break; }
+                k += r;
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int64_t t = 0; t < std::min(nthreads, n); ++t) th.emplace_back(work);
+    for (auto& t : th) t.join();
+    return bad.load();
+}
+// batched async copies with cudaMemcpyDefault (UVA: device staging rows or pinned host tier rows)
+int64_t copy_batch(std::vector<int64_t> dst, std::vector<int64_t> src, std::vector<int64_t> len, int64_t stream) {
+    for (size_t i = 0; i < dst.size(); ++i)
+        if (cudaMemcpyAsync((void*)dst[i], (const void*)src[i], (size_t)len[i], cudaMemcpyDefault,
+                            (cudaStream_t)stream) != cudaSuccess) return (int64_t)i + 1;
+    return 0;
+}
+"""
+
+
+def _gds():
+    """cuFile extension (ERGO_GDS=1). libcufile + cufile.h from ERGO_CUFILE_HOME (default /opt/cufile: include/, lib/).
+    Raises on failure: ERGO_GDS=1 is an explicit request, a silent fallback would hide a misconfigured image."""
+    if not _GDS:
+        from torch.utils.cpp_extension import load_inline
+        h = os.environ.get("ERGO_CUFILE_HOME", "/opt/cufile")
+        os.environ.setdefault("CUFILE_USE_PCIP2PDMA", "1")
+        b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfgds"
+        os.makedirs(b, exist_ok=True)
+        m = load_inline("ergo_lmpf_gds", cpp_sources=[_GDS_SRC],
+                        functions=["gds_open", "gds_handle", "gds_bufreg", "gds_batch", "copy_batch"], build_directory=b,
+                        extra_cflags=["-O2", f"-I{h}/include"],
+                        extra_ldflags=[f"-L{h}/lib", "-lcufile", f"-Wl,-rpath,{h}/lib"], with_cuda=True, verbose=False)
+        e = m.gds_open()
+        if e:
+            raise RuntimeError(f"ERGO_GDS=1: {e} (cufile.json at CUFILE_ENV_PATH_JSON={os.environ.get('CUFILE_ENV_PATH_JSON')})")
+        _GDS.append(m)
+    return _GDS[0]
+
+
 def _io():
     """native batched pread (ERGO_LMPF_NATIVE_IO=1, default); None -> python thread-pool reads"""
     if not _IO:
@@ -211,6 +292,36 @@ def make(EN):
             if si > 0:
                 import sys; sys.setswitchinterval(si)
             s.nio = _io() if s.dio else None
+            # GPUDirect Storage: ring misses are cuFileRead straight into two device staging sets laid out like the
+            # padded pinned rows ([UPS | DNS] per expert, 4 KiB-aligned file spans), then D2D into the batched staging
+            # (same copies/repack as the pinned path, so bit-identical). Tier rows (host RAM) keep the pread path.
+            s.gds = None
+            if os.environ.get("ERGO_GDS", "0") == "1":
+                assert s.dio and s.nio is not None, "ERGO_GDS=1 needs ERGO_LMPF_DIO=1 and the native io extension"
+                s.gds = _gds()
+                GA = 1 << 16                                      # 64 KiB-aligned base (GPU page) for cuFileBufRegister
+                s._gown, s.grow = [], []
+                for _ in range(2):
+                    t = torch.empty(nb * ROW + GA, dtype=torch.uint8, device=rt.dev)
+                    p0 = (t.data_ptr() + GA - 1) // GA * GA
+                    e = s.gds.gds_bufreg(p0, nb * ROW)
+                    assert not e, ("ERGO_GDS=1", e)
+                    s._gown.append(t); s.grow.append([(p0, j * ROW) for j in range(nb)])   # (registered base, row offset)
+                s.gfh = {}
+                s.gthreads = int(os.environ.get("ERGO_GDS_THREADS", "8"))
+                EN.log.info("ergo LMPF GDS (cuFile) ring reads on rank %d: %d x 2 device staging rows (%.1f MiB), %d threads",
+                            rt.rank, nb, 2 * nb * ROW / 2**20, s.gthreads)
+
+        def _gh(s, ly):
+            """cuFile handle of the layer's shard (registered once, on the O_DIRECT fd)"""
+            k = ly.f.path
+            if k not in s.gfh:
+                fd = s._fd(ly)
+                assert fd is not None, ("ERGO_GDS=1: no O_DIRECT on", k)
+                h, e = s.gds.gds_handle(fd)
+                assert not e, ("ERGO_GDS=1", k, e)
+                s.gfh[k] = int(h)
+            return s.gfh[k]
 
         def pick(s, L):
             """top-n non-hot by prior, but tier-resident experts just below the cut (within ERGO_RING_SLACK) replace the
@@ -393,8 +504,13 @@ def make(EN):
                     s.stats["t_evsync"] = s.stats.get("t_evsync", 0.0) + time.time() - tq
                 grp = ex[b0:b0 + nb]
                 srcs, reads = [], []
+                greads = []                              # ERGO_GDS: (device row ptr, e) read by cuFile
                 for j, e in enumerate(grp):
                     row, need = s._src(L, e)
+                    if row is None and s.gds is not None:
+                        gb0, go = s.grow[k][j]
+                        srcs.append(gb0 + go); greads.append((gb0, go, e)); s.stats["tier_miss"] += 1
+                        continue
                     if row is None:
                         row = hb[j]; s.stats["tier_miss"] += 1
                     elif not need:
@@ -402,6 +518,19 @@ def make(EN):
                     srcs.append(row)
                     if need:
                         reads.append((row, e))
+                if greads:
+                    t = time.time()
+                    fh = s._gh(ly)
+                    J = [[], [], [], [], []]
+                    for gb0, go, e in greads:
+                        for (o, nb_), base in zip(ly.p4src[e], (0, UPS)):
+                            a = o - o % AL
+                            J[0].append(fh); J[1].append(gb0); J[2].append(go + base); J[3].append(a)
+                            J[4].append((o + nb_ - a + AL - 1) // AL * AL)
+                    nbad = s.gds.gds_batch(J[0], J[1], J[2], J[3], J[4], torch.cuda.current_device(), s.gthreads)
+                    assert nbad == 0, ("lmpf cuFileRead failed", ly.f.path, nbad)
+                    s.stats["read_s"] += time.time() - t
+                    s.stats["gds_reads"] = s.stats.get("gds_reads", 0) + len(greads)
                 if reads:
                     t = time.time()
                     fd = s._fd(ly) if s.nio is not None else None
@@ -425,13 +554,17 @@ def make(EN):
                         m = len(grp); G_ = s.gbt[k]; D, S_, N_ = [], [], []
                         for j, e in enumerate(grp):
                             row = srcs[j]; g0 = G_[j].data_ptr()
+                            rp = row if isinstance(row, int) else row.data_ptr()     # int = GDS device row
                             if s.dio:
                                 (ou, _), (od, _) = ly.p4src[e]
-                                D += [g0, g0 + RAW_UP]; S_ += [row.data_ptr() + ou % AL, row.data_ptr() + UPS + od % AL]
+                                D += [g0, g0 + RAW_UP]; S_ += [rp + ou % AL, rp + UPS + od % AL]
                                 N_ += [RAW_UP, RAW_DN]
                             else:
-                                D.append(g0); S_.append(row.data_ptr()); N_.append(RAW_B)
-                        rc = s.nio.h2d_batch(D, S_, N_, s.st.cuda_stream)
+                                D.append(g0); S_.append(rp); N_.append(RAW_B)
+                        if s.gds is not None:                # device rows + pinned tier rows: cudaMemcpyDefault
+                            rc = s.gds.copy_batch(D, S_, N_, s.st.cuda_stream)
+                        else:
+                            rc = s.nio.h2d_batch(D, S_, N_, s.st.cuda_stream)
                         assert rc == 0, ("lmpf h2d_batch failed", rc)
                         sl = s.buf[h, b0:b0 + m]
                         sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B].zero_()
@@ -440,6 +573,7 @@ def make(EN):
                         R.repack(G_[:m, RAW_UP:RAW_B], ly.inv["down"], EN.NREC, EN.BITS_DN,
                                  sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B], EN.NREC, 0)
                     else:
+                        assert s.gds is None, "ERGO_GDS=1 needs ERGO_LMPF_BATCH=1"
                         for j, e in enumerate(grp):
                             s._h2d(ly, e, srcs[j], gb[j])
                             EN.Layer.fill_slot(gb[j], s.buf[h, b0 + j], ly.inv)
