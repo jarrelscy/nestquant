@@ -53,6 +53,14 @@ if [ "${DEC_PROD:-1}" = 1 ]; then
   DECD="$DECD -e ERGO_SWAP_CAP=${SWAP_CAP:-6}"
   EXTRA_ENV="$DECD $EXTRA_ENV"
 fi
+# Memory/layout production defaults (SERVE_PROD=1, default): the values every 2026-12-05 measurement booted with
+# (serve/boot.sh): 44 initial hot slots/layer (grown after KV allocation), util 0.965, KV 9.45e9 B/GPU (1M ctx at MNBT 8192,
+# DSpark's draft pool is added below), BF16 embedding table, prefill expert group G 8. SERVE_PROD=0 = old script defaults.
+if [ "${SERVE_PROD:-1}" = 1 ]; then
+  NHOT=${NHOT:-44}; UTIL=${UTIL:-0.965}
+  KVMEM=${KVMEM:-$([ ${MNBT:-8192} -gt 2048 ] && echo 9450000000 || echo 8900000000)}
+  EXTRA_ENV="-e ERGO_EMBED_BF16=1 -e ERGO_PF_G=8 -e ERGO_GROW_RESERVE_GB=${RES:-3} $EXTRA_ENV"
+fi
 # DSpark (Amazon-FMR/Ergo-dspark): SPEC_K=<draft tokens> builds the recipe's speculative config for SM120: FA2 draft
 # attention (FLASH_ATTN; FA2 has no FP8 KV on SM120, so the draft KV stays BF16: kv_cache_dtype auto), probabilistic
 # drafts + block verification (DRAFT_SAMPLE / REJECT override), draft DRAFT (default the BF16 checkpoint; the FP8 one is
