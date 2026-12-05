@@ -728,6 +728,8 @@ class LMW:
                             if getattr(s.EN, "_EVT_ON", False):
                                 s.EN._tick("blk")         # buckets pre_moe (attention..router) and post_moe
                         r_, h_ = layers[L](P.pos, rb[o:o + nk], hb[o:o + nk], nn_)
+                        if prof and getattr(s.EN, "_EVT_ON", False) and L >= 1:
+                            s.EN._tick("blk_end")         # splits post_moe: finalize..block return | copies..next block
                         rb[o:o + nk].copy_(r_); hb[o:o + nk].copy_(h_)
                         del r_, h_
                         if prof:
@@ -741,15 +743,16 @@ class LMW:
             pr = s.st.setdefault("prof", dict(wall=0.0, blocks_gpu=0.0, n=0))
             pr["wall"] += wall; pr["blocks_gpu"] += gpu; pr["n"] += len(evs)
             if getattr(s.EN, "_EVT_ON", False) and s.EN._EVT:   # ERGO_PF_EVT=1: MoE tick buckets (pf_tp4 naming)
-                acc = {}; ev = s.EN._EVT
-                for (n0, e0, _), (n1, e1, _) in zip(ev, ev[1:]):
+                acc = {}; hac = {}; ev = s.EN._EVT
+                for (n0, e0, h0), (n1, e1, h1) in zip(ev, ev[1:]):
                     nm = "pre_moe" if (n0, n1) == ("blk", "start") else "post_moe" if n1 == "blk" else n1
                     if nm != "start":
                         acc[nm] = acc.get(nm, 0.0) + e0.elapsed_time(e1)
+                        hac[nm] = hac.get(nm, 0.0) + (h1 - h0) * 1e3      # host time between the two record() calls
                 nv = sum(1 for n, _, _ in ev if n == "start") or 1
                 s.EN._EVT.clear()
-                log.info("Ergo LMPFW rank %d prof MoE ms per call (%d calls): %s", s.rt.rank, nv,
-                         ", ".join(f"{k} {v / nv:.1f}" for k, v in sorted(acc.items())))
+                log.info("Ergo LMPFW rank %d prof MoE ms per call (%d calls) GPU-event | host: %s", s.rt.rank, nv,
+                         ", ".join(f"{k} {v / nv:.1f} | {hac[k] / nv:.1f}" for k, v in sorted(acc.items())))
             log.info("Ergo LMPFW rank %d prof: window %d tok, wall %.2fs, GPU inside block calls %.2fs (%.1f ms per "
                      "8K-token block call), gaps (host: prep %.2fs cumulative) %.2fs", s.rt.rank, sum(n for _, n in offs),
                      wall, gpu, gpu / max(len(evs), 1) * 1e3 * 8192 / max(offs[0][1], 1), s.st["prep_s"], wall - gpu)
