@@ -15,7 +15,8 @@ def main():
     ap.add_argument("--rank", type=int, default=0); ap.add_argument("--modes", default="orig,buf,dio,tier")
     ap.add_argument("--root", default="/pool/jarrelscy/models/Ergo-NQ-serve"); ap.add_argument("--start", type=float, default=0)
     ap.add_argument("--stripe", default="/nvme{d}/ergonq2")
-    a = ap.parse_args(); dev = torch.device("cuda:0"); Ls = [int(v) for v in a.Ls.split(",")]
+    ap.add_argument("--dev", type=int, default=0, help="device index (all GPUs visible: GDS_TRIM test)")
+    a = ap.parse_args(); dev = torch.device("cuda", a.dev); torch.cuda.set_device(dev); Ls = [int(v) for v in a.Ls.split(",")]
     EN.stack_limit()
     lay = {L: EN.Layer(a.root, L, a.rank, dev) for L in Ls}
     rt = types.SimpleNamespace(rank=a.rank, lay=lay, dev=dev, hot=np.zeros((EN.NL, EN.NE), bool), pr=torch.rand(EN.NL, EN.NE))
