@@ -77,6 +77,11 @@ if [ "${GDS:-0}" = 1 ]; then
   CUFILE_JSON=${CUFILE_JSON:-/data/Jarrel/nq-gds/v119/cufile_p2pdma_ctr.json}
   EXTRA_ENV="-e ERGO_GDS=1 -e CUFILE_USE_PCIP2PDMA=1 -e CUFILE_ENV_PATH_JSON=/opt/cufile.json -e CUFILE_LOGFILE_PATH=/ergobuild/cufile.log -v $CUFILE:/opt/cufile:ro -v $CUFILE_JSON:/opt/cufile.json:ro -v /run/udev:/run/udev:ro $EXTRA_ENV"
 fi
+# Anthropic /v1/messages prefix-cache fix (default on): moves the per-turn "<total_tokens>N tokens left</total_tokens>"
+# line out of the system prompt so multi-turn prefixes match (VLLM_ANTHROPIC_MOVE_VOLATILE_SYSTEM=0 in EXTRA_ENV = off;
+# ANTH=0 = image's stock file)
+ANTH_OV=""
+[ "${ANTH:-1}" = 1 ] && ANTH_OV="-v $HERE/overlays/anthropic/serving.py:/usr/local/lib/python3.14/dist-packages/vllm/entrypoints/anthropic/serving.py:ro"
 docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g $DOCKER_OPTS \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -e VLLM_API_KEY="$KEY" \
@@ -87,7 +92,7 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   -e ERGO_LMPF=${LMPF:-1} -e ERGO_LMPF_MIN=${LMPF_MIN:-2048} -e NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL:-SYS} \
   $EXTRA_ENV \
   -v "$NQ":/nq:ro -v "$BUILD":/ergobuild -v "$ART":/nqart:ro $MOUNTS \
-  -v "$OV/model.py":$PK/model.py:ro \
+  -v "$OV/model.py":$PK/model.py:ro $ANTH_OV \
   $IMG /nqart/model --served-model-name ergo-nq local \
   --tensor-parallel-size 4 --port ${PORT:-8001} --host 0.0.0.0 \
   --max-model-len ${MAXLEN:-1048576} --gpu-memory-utilization ${UTIL:-0.97} \
