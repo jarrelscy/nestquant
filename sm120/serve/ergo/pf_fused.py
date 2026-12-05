@@ -313,6 +313,26 @@ def q8_rows(x2d, out=None, sc=None):
     return out, sc
 
 
+@triton.jit
+def _wfin(NR, W, SH, RS, SC, OUT, Hc: tl.constexpr, TOPK: tl.constexpr, BN: tl.constexpr):
+    """window-MoE finalize of one token row block: bf16( bf16(sum_k nr_k w_k) + bf16(sh * rstd * sc) )"""
+    r = tl.program_id(0).to(tl.int64); c = tl.program_id(1) * BN + tl.arange(0, BN)
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        acc = acc + tl.load(NR + (r * TOPK + k) * Hc + c).to(tl.float32) * tl.load(W + r * TOPK + k)
+    out = acc.to(tl.bfloat16).to(tl.float32)
+    sn = (tl.load(SH + r * Hc + c).to(tl.float32) * tl.load(RS + r)) * tl.load(SC + c)
+    tl.store(OUT + r * Hc + c, (out + sn.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16))
+
+
+def wfin(nr3, w, sh, rstd, sc, out):
+    """nr3 [n, TOPK, Hc] bf16, w [n, TOPK] f32, sh [n, Hc] bf16, rstd [n] f32, sc [Hc] f32 -> out [n, Hc] bf16"""
+    n, K, Hc = nr3.shape
+    BN = 1024 if Hc % 1024 == 0 else Hc
+    _wfin[(n, Hc // BN)](nr3, w, sh, rstd, sc, out, Hc=Hc, TOPK=K, BN=BN, num_warps=4)
+    return out
+
+
 _GEMM = ["triton"]                               # expert GEMM backend of the current call (ERGO_PFF_GEMM / knob pff_gemm)
 
 
