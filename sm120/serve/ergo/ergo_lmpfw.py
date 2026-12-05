@@ -251,10 +251,12 @@ class LMW:
     # ---------- slot borrow ----------
     def _drain_streamer(s):
         rt = s.rt; X = rt.X; t = time.time()
-        while not X.idle():
+        while not X.idle():                             # RT.held stops the streamer after its current batch
             if time.time() - t > PAUSE_S:
                 return False
-            time.sleep(0.002)
+            for ly in rt.lay.values():                  # demotes / waits need the layers' mailboxes applied, which
+                ly.MB.apply()                           # otherwise only a forward does (idle server: never)
+            _sync(rt.dev); time.sleep(0.002)
         for ly in rt.lay.values():
             ly.MB.apply()
         _sync(rt.dev)
@@ -380,13 +382,17 @@ class LMW:
         P.free += list(range(info["a"], info["a"] + info["n"]))
         s.bwi = None; s.bwrid = None; s.n["returns"] += 1
         rt.held = False
+        s.resync_due = True                            # refill at the next non-LMPF step (a following prefill borrows
+        log.info("Ergo LMPFW rank %d: borrow returned (%d slots)", rt.rank, info["n"])   # without a wasted refill)
+        s.publish()
+
+    def resync(s):
+        s.resync_due = False
         ups, downs = s.resync_lists()
         if ups or downs:
-            rt.X.submit(ups, downs)
+            s.rt.X.submit(ups, downs)
         s.refill = dict(t=time.time(), ups=len(ups), downs=len(downs))
-        log.info("Ergo LMPFW rank %d: borrow returned (%d slots), refill %d ups / %d downs queued", rt.rank, info["n"],
-                 len(ups), len(downs))
-        s.publish()
+        log.info("Ergo LMPFW rank %d: hot-set refill %d ups / %d downs queued", s.rt.rank, len(ups), len(downs))
 
     def resync_lists(s):
         rt, EN = s.rt, s.EN; ups, downs = [], []
@@ -463,6 +469,8 @@ class LMW:
         if s.bwi is not None and (info is None or info.get("rid") != s.bwrid):
             s.give_back()
         if info is None or s.dead:
+            if getattr(s, "resync_due", False) and info is None and not k.get("dummy_run", False):
+                s.resync()
             return orig(so, *a, **k)
         t0 = time.perf_counter(); n = so.total_num_scheduled_tokens
         offs = split(n, s.mnbt); K = len(offs)

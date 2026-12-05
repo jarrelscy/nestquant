@@ -549,6 +549,8 @@ class Streamer:
         ups = [(L, e) for L, e in ups if e not in rt.lay[L].slot]
         nb = len(s.hb)
         for b0 in range(0, len(ups), nb):
+            if getattr(rt, "held", False):              # slot borrow (ergo_lmpfw) waiting: stop; resynced on return
+                break
             grp = ups[b0:b0 + nb]
             for k in range(len(grp)):
                 if s.ev[k] is not None:

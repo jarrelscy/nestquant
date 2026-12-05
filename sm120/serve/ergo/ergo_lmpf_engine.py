@@ -121,8 +121,12 @@ class State:
         if w<=s.mnbt:return
         w=s.kv_cap(sched,r,w)
         if w<=s.mnbt:return
-        s.saved=(sched.max_num_scheduled_tokens,sched.max_num_running_reqs)
+        # this vLLM also caps a step by input_budget = scheduler_config.max_num_batched_tokens - draft slots
+        sc=sched.scheduler_config;spec=sched.vllm_config.speculative_config
+        ds=int(getattr(spec,'max_num_new_slots_for_drafting',0) or 0) if spec is not None else 0
+        s.saved=(sched.max_num_scheduled_tokens,sched.max_num_running_reqs,sc.max_num_batched_tokens)
         sched.max_num_scheduled_tokens=w;sched.max_num_running_reqs=max(1,len(sched.running));s.n['grants']+=1
+        sc.max_num_batched_tokens=max(sc.max_num_batched_tokens,w+ds)
     def kv_cap(s,sched,r,w):
         """largest w' <= w (steps of mnbt) whose KV slots fit the free blocks of every pool: sliding-window layers (Ergo
         SWA 512) and the DSpark draft's SWA layers hold KV for every token of the step, so a window needs w tokens of
@@ -157,7 +161,8 @@ class State:
                     d=getattr(m,'req_to_blocks',None)
                     if d is not None:d.pop(probe,None)
     def restore(s,sched):
-        if s.saved is not None:sched.max_num_scheduled_tokens,sched.max_num_running_reqs=s.saved;s.saved=None
+        if s.saved is not None:
+            sched.max_num_scheduled_tokens,sched.max_num_running_reqs,sched.scheduler_config.max_num_batched_tokens=s.saved;s.saved=None
     def post(s,sched,out):
         out.ergo_lmpfw=None
         nst=out.num_scheduled_tokens

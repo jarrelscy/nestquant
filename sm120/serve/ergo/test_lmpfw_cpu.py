@@ -115,6 +115,8 @@ def test_borrow():
     lm.give_back()
     check_consistent(rt, EN)
     assert len(rt.pool.free) == free0 + len(vic)
+    assert not rt.X.subs and lm.resync_due                     # refill deferred to the next non-LMPF step
+    lm.resync()
     ups, downs = rt.X.subs[-1]
     assert set(ups) == vic and not downs                       # refill = exactly the victims, layer order
     assert [u[0] for u in ups] == sorted(u[0] for u in ups)
