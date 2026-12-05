@@ -7,7 +7,7 @@
 #             jarrelscy/Ergo-NestQuant-1.5-4bit, or a tree whose tp*.safetensors are symlinks onto several NVMe drives
 #      MOUNTS extra "-v src:dst" mounts so symlink targets resolve (default: /nvme1,3,4,5 + /pool/jarrelscy/models if present)
 #      NHOT (level-4 slots per layer), MAXLEN, UTIL, KVMEM (bytes), MNBT (prefill chunk = layer-major window), SEQS,
-#      LMPF (1/0), LMPF_MIN, HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ..."),
+#      LMPF (1/0), LMPF_MIN, LMPFW (1: windowed layer-major prefill), HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ..."),
 #      SPEC (speculative-config JSON; adds --draft-kv-pool) or SPEC_K (DSpark draft tokens; DRAFT, DRAFT_SAMPLE, REJECT,
 #      DRAFT_POOL_FRAC), CG (compilation-config JSON)
 set -e
@@ -51,6 +51,9 @@ CGDEF='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}
 if [ -n "$SPEC_K" ] && [ -z "$SPEC" ]; then
   DRAFT=${DRAFT:-/pool/jarrelscy/models/Ergo-dspark}
   SPEC="{\"method\":\"dspark\",\"model\":\"$DRAFT\",\"num_speculative_tokens\":$SPEC_K,\"attention_backend\":\"FLASH_ATTN\",\"kv_cache_dtype\":\"auto\",\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\",\"rejection_sample_method\":\"${REJECT:-block}\"}"
+  # predictor block = ~16 accepted tokens per stream: a verify step carries k+1 rows, ~2.8 of them accepted at k=7
+  BLKDIV=${BLKDIV:-$(awk -v k=$SPEC_K 'BEGIN{d=(k+1)/3; if(d<1)d=1; printf "%.2f", d}')}
+  EXTRA_ENV="-e ERGO_BLK_DIV=$BLKDIV $EXTRA_ENV"
 fi
 if [ -n "$SPEC" ]; then
   EXTRA_ENV="-e ERGO_SPEC=1 $EXTRA_ENV"
@@ -63,6 +66,8 @@ if [ -n "$SPEC" ]; then
   echo "DSpark: $SPEC | draft pool ~$((POOLB / 2**20)) MiB/GPU (KVMEM ${KVMEM:-unset}) | CG $CGDEF"
 fi
 [ -n "$KVMEM" ] && KV+=( --kv-cache-memory "$KVMEM" )
+# windowed layer-major prefill (ergo_lmpf_engine.py via site/sitecustomize.py + ergo_lmpfw.py): LMPFW=1
+[ "${LMPFW:-0}" = 1 ] && EXTRA_ENV="-e ERGO_LMPFW=1 -e PYTHONPATH=/nq/sm120/serve/ergo/site $EXTRA_ENV"
 docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g $DOCKER_OPTS \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -e VLLM_API_KEY="$KEY" \
