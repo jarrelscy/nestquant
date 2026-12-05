@@ -48,7 +48,11 @@ MARGIN = int(os.environ.get("ERGO_LMPFW_MARGIN", "8"))
 PAUSE_S = float(os.environ.get("ERGO_LMPFW_PAUSE_S", "30"))
 WIN_MAX = int(os.environ.get("ERGO_LMPFW_WINDOW", "65536"))
 OFF = "/dev/shm/ergo_lmpfw_off"
-PROF = "/dev/shm/ergo_lmpfw_prof"                                 # exists: per-block CUDA-event timing of exec windows
+PROF = "/dev/shm/ergo_lmpfw_prof"
+PIPE = "/dev/shm/ergo_lmpfw_pipe"           # exists: pipelined exec (sub-chunk i's MoE finalize behind i+1's compute);
+                                            # toggle only while idle (changes the collective order)
+PIPE_RES = os.environ.get("ERGO_LMPFW_PIPE_RES", "0") == "1"   # boot: reserve the 2 carve sets in window borrows
+CARVE_NBUF = int(os.environ.get("ERGO_LMPFW_CARVE_NBUF", "3"))  # pf_nbuf the carve is sized for (more -> allocator)                                 # exists: per-block CUDA-event timing of exec windows
 GROUP_FILTER = os.environ.get("ERGO_LMPFW_GROUPS", "1") == "1"   # per-layer attention metadata only (0 = all groups)
 MIN_TOK = int(os.environ.get("ERGO_LMPFW_MIN_TOK", os.environ.get("ERGO_LMPF_MIN", "2048")))   # prefill chunks hooked
 
@@ -67,20 +71,28 @@ def per_tok(H, naux, esz=2):
     return H * esz + H * 4 + naux * H * esz
 
 
-def size_window(B, ring, slot_b, ptok, mnbt, wmax=WIN_MAX):
+def carve_bytes(mnbt, H, tp=4, nbuf=4, rc=8192, al=256):
+    """one pipelined sub-chunk's prefill-branch buffers held from its MoE launch until its deferred finalize: nr
+    [mnbt*8, H/tp] bf16, nbuf x (route-row bf16 [rc, H] + RS out [rc, H/tp] + row ids [rc] i64), shared cols [mnbt, H/tp]"""
+    Hc = H // tp
+    parts = [mnbt * 8 * Hc * 2] + [rc * H * 2, rc * Hc * 2, rc * 8] * nbuf + [mnbt * Hc * 2]
+    return sum(-(-b // al) * al for b in parts)
+
+
+def size_window(B, ring, slot_b, ptok, mnbt, wmax=WIN_MAX, extra=0):
     """(W, slots) of the largest window (multiple of mnbt, <= wmax) whose state fits in B - 2 ring slots; W = 0 when not
     even 2 sub-chunks fit (then only single-chunk 'op' steps, ring only)"""
-    room = (B - 2 * ring) * slot_b - 4 * 256 * (3 + 8)          # alignment slack of the views
+    room = (B - 2 * ring) * slot_b - 4 * 256 * (3 + 8) - extra  # alignment slack of the views, pipeline carve
     W = 0 if room <= 0 else min(wmax, room // ptok // mnbt * mnbt)
     if W < 2 * mnbt:
         W = 0
-    return W, need_slots(ring, W, ptok, slot_b)
+    return W, need_slots(ring, W, ptok, slot_b, extra)
 
 
-def need_slots(ring, ntok, ptok, slot_b):
+def need_slots(ring, ntok, ptok, slot_b, extra=0):
     n = 2 * ring
     if ntok:
-        n += -(-(ntok * ptok + 4 * 256 * (3 + 8)) // slot_b)
+        n += -(-(ntok * ptok + 4 * 256 * (3 + 8) + extra) // slot_b)
     return n
 
 
@@ -153,7 +165,7 @@ class LMW:
         s.rt, s.EN = rt, EN
         s.dead = False; s.W = 0; s.C = RING; s.R = None; s.key = None; s.sp = None
         s.active = False; s.curL = None; s.cur = None; s.wrap = False
-        s.bwi = None; s.bwrid = None; s.ret_pending = False; s.saved = None
+        s.bwi = None; s.bwrid = None; s.ret_pending = False; s.saved = None; s.carve = None; s.carve_b = 0
         s.hb = s.rb = None; s.aux = []
         s.n = dict(op=0, exec=0, plain=0, fallback=0, visits=0, hook_err=0, borrows=0, returns=0, cant=0, below=0,
                    unhooked=0)
@@ -205,7 +217,8 @@ class LMW:
         s.B = int(BORROW_MAX * n0)
         if 2 * RING > s.B:
             return s._off(f"slot pool chunk 0 ({n0}) too small for a 2 x {RING} ring")
-        s.W, s.Bw = size_window(s.B, RING, EN.SLOT_B, s.ptok, s.mnbt)
+        s.carve_b = carve_bytes(s.mnbt, s.H, nbuf=CARVE_NBUF) if PIPE_RES else 0   # 2 sets (sub-chunks k % 2) reserved in every window borrow
+        s.W, s.Bw = size_window(s.B, RING, EN.SLOT_B, s.ptok, s.mnbt, extra=2 * s.carve_b)
         s.acc = torch.zeros((), dtype=torch.int64, device=rt.dev)
         orig_ex, orig_st = R.execute_model, R.sample_tokens
         lm = s
@@ -272,7 +285,7 @@ class LMW:
     def ensure(s, ntok, rid):
         """collective: hold a borrow of >= need(ntok) slots for request rid (ring rebased onto it). False on every rank
         when any rank cannot."""
-        EN = s.EN; n = need_slots(RING, ntok, s.ptok, EN.SLOT_B)
+        EN = s.EN; n = need_slots(RING, ntok, s.ptok, EN.SLOT_B, 2 * s.carve_b if ntok else 0)
         redo = s.bwi is None or s.bwi["n"] < n
         v = s._ar(np.array([0, int(redo), n]))
         if not v[1]:
@@ -361,6 +374,7 @@ class LMW:
         s.hb = take(ntok * H * 2, s.dtype, (ntok, H))
         s.rb = take(ntok * H * 4, torch.float32, (ntok, H))
         s.aux = [take(ntok * H * 2, s.dtype, (ntok, H)) for _ in s.auxi]
+        s.carve = [take(s.carve_b, torch.uint8, (s.carve_b,)) for _ in range(2)] if s.carve_b else None
         assert off[0] <= fl.numel(), (off[0], fl.numel())
 
     def _drain_loader(s):
@@ -382,7 +396,7 @@ class LMW:
         if s.saved is not None:
             lm.buf, lm.n = s.saved; s.saved = None
         lm.__dict__.pop("pick", None)
-        s.hb = s.rb = None; s.aux = []; s.flat = None
+        s.hb = s.rb = None; s.aux = []; s.flat = None; s.carve = None
         P.free += list(range(info["a"], info["a"] + info["n"]))
         s.bwi = None; s.bwrid = None; s.n["returns"] += 1
         rt.held = False
@@ -648,8 +662,13 @@ class LMW:
         if prof:
             torch.cuda.synchronize()
         try:
+            pipe = os.path.exists(PIPE) and s.carve is not None
+            s.last["pipe"] = pipe
             for L in range(nl):
                 nn_ = layers[L + 1].attention_norm if L + 1 < nl else inner.norm
+                if pipe and L >= 1 and hasattr(layers[L].feed_forward, "gate_kernel"):
+                    s.pipe_layer(L, so, rid, idx, c0, offs, nn_)
+                    continue
                 ai = s.auxi.get(L)
                 gL = s.layer_groups(L)
                 for k, (o, nk) in enumerate(offs):
@@ -680,6 +699,75 @@ class LMW:
             P = s.prep(so, rid, idx, c0 + o, nk)
             s.sample_sub(P, hb[o:o + nk], [a[o:o + nk] for a in aux] if aux else None, k == K - 1, so)
         return None
+
+    def carver(s, i):
+        """bump allocator over carve set i (None when it does not fit: caller falls back to the allocator)"""
+        reg = s.carve[i]; off = [0]
+
+        def take(shape, dtype):
+            n = 1
+            for d in shape:
+                n *= int(d)
+            nb = n * torch.empty(0, dtype=dtype).element_size()
+            o = off[0]
+            if o + nb > reg.numel():
+                s.n["carve_miss"] = s.n.get("carve_miss", 0) + 1
+                return None
+            off[0] = -(-(o + nb) // 256) * 256
+            return reg[o:o + nb].view(dtype).view(*shape)
+        return take
+
+    def pipe_layer(s, L, so, rid, idx, c0, offs, nn_):
+        """one MoE layer of a window, pipelined: A_k = attention + residual_norm + shared expert + MoE compute (route
+        rows reduce-scattered, finalize deferred), B_k = deferred finalize + post-FFN residual_norm, in the order
+        A0 A1 B0 A2 B1 ... B_{K-1}: sub-chunk k's comm tail runs under k+1's compute. Same kernels and the same
+        per-rank collective order on every rank (rank-identical, deterministic) as the plain block call."""
+        EN = s.EN; blk = s.layers[L]; ff = blk.feed_forward; hb, rb, aux = s.hb, s.rb, s.aux
+        M = sys.modules[type(blk).__module__]; rn = M.residual_norm
+        mkar = getattr(M, "_ERGO_MK_AR", False); ai = s.auxi.get(L); gL = s.layer_groups(L)
+        st = {}
+
+        def A(k):
+            o, nk = offs[k]
+            P = s.prep(so, rid, idx, c0 + o, nk, groups=gL)
+            with s.fctx(P, nk):
+                if ai is not None:
+                    aux[ai][o:o + nk].copy_(rb[o:o + nk])
+                att = blk.attention(P.pos, hb[o:o + nk])
+                args = (blk.post_attention_norm.weight, blk.post_attention_residual.branch_coefficient,
+                        blk.post_attention_residual.residual_coefficient, blk.ffn_norm.weight)
+                if mkar:
+                    r1, fin = torch.ops.vllm.ergo_mk_arrn(att, rb[o:o + nk], *args, float(blk.post_attention_norm.eps))
+                else:
+                    r1, fin = rn(att, rb[o:o + nk], *args, blk.post_attention_norm.eps)
+                rb[o:o + nk].copy_(r1); del r1, att
+                shared = ff._shared_expert(fin)
+                EN._DEF[0] = []; EN._CARVE[0] = s.carver(k % 2) if s.carve is not None else None
+                try:
+                    ret = EN.moe(ff.layer_id, fin, ff.gate_kernel, ff.router_bias,
+                                 ff.experts.routed_experts.expert_output_norm_scale, shared, ff.top_k,
+                                 float(ff.routed_scaling_factor), float(ff.eps))
+                    tail = EN._DEF[0][0] if EN._DEF[0] else None
+                finally:
+                    EN._DEF[0] = None; EN._CARVE[0] = None
+            st[k] = (ret, tail)
+
+        def B(k):
+            o, nk = offs[k]
+            ret, tail = st.pop(k)
+            res = tail() if tail is not None else ret
+            sh = res[1]
+            r_, h_ = rn(res[0].to(s.dtype), rb[o:o + nk], blk.post_ffn_norm.weight, blk.post_ffn_residual.branch_coefficient,
+                        blk.post_ffn_residual.residual_coefficient, nn_.weight, blk.post_ffn_norm.eps,
+                        shared=sh, shared_scale=ff.shared_expert_output_norm.scale)
+            rb[o:o + nk].copy_(r_); hb[o:o + nk].copy_(h_)
+        pend = []
+        for k in range(len(offs)):
+            A(k); pend.append(k)
+            if len(pend) > 1:
+                B(pend.pop(0))
+        while pend:
+            B(pend.pop(0))
 
     # ---------- stats ----------
     def publish(s):
