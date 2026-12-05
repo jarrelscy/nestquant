@@ -663,13 +663,18 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     T = x.shape[0]; ly = RT.lay[L]; dev = x.device
     logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
     w, ids = ergo_route(logits, router_bias, top_k, scale)
-    ids = ids.long().clamp_(0, NE - 1)                  # warmup / capture dummy inputs (NaN logits) give junk ids
+    ids = ids.long()
+    # warmup / graph-capture dummy inputs (NaN logits) can give out-of-range or repeated ids; the decode kernel assumes
+    # 8 distinct experts per token (<= BMAX tokens per expert run), so such rows get experts 0..7 (graph-safe, no sync)
+    si = ids.sort(1).values
+    bad = ((ids < 0) | (ids >= NE)).any(1) | (si[:, 1:] == si[:, :-1]).any(1)
+    ids = torch.where(bad[:, None], torch.arange(TOPK, device=dev)[None], ids)
     ly.MB.apply()
     if T <= 2 * BMAX:
         RT.cnt[L - L0].index_add_(0, ids.reshape(-1), torch.ones(ids.numel(), device=dev))
     elif not torch.cuda.is_current_stream_capturing():
         tail = ids[-min(T, 256):].reshape(-1)       # prompt tail = the seed block of the decode predictor
-        RT.cnt[L - L0].zero_(); RT.cnt[L - L0].index_add_(0, tail, torch.full((tail.numel(),), BLOCK / min(T, 256), device=dev))
+        c = RT.cnt[L - L0]; c.zero_(); c.index_add_(0, tail, torch.ones(tail.numel(), device=dev)); c.mul_(BLOCK / min(T, 256))
     if T <= BMAX:
         buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev)
         decode(ly.table, RT.W, x.half(), ids, out=buf[:TOPK * T])
@@ -680,7 +685,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             RT.pfx["Wa"] = torch.empty(G, I, H, dtype=torch.float16, device=dev)
             RT.pfx["Wd"] = torch.empty(G, H, I, dtype=torch.float16, device=dev)
         lv = ly.table[:, 0].cpu().numpy()
-        acc = torch.zeros(T, H, dtype=torch.float32, device=dev)
+        # per-route normed rows (bf16, = the reference's rounding) written once each, then summed over k in a fixed
+        # order: deterministic, so every rank gets bit-identical outputs (an atomic index_add differs per rank in the
+        # last bits -> different routing downstream -> TP partial sums of different experts = garbage)
+        nr = torch.zeros(T * TOPK, H, dtype=torch.bfloat16, device=dev)
         wf, idf = w.reshape(-1).float(), ids.reshape(-1)
 
         RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per all-reduce (bf16 [RC, H] buffer)
@@ -693,7 +701,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                 return
             y = tensor_model_parallel_all_reduce(buf[:n]).float(); ri = bri[:n]
             nrm = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[idf[ri]]).to(torch.bfloat16)
-            acc.index_add_(0, ri // TOPK, nrm.float() * wf[ri, None])
+            nr[ri] = nrm
             fill[0] = 0
 
         def sink(ri, y):
@@ -712,6 +720,9 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         if h is not None:
             RT.lmpf.release(h)
         res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
+        acc = torch.zeros(T, H, dtype=torch.float32, device=dev); nr3 = nr.view(T, TOPK, H); wt = w.float()
+        for k in range(TOPK):
+            acc += nr3[:, k].float() * wt[:, k, None]
         res[0].copy_(acc.to(torch.bfloat16)); res[1].copy_(tensor_model_parallel_all_reduce(shared))
         return res
     buf = tensor_model_parallel_all_reduce(buf)
@@ -800,7 +811,7 @@ class LMPF:
 def lmpf_table(L, ly, ids, lv):
     """layer-major prefill hook: (table, levels, ring half or None)"""
     lm = RT.lmpf
-    if lm is None or ids.shape[0] < RT.lmpf_min:
+    if lm is None or ids.shape[0] < RT.lmpf_min or _WARM[0]:   # no async ring loads while vLLM warms up / captures
         return ly.table, lv, None
     return lm.table(L, ly, ids, lv)
 
@@ -833,6 +844,14 @@ def hook_worker():
         _WARM[0] = True
         while RT.X is not None and not RT.X.idle():
             time.sleep(0.01)
+        if RT.lmpf is not None:                     # an in-flight ring prefetch would run CUDA work during capture
+            for f in RT.lmpf.fut:
+                if f is not None:
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
+            torch.cuda.synchronize()
         try:
             return wu0(self, *a, **k)
         finally:
