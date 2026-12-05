@@ -256,6 +256,11 @@ def make(EN):
             nb = len(s.hb)
             s.dio = os.environ.get("ERGO_LMPF_DIO", "1") == "1"
             s.fds = {}
+            s.stripe = os.environ.get("ERGO_STRIPE", "")          # e.g. /nvme{d}/ergonq2 (speed-proportional stripes)
+            s.sidx, s.sw = {}, None
+            if s.stripe:
+                assert s.dio, "ERGO_STRIPE needs ERGO_LMPF_DIO=1"
+                EN.log.info("ergo LMPF ring reads from stripes %s on rank %d", s.stripe, rt.rank)
             if s.dio:
                 s._own = [_pinned_rows(nb, ROW) for _ in range(2)]
                 s.hbs = [o[1] for o in s._own]
@@ -313,10 +318,12 @@ def make(EN):
                             rt.rank, nb, 2 * nb * ROW / 2**20, s.gthreads)
 
         def _gh(s, ly):
-            """cuFile handle of the layer's shard (registered once, on the O_DIRECT fd)"""
-            k = ly.f.path
+            return s._ghp(ly.f.path)
+
+        def _ghp(s, k):
+            """cuFile handle of a shard / stripe file (registered once, on the O_DIRECT fd)"""
             if k not in s.gfh:
-                fd = s._fd(ly)
+                fd = s._fdp(k)
                 assert fd is not None, ("ERGO_GDS=1: no O_DIRECT on", k)
                 h, e = s.gds.gds_handle(fd)
                 assert not e, ("ERGO_GDS=1", k, e)
@@ -357,7 +364,9 @@ def make(EN):
             return super().table(L, ly, ids, lv)
 
         def _fd(s, ly):
-            k = ly.f.path
+            return s._fdp(ly.f.path)
+
+        def _fdp(s, k):
             if k not in s.fds:
                 try:
                     s.fds[k] = os.open(os.path.realpath(k), os.O_RDONLY | os.O_DIRECT)
@@ -365,10 +374,41 @@ def make(EN):
                     s.fds[k] = None
             return s.fds[k]
 
+        def _spans(s, ly, L, e):
+            """O_DIRECT reads of expert e's residual into a padded row: [(file path, aligned offset, bytes, row base)].
+            ERGO_STRIPE: one ROW record from the expert's stripe drive (stripe_nvme.py; same in-row layout)."""
+            if s.stripe:
+                ix = s._sidx(L)
+                d, slot = ix["map"][str(e)]
+                return [(s.stripe.format(d=d) + f"/layers/L{L}/tp{s.rt.rank}.stripe", slot * ROW, ROW, 0)]
+            out = []
+            for (o, nb_), base in zip(ly.p4src[e], (0, UPS)):
+                a = o - o % AL
+                out.append((ly.f.path, a, (o + nb_ - a + AL - 1) // AL * AL, base))
+            return out
+
+        def _sidx(s, L):
+            ix = s.sidx.get(L)
+            if ix is None:
+                import json
+                d0 = sorted(int(k) for k in s.sw)[0] if s.sw else 5
+                ix = json.load(open(s.stripe.format(d=d0) + f"/layers/L{L}/tp{s.rt.rank}.idx.json"))
+                assert ix["row"] == ROW and ix["ups"] == UPS, ("ERGO_STRIPE row geometry", L, ix["row"], ROW)
+                s.sidx[L] = ix; s.sw = ix["w"]
+            return ix
+
         def _read(s, ly, e, row):
             """residual of expert e into pinned row (padded layout if dio)"""
             if not s.dio:
                 ly.read_raw(e, row.numpy()); return
+            if s.stripe:
+                mv = memoryview(row.numpy())
+                for k_, a, m_, base in s._spans(ly, ly.L, e):
+                    fd_, k = s._fdp(k_), 0
+                    while k < m_:
+                        r = os.preadv(fd_, [mv[base + k:base + m_]], a + k)
+                        assert r > 0, (k_, e, a + k); k += r
+                return
             fd = s._fd(ly)
             mv = memoryview(row.numpy())
             for (o, n), base in zip(ly.p4src[e], (0, UPS)):
@@ -460,10 +500,9 @@ def make(EN):
                             continue
                         J = [[], [], [], []]
                         for L, e, idx in jobs:
-                            ly = s.rt.lay[L]; fd = s._fd(ly); row = s.tier[idx]
-                            for (o, nb_), base in zip(ly.p4src[e], (0, UPS)):
-                                a = o - o % AL
-                                J[0].append(fd); J[1].append(a); J[2].append((o + nb_ - a + AL - 1) // AL * AL)
+                            ly = s.rt.lay[L]; row = s.tier[idx]
+                            for k_, a, m_, base in s._spans(ly, L, e):
+                                J[0].append(s._fdp(k_)); J[1].append(a); J[2].append(m_)
                                 J[3].append(row.data_ptr() + base)
                         if s.nio is not None and all(f is not None for f in J[0]):
                             bad = s.nio.pread_batch(J[0], J[1], J[2], J[3], len(jobs))
@@ -520,13 +559,11 @@ def make(EN):
                         reads.append((row, e))
                 if greads:
                     t = time.time()
-                    fh = s._gh(ly)
                     J = [[], [], [], [], []]
                     for gb0, go, e in greads:
-                        for (o, nb_), base in zip(ly.p4src[e], (0, UPS)):
-                            a = o - o % AL
-                            J[0].append(fh); J[1].append(gb0); J[2].append(go + base); J[3].append(a)
-                            J[4].append((o + nb_ - a + AL - 1) // AL * AL)
+                        for k_, a, m_, base in s._spans(ly, L, e):
+                            J[0].append(s._ghp(k_)); J[1].append(gb0); J[2].append(go + base); J[3].append(a)
+                            J[4].append(m_)
                     nbad = s.gds.gds_batch(J[0], J[1], J[2], J[3], J[4], torch.cuda.current_device(), s.gthreads)
                     assert nbad == 0, ("lmpf cuFileRead failed", ly.f.path, nbad)
                     s.stats["read_s"] += time.time() - t
@@ -537,9 +574,8 @@ def make(EN):
                     if fd is not None:
                         J = [[], [], [], []]
                         for row, e in reads:
-                            for (o, nb_), base in zip(ly.p4src[e], (0, UPS)):
-                                a = o - o % AL
-                                J[0].append(fd); J[1].append(a); J[2].append((o + nb_ - a + AL - 1) // AL * AL)
+                            for k_, a, m_, base in s._spans(ly, L, e):
+                                J[0].append(s._fdp(k_)); J[1].append(a); J[2].append(m_)
                                 J[3].append(row.data_ptr() + base)
                         nbad = s.nio.pread_batch(J[0], J[1], J[2], J[3], len(s.hb))
                         assert nbad == 0, ("lmpf native pread failed", ly.f.path, nbad)
