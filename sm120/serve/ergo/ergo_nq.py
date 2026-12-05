@@ -737,6 +737,7 @@ class Runtime:
         else:
             S = s.ema + 1e-4 * s.pr
         sc = S * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
+        s.score = sc                                # slot-borrow victims (ergo_lmpfw): lowest-score residents
         if getattr(s, "topup", False) or int(s.hot.sum(1).min()) < s.nhot:   # after grow(): fill up to nhot by score
             s.topup = False
             hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
@@ -752,7 +753,7 @@ class Runtime:
         ups = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(hot & ~s.hot))]
         downs = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(~hot & s.hot))]
         s.hot = hot
-        if ups or downs:
+        if (ups or downs) and not getattr(s, "held", False):   # held = slot borrow: resynced on return
             s.X.submit(ups, downs); s.swaps += len(ups)
 
     def stats(s):
@@ -810,6 +811,7 @@ class NetPredictor:
 
 
 RT = Runtime()
+LMW = [None]                                        # ergo_lmpfw.LMW (windowed layer-major prefill, ERGO_LMPFW=1)
 
 # ---- decode megakernel (ERGO_MK=1, default off): fused router epilogue + P2P MoE finalize for T <= 16 tokens ----
 _MK = os.environ.get("ERGO_MK", "0") == "1"
@@ -881,10 +883,11 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     from vllm.models.ergo.ops import expert_rmsnorm_weighted_sum
     import types
     T = x.shape[0]; ly = RT.lay[L]; dev = x.device
+    _wt = LMW[0].table(L, ly) if LMW[0] is not None else None   # (table, host levels) of a windowed-LMPF visit
     if L == L0 and T > 2 * BMAX and not torch.cuda.is_current_stream_capturing():
         RT.lmpf_min = _knob("lmpf_min", int(os.environ.get("ERGO_LMPF_MIN", "2048")))
     logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
-    if _MK and T <= MK_TMAX and _MKC[0] is not None:   # decode megakernel path (mk_decode.py)
+    if _MK and T <= MK_TMAX and _MKC[0] is not None and _wt is None:   # decode megakernel path (mk_decode.py)
         return _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps)
     w, ids = ergo_route(logits, router_bias, top_k, scale)
     ids = ids.long()
@@ -894,6 +897,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     bad = ((ids < 0) | (ids >= NE)).any(1) | ((ids[:, :, None] == ids[:, None, :]).sum((1, 2)) > TOPK)
     ids = torch.where(bad[:, None], torch.arange(TOPK, device=dev)[None], ids)
     ly.MB.apply()
+    if _wt is not None:
+        LMW[0].count(ids)
     if _SPEC and T <= CNT_MAX:
         RT.cnt[L - L0].index_add_(0, ids.reshape(-1), _count_weights(bad, T))
     elif T <= 2 * BMAX:
@@ -903,21 +908,22 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         c = RT.cnt[L - L0]; c.zero_(); c.index_add_(0, tail, torch.ones(tail.numel(), device=dev)); c.mul_(BLOCK / min(T, 256))
     if T <= BMAX:
         buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev)
-        decode(ly.table, RT.W, x.half(), ids, out=buf[:TOPK * T])
+        decode(ly.table if _wt is None else _wt[0], RT.W, x.half(), ids, out=buf[:TOPK * T])
         buf[TOPK * T:].copy_(shared)
     elif T <= PF_DECODE_MAX and not (RT.lmpf is not None and T >= RT.lmpf_min):
         # short prefill: the fused decode kernel on 8-token slices (no per-expert python loop, no dense decode)
         buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev); xh = x.half()
         for i in range(0, T, BMAX):
             j = min(T, i + BMAX)
-            decode(ly.table, RT.W, xh[i:j].contiguous(), ids[i:j].contiguous(), out=buf[TOPK * i:TOPK * j])
+            decode(ly.table if _wt is None else _wt[0], RT.W, xh[i:j].contiguous(), ids[i:j].contiguous(),
+                   out=buf[TOPK * i:TOPK * j])
         buf[TOPK * T:].copy_(shared)
     else:                                           # prefill: per expert group all-reduce + norm + weighted sum
         if RT.pfx["Wa"] is None:
             G = int(os.environ.get("ERGO_PF_G", "16"))
             RT.pfx["Wa"] = torch.empty(G, I, H, dtype=torch.float16, device=dev)
             RT.pfx["Wd"] = torch.empty(G, H, I, dtype=torch.float16, device=dev)
-        lv = ly.table[:, 0].cpu().numpy()
+        lv = ly.table[:, 0].cpu().numpy() if _wt is None else _wt[1]
         # per-route normed rows (bf16, = the reference's rounding) written once each, then summed over k in a fixed
         # order: deterministic, so every rank gets bit-identical outputs (an atomic index_add differs per rank in the
         # last bits -> different routing downstream -> TP partial sums of different experts = garbage)
@@ -1057,7 +1063,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         if L == L0:
             _PROF[0] = os.environ.get("ERGO_PF_PROF") == "1" or _knob("pf_prof", 0) == 1
         _tick("start")
-        tab, lv, h = lmpf_table(L, ly, ids, lv)
+        tab, lv, h = lmpf_table(L, ly, ids, lv) if _wt is None else (_wt[0], _wt[1], None)
         _tick("lmpf_table")
         impl = os.environ.get("ERGO_PF_IMPL", "gmm")
         if impl == "fused":                         # pf_fused.py: Triton GEMMs with fused epilogues (bf16 rows)
@@ -1296,6 +1302,12 @@ def hook_worker():
         finally:
             _WARM[0] = False
     W.compile_or_warm_up_model = compile_or_warm_up_model
+    if os.environ.get("ERGO_LMPFW", "0") == "1":    # windowed layer-major prefill, worker side (setup after warmup)
+        try:
+            import ergo_lmpfw
+            ergo_lmpfw.install(RT, sys.modules[__name__])
+        except Exception:
+            log.exception("ergo LMPFW install failed (off)")
     try:                                            # prompt-logprob logits chunk: 1024 x 262144 fp32 gathered = 1 GiB
         import vllm.v1.worker.gpu.sample.prompt_logprob as PL
         PL.CHUNK_SIZE = int(os.environ.get("ERGO_PLP_CHUNK", "256"))
