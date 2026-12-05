@@ -128,6 +128,7 @@ def moe_ext():
 
 
 _RG = {}
+_CFGDN = [int(v) for v in os.environ.get("ERGO_MK_CFGDN", "").split(",") if v]
 _W16 = {}
 
 
@@ -170,7 +171,8 @@ def decode2(EN, table, W, x, ids, out, mb=None, pers=None):
                  W.cnt_all, Rg, st, sq, ap, 0)
     pg, pd = pers if isinstance(pers, (tuple, list)) else (pers, pers)
     Tc = min(T, EN.BMAX)
-    cg = list(EN.CFG_GU[Tc]) + ([pg] if pg else []); cd = list(EN.CFG_DN[Tc]) + ([pd] if pd else [])
+    dn = EN.CFG_DN[Tc] if T == 1 or not _CFGDN else _CFGDN      # ERGO_MK_CFGDN (T >= 2): e.g. 1,8,4 (no-split-K 1,8,8)
+    cg = list(EN.CFG_GU[Tc]) + ([pg] if pg else []); cd = list(dn) + ([pd] if pd else [])
     m.moe_forward2(x, ids, rw, table, out, W.acc_gu, W.h, W.acc_d, W.cnt_gu, W.cnt_d, W.wq, EN.I, cg, cd, EN.G_RING,
                    W.zd, W.cnt_h, W.h32, W.hmax, W.cnt_all, Rg)
     return out
