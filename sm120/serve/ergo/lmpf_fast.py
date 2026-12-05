@@ -118,6 +118,76 @@ int64_t gds_batch(std::vector<int64_t> fh, std::vector<int64_t> base, std::vecto
     for (auto& t : th) t.join();
     return bad.load();
 }
+// ---- per-drive read queues (ERGO_LMPF_DQ=1): persistent worker threads per drive, each pulling from its own drive's
+// queue, so a fast drive runs ahead instead of idling at batch ends; completion is reported per tag (= expert) ----
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <unordered_map>
+#include <memory>
+#include <unistd.h>
+#include <errno.h>
+struct DQJob { int64_t fh, base, boff, off, len, tag; int mode; };
+struct DQ {
+    std::vector<std::deque<DQJob>> q; std::vector<std::thread> th; std::mutex m;
+    std::vector<std::unique_ptr<std::condition_variable>> cj; std::condition_variable cd;
+    std::vector<int64_t> done; std::unordered_map<int64_t, int> rem; int64_t bad = 0; bool stop = false; int dev = 0;
+};
+static std::vector<std::unique_ptr<DQ>> g_dq;
+static void dq_work(DQ* d, int qi) {
+    cudaSetDevice(d->dev);
+    for (;;) {
+        DQJob j;
+        {
+            std::unique_lock<std::mutex> lk(d->m);
+            d->cj[qi]->wait(lk, [&] { return d->stop || !d->q[qi].empty(); });
+            if (d->stop && d->q[qi].empty()) return;
+            j = d->q[qi].front(); d->q[qi].pop_front();
+        }
+        int64_t k = 0; bool ok = true;
+        while (k < j.len) {
+            ssize_t r;
+            if (j.mode == 1) r = cuFileRead((CUfileHandle_t)j.fh, (void*)j.base, (size_t)(j.len - k), (off_t)(j.off + k), (off_t)(j.boff + k));
+            else { r = pread((int)j.fh, (char*)(j.base + j.boff) + k, (size_t)(j.len - k), (off_t)(j.off + k)); if (r < 0 && errno == EINTR) continue; }
+            if (r == 0) break;
+            if (r < 0) { ok = false; break; }
+            k += r;
+        }
+        std::lock_guard<std::mutex> lk(d->m);
+        if (!ok) d->bad++;
+        if (--d->rem[j.tag] == 0) { d->rem.erase(j.tag); d->done.push_back(j.tag); d->cd.notify_all(); }
+    }
+}
+// threads[i] workers on queue i; returns the engine id
+int64_t dq_create(std::vector<int64_t> threads, int64_t dev) {
+    auto d = std::make_unique<DQ>(); d->dev = (int)dev; d->q.resize(threads.size());
+    for (size_t i = 0; i < threads.size(); ++i) d->cj.emplace_back(new std::condition_variable());
+    DQ* p = d.get();
+    for (size_t i = 0; i < threads.size(); ++i) for (int64_t t = 0; t < threads[i]; ++t) p->th.emplace_back(dq_work, p, (int)i);
+    g_dq.push_back(std::move(d)); return (int64_t)g_dq.size() - 1;
+}
+// jobs: queue index, mode (1 cuFileRead into registered base + boff, 0 pread into base + boff), fh/fd, file off, len, tag
+void dq_submit(int64_t id, std::vector<int64_t> qi, std::vector<int64_t> mode, std::vector<int64_t> fh, std::vector<int64_t> base,
+               std::vector<int64_t> boff, std::vector<int64_t> off, std::vector<int64_t> len, std::vector<int64_t> tag) {
+    DQ* d = g_dq[id].get();
+    std::lock_guard<std::mutex> lk(d->m);
+    for (size_t i = 0; i < qi.size(); ++i) {
+        d->rem[tag[i]]++;
+        d->q[qi[i]].push_back(DQJob{fh[i], base[i], boff[i], off[i], len[i], tag[i], (int)mode[i]});
+    }
+    for (auto& c : d->cj) c->notify_all();
+}
+// block (GIL released) until >= min_n tags completed; returns them; a leading -1 entry = read errors happened
+std::vector<int64_t> dq_wait(int64_t id, int64_t min_n) {
+    py::gil_scoped_release nogil;
+    DQ* d = g_dq[id].get();
+    std::unique_lock<std::mutex> lk(d->m);
+    d->cd.wait(lk, [&] { return (int64_t)d->done.size() >= min_n || d->bad > 0; });
+    std::vector<int64_t> out;
+    if (d->bad) { out.push_back(-1); d->bad = 0; }
+    out.insert(out.end(), d->done.begin(), d->done.end()); d->done.clear();
+    return out;
+}
 // batched async copies with cudaMemcpyDefault (UVA: device staging rows or pinned host tier rows)
 int64_t copy_batch(std::vector<int64_t> dst, std::vector<int64_t> src, std::vector<int64_t> len, int64_t stream) {
     for (size_t i = 0; i < dst.size(); ++i)
@@ -135,10 +205,10 @@ def _gds():
         from torch.utils.cpp_extension import load_inline
         h = os.environ.get("ERGO_CUFILE_HOME", "/opt/cufile")
         os.environ.setdefault("CUFILE_USE_PCIP2PDMA", "1")
-        b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfgds"
+        b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfgds2"
         os.makedirs(b, exist_ok=True)
         m = load_inline("ergo_lmpf_gds", cpp_sources=[_GDS_SRC],
-                        functions=["gds_open", "gds_handle", "gds_bufreg", "gds_batch", "copy_batch"], build_directory=b,
+                        functions=["gds_open", "gds_handle", "gds_bufreg", "gds_batch", "copy_batch", "dq_create", "dq_submit", "dq_wait"], build_directory=b,
                         extra_cflags=["-O2", f"-I{h}/include"],
                         extra_ldflags=[f"-L{h}/lib", "-lcufile", f"-Wl,-rpath,{h}/lib"], with_cuda=True, verbose=False)
         e = m.gds_open()
@@ -365,7 +435,7 @@ def make(EN):
             misses in proportion to drive speed (smooth weighted round robin over per-drive miss queues), RAM-tier rows
             spread evenly between them: a batch ends when its slowest drive's share lands, so equal per-drive times per
             batch keep all 4 drives busy. Order only (the table maps experts by this list): same slots, bit-identical."""
-            if not s.stripe or os.environ.get("ERGO_STRIPE_ORDER", "0") != "1":
+            if not s.stripe or EN._knob("stripe_order", int(os.environ.get("ERGO_STRIPE_ORDER", "0"))) != 1:   # knob: idle only
                 return ex
             ix = s._sidx(L); w = {int(k): float(v) for k, v in ix["w"].items()}
             hits, q = [], {d: [] for d in w}
@@ -559,6 +629,8 @@ def make(EN):
             s.tpre = threading.Thread(target=run, name="ergo-tier-prefill", daemon=True); s.tpre.start()
 
         def _load(s, h, L, ex):
+            if s.gds is not None and s.stripe and EN._knob("lmpf_dq", int(os.environ.get("ERGO_LMPF_DQ", "0"))) == 1:   # knob
+                return s._load_dq(h, L, ex)
             if s.dio and s.nio is not None and os.environ.get("ERGO_LMPF_ASYNC", "0") == "1":
                 return s._load_async(h, L, ex)
             import time
@@ -651,6 +723,123 @@ def make(EN):
                 s.stats["t_launch"] = s.stats.get("t_launch", 0.0) + time.time() - tl_
             ev = torch.cuda.Event(); ev.record(s.st)
             ev.synchronize() if os.environ.get("ERGO_LMPF_TIMEDONE") == "1" else None
+            s.stats["t_total"] = s.stats.get("t_total", 0.0) + time.time() - T0
+            s.stats["bytes"] += len(ex) * RAW_B
+            return ev
+
+        def _dq_init(s):
+            """per-drive queue engine + its device staging pool (ERGO_LMPF_DQ=1, needs ERGO_GDS=1 and ERGO_STRIPE)"""
+            GA = 1 << 16
+            M = int(os.environ.get("ERGO_LMPF_DQ_ROWS", str(3 * len(s.hb))))
+            t = torch.empty(M * ROW + GA, dtype=torch.uint8, device=s.rt.dev)
+            p0 = (t.data_ptr() + GA - 1) // GA * GA
+            e = s.gds.gds_bufreg(p0, M * ROW)
+            assert not e, ("ERGO_LMPF_DQ", e)
+            s._dqown, s.dqbase, s.dqM = t, p0, M
+            spec = os.environ.get("ERGO_LMPF_DQ_THREADS", "5:8,1:4,3:4,4:4")     # drive:threads
+            s.dqdrv = {}; th = []
+            for i, kv in enumerate(spec.split(",")):
+                d, n = kv.split(":"); s.dqdrv[int(d)] = i; th.append(int(n))
+            s.dq = s.gds.dq_create(th, torch.cuda.current_device())
+            EN.log.info("ergo LMPF per-drive read queues on rank %d: %s threads, %d staging rows (%.0f MiB)", s.rt.rank,
+                        spec, M, M * ROW / 2**20)
+
+        def _load_dq(s, h, L, ex):
+            """= _load with per-drive read queues: every miss of the layer goes to its stripe drive's queue as soon as a
+            staging row is free (fast drives run ahead), completions are copied + repacked in batches of up to nb in
+            COMPLETION order; ex (= lm.half[h][1], which the table uses) is rewritten in place to the slot order.
+            Same bytes, same repack per expert: slots bit-identical up to the order (table maps experts to slots)."""
+            import time
+            torch.cuda.set_device(s.rt.dev)
+            if not hasattr(s, "dq"):
+                s._dq_init()
+            T0 = time.time()
+            if s.free_ev[h] is not None:
+                s.free_ev[h].synchronize()
+            ly = s.rt.lay[L]; nb = len(s.hb); M = s.dqM
+            free = list(range(M)); busy = []          # (event, [rows]) of launched batches
+            src = {}; hits = []; misses = []
+            for e in ex:
+                row, need = s._src(L, e)
+                if row is not None and not need:
+                    hits.append((e, row)); s.stats["tier_hit"] += 1
+                elif row is not None:
+                    misses.append((e, row)); s.stats["tier_miss"] += 1     # tier fill: read into its tier row (pread)
+                else:
+                    misses.append((e, None)); s.stats["tier_miss"] += 1
+            pend = list(misses); outst = 0; gtag = {}
+            ix = s._sidx(L)
+
+            def submit_some():
+                nonlocal outst
+                J = [[] for _ in range(8)]
+                while pend:
+                    e, trow = pend[0]
+                    if trow is None and not free:
+                        break
+                    pend.pop(0)
+                    if trow is None:
+                        r = free.pop(); gtag[e] = ("g", r)
+                        for k_, a, m_, base in s._spans(ly, L, e):
+                            J[0].append(s.dqdrv.get(ix["map"][str(e)][0], 0)); J[1].append(1); J[2].append(s._ghp(k_))
+                            J[3].append(s.dqbase); J[4].append(r * ROW + base); J[5].append(a); J[6].append(m_); J[7].append(e)
+                    else:
+                        gtag[e] = ("t", trow)
+                        for k_, a, m_, base in s._spans(ly, L, e):
+                            J[0].append(s.dqdrv.get(ix["map"][str(e)][0], 0)); J[1].append(0); J[2].append(s._fdp(k_))
+                            J[3].append(trow.data_ptr()); J[4].append(base); J[5].append(a); J[6].append(m_); J[7].append(e)
+                    outst += 1
+                if J[0]:
+                    s.gds.dq_submit(s.dq, *J)
+            submit_some()
+            order = []; evs = [None, None]; bi = 0; hq = list(hits)
+            ttr = 0.0
+            while outst or hq:
+                ready = []
+                if outst:
+                    tq = time.time()
+                    got = s.gds.dq_wait(s.dq, min(outst, nb))
+                    ttr += time.time() - tq
+                    assert not (got and got[0] == -1), ("lmpf per-drive read failed", ly.f.path)
+                    outst -= len(got); ready = got
+                # top up the batch with tier hits (no read), keep batches <= nb
+                while hq and len(ready) < nb:
+                    e, trow = hq.pop(0); ready.append(e); gtag[e] = ("h", trow)
+                for i0 in range(0, len(ready), nb):
+                    grp = ready[i0:i0 + nb]; k = bi & 1; bi += 1
+                    if evs[k] is not None:
+                        evs[k].synchronize()
+                    b0 = len(order); order += grp; m = len(grp)
+                    with torch.cuda.stream(s.st):
+                        G_ = s.gbt[k]; D, S_, N_ = [], [], []; rows = []
+                        for j, e in enumerate(grp):
+                            kind, r = gtag[e]
+                            rp = s.dqbase + r * ROW if kind == "g" else r.data_ptr()
+                            if kind == "g":
+                                rows.append(r)
+                            (ou, _), (od, _) = ly.p4src[e]
+                            g0 = G_[j].data_ptr()
+                            D += [g0, g0 + RAW_UP]; S_ += [rp + ou % AL, rp + UPS + od % AL]; N_ += [RAW_UP, RAW_DN]
+                        rc = s.gds.copy_batch(D, S_, N_, s.st.cuda_stream)
+                        assert rc == 0, ("lmpf copy_batch failed", rc)
+                        sl = s.buf[h, b0:b0 + m]
+                        sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B].zero_()
+                        R = EN.nqr()
+                        R.repack(G_[:m, :RAW_UP], ly.inv["up"], EN.NREC, EN.BITS_UP, sl[:, :EN.P4UP_B], EN.NREC, 0)
+                        R.repack(G_[:m, RAW_UP:RAW_B], ly.inv["down"], EN.NREC, EN.BITS_DN,
+                                 sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B], EN.NREC, 0)
+                        evs[k] = torch.cuda.Event(); evs[k].record(s.st)
+                        ce = torch.cuda.Event(); ce.record(s.st)
+                    busy.append((ce, rows))
+                # reclaim staging rows whose copies finished; wait for the oldest if nothing is free but reads remain
+                while busy and (busy[0][0].query() or (not free and pend and any(t is None for _, t in pend))):
+                    ce, rows = busy.pop(0); ce.synchronize(); free.extend(rows)
+                submit_some()
+            assert sorted(order) == sorted(ex), ("lmpf dq order", len(order), len(ex))
+            ex[:] = order                              # the table maps experts to slots by this list
+            s.stats["read_s"] += ttr; s.stats["t_rwait"] = s.stats.get("t_rwait", 0.0) + ttr
+            s.stats["gds_reads"] = s.stats.get("gds_reads", 0) + sum(1 for _, t in misses if t is None)
+            ev = torch.cuda.Event(); ev.record(s.st)
             s.stats["t_total"] = s.stats.get("t_total", 0.0) + time.time() - T0
             s.stats["bytes"] += len(ex) * RAW_B
             return ev

@@ -463,7 +463,8 @@ class LMW:
         ex = [e for e in range(EN.NE) if e not in sl]
         if len(ex) > RING:
             pr = s.rt.pr[L - EN.L0].numpy(); ex = sorted(ex, key=lambda e: -pr[e])[:RING]
-        return ex
+        o = getattr(s.rt.lmpf, "order", None)          # ERGO_STRIPE_ORDER (lmpf_fast): drive-proportional read batches
+        return o(L, ex) if o is not None else ex
 
     def wtable(s, L, ly):
         rt, EN = s.rt, s.EN; lm = rt.lmpf; h = L % 2; dev = rt.dev
