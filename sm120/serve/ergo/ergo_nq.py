@@ -805,6 +805,58 @@ class NetPredictor:
 
 RT = Runtime()
 
+# ---- decode megakernel (ERGO_MK=1, default off): fused router epilogue + P2P MoE finalize for T <= 16 tokens ----
+_MK = os.environ.get("ERGO_MK", "0") == "1"
+_MK_ROUTE = os.environ.get("ERGO_MK_ROUTE", "1") == "1"
+MK_TMAX = 16
+_MKC = [None]
+
+
+def _mk_init():
+    """IPC comm setup: eagerly, on every TP rank, before graph capture (warmup hook)"""
+    if _MK and _MKC[0] is None:
+        import mk_decode
+        _MKC[0] = mk_decode.Comm.get()
+        log.info("ergo MK: decode megakernel on (route %d, G %d, wire %s)", _MK_ROUTE, _MKC[0].G,
+                 "bf16" if _MKC[0].wire16 else "fp32")
+
+
+def _mk_pad(T):
+    try:
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+        if is_forward_context_available():
+            p = get_forward_context().is_padding
+            if p is not None and p.shape[0] == T and p.dtype == torch.bool:
+                return p.contiguous()
+    except ImportError:
+        pass
+    return None
+
+
+def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps):
+    import mk_decode as MK
+    T = x.shape[0]; dev = x.device
+    counting = (T <= CNT_MAX) if _SPEC else (T <= 2 * BMAX)
+    cnt = RT.cnt[L - L0] if counting else None
+    if _MK_ROUTE:
+        ids, w, xh = MK.route(logits, router_bias, scale, x.contiguous(), cnt=cnt, pad=_mk_pad(T))
+    else:
+        from vllm.models.ergo.model import ergo_route
+        w, ids = ergo_route(logits, router_bias, TOPK, scale)
+        ids = ids.long()
+        bad = ((ids < 0) | (ids >= NE)).any(1) | ((ids[:, :, None] == ids[:, None, :]).sum((1, 2)) > TOPK)
+        ids = torch.where(bad[:, None], torch.arange(TOPK, device=dev)[None], ids)
+        if cnt is not None:
+            cnt.index_add_(0, ids.reshape(-1), _count_weights(bad, T))
+        xh = x.half(); w = w.float().contiguous()
+    ly.MB.apply()
+    rows = torch.empty(TOPK * T, H, dtype=torch.float32, device=dev)
+    for i in range(0, T, BMAX):
+        j = min(T, i + BMAX)
+        decode(ly.table, RT.W, xh[i:j].contiguous() if T > BMAX else xh, ids[i:j].contiguous() if T > BMAX else ids,
+               out=rows[TOPK * i:TOPK * j])
+    return _MKC[0].fin(rows, shared.contiguous(), ids, w, norm_scale, eps)
+
 
 def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     """x bf16 [T, H], shared bf16 [T, H] (this rank's partial, pre-norm) -> [2, T, H] fp32: routed (finalized, values
@@ -817,6 +869,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     if L == L0 and T > 2 * BMAX and not torch.cuda.is_current_stream_capturing():
         RT.lmpf_min = _knob("lmpf_min", int(os.environ.get("ERGO_LMPF_MIN", "2048")))
     logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
+    if _MK and T <= MK_TMAX and _MKC[0] is not None:   # decode megakernel path (mk_decode.py)
+        return _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps)
     w, ids = ergo_route(logits, router_bias, top_k, scale)
     ids = ids.long()
     # warmup / graph-capture dummy inputs (NaN logits) can give out-of-range or repeated ids; the decode kernel assumes
@@ -1211,6 +1265,7 @@ def hook_worker():
         except Exception:
             log.exception("ergo: shared-norm capture failed (prefill keeps the shared all-reduce)")
         _WARM[0] = True
+        _mk_init()
         while RT.X is not None and not RT.X.idle():
             time.sleep(0.01)
         if RT.lmpf is not None:                     # an in-flight ring prefetch would run CUDA work during capture
