@@ -7,7 +7,8 @@
 #             jarrelscy/Ergo-NestQuant-1.5-4bit, or a tree whose tp*.safetensors are symlinks onto several NVMe drives
 #      MOUNTS extra "-v src:dst" mounts so symlink targets resolve (default: /nvme1,3,4,5 + /pool/jarrelscy/models if present)
 #      NHOT (level-4 slots per layer), MAXLEN, UTIL, KVMEM (bytes), MNBT (prefill chunk = layer-major window), SEQS,
-#      LMPF (1/0), LMPF_MIN, HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ...")
+#      LMPF (1/0), LMPF_MIN, HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ..."),
+#      SPEC (speculative-config JSON, e.g. DSpark; adds --draft-kv-pool), CG (compilation-config JSON)
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NQ=${NQ:-$(cd "$HERE/../../.." && pwd)}
@@ -37,6 +38,7 @@ if [ -z "${MOUNTS+x}" ]; then
 fi
 docker rm -f $NAME >/dev/null 2>&1 || true
 KV=( --kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window )
+CGDEF='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'   # CG overrides (spec decode: sizes k+1)
 [ -n "$KVMEM" ] && KV+=( --kv-cache-memory "$KVMEM" )
 docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g $DOCKER_OPTS \
   --ulimit memlock=-1 --ulimit stack=67108864 \
@@ -55,7 +57,8 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   --max-num-seqs ${SEQS:-4} --max-num-batched-tokens ${MNBT:-8192} \
   --quantization online --quantization-config '{"linear":"fp8_per_block"}' \
   "${KV[@]}" \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
+  --compilation-config "${CG:-$CGDEF}" \
   --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo ${CUSTOM_AR:---disable-custom-all-reduce} \
+  ${SPEC:+--speculative-config "$SPEC"} ${SPEC:+--draft-kv-pool} \
   ${EXTRA_ARGS}
 echo "started $NAME (logs: docker logs -f $NAME)"
