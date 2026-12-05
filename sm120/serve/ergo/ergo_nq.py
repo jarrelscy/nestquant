@@ -914,7 +914,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             lrp = RT.pfx.get("lrpad")
             if lrp is None:
                 lrp = RT.pfx["lrpad"] = torch.empty(NE, 4, 3 * H + 3 * I, dtype=torch.half, device=dev)
-            lrp.copy_(ly.lrpad, non_blocking=True)
+            if os.environ.get("ERGO_PFF_LRDEV", "1") == "1":   # padded low rank built on the GPU (no 56 MB H2D)
+                pf_fused.lrpad_dev(ly, lrp, H, I)
+            else:
+                lrp.copy_(ly.lrpad, non_blocking=True)
             pf_fused.prefill_rows_fused(sys.modules[__name__], ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink,
                                         table=tab, lrp=lrp)
         elif impl == "gmm":

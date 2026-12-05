@@ -139,6 +139,39 @@ def _mid(HR, AMB, ZDP, A16, S2, ZD, n, I: tl.constexpr, BM: tl.constexpr):
         tl.store(A16 + rml[:, None] * I + kb + c[None, :], (v / s2[:, None]).to(tl.float16), mask=msk[:, None])
 
 
+@triton.jit
+def _lrpad(LR, LR4, O2, O4, RU, RD, P, H: tl.constexpr, I: tl.constexpr):
+    """ly.lr / ly.lr4 (ragged, GPU-resident) -> P [NE, 4, 3H+3I] fp16 = Vu | U2u | U4u | Vd | U2d | U4d, zero beyond
+    each expert's rank (= Layer.lrpad, without the per-layer 56 MB host upload)"""
+    e = tl.program_id(0).to(tl.int64); k = tl.program_id(1).to(tl.int64); sg = tl.program_id(2)
+    o2 = tl.load(O2 + e); o4 = tl.load(O4 + e); ru = tl.load(RU + e); rd = tl.load(RD + e)
+    w = tl.where((sg == 0) | (sg >= 4), H, I)
+    d = tl.where(sg == 0, 0, tl.where(sg == 1, H, tl.where(sg == 2, H + I, tl.where(sg == 3, H + 2 * I,
+        tl.where(sg == 4, H + 3 * I, 2 * H + 3 * I)))))
+    so = tl.where(sg == 0, o2 + k * H, tl.where(sg == 1, o2 + ru * H + k * I, tl.where(sg == 2, o4 + k * I,
+         tl.where(sg == 3, o2 + ru * (H + I) + k * I, tl.where(sg == 4, o2 + ru * (H + I) + rd * I + k * H,
+         o4 + ru * I + k * H)))))
+    r = tl.where(sg < 3, ru, rd)
+    use4 = (sg == 2) | (sg == 5)
+    dst = P + (e * 4 + k) * (3 * H + 3 * I) + d
+    c = tl.arange(0, 1024)
+    for j in range(0, H, 1024):
+        mw = j + c < w
+        ml = mw & (k < r)
+        v = tl.load(LR + so + j + c, mask=ml & (use4 == 0), other=0.) + tl.load(LR4 + so + j + c, mask=ml & use4, other=0.)
+        tl.store(dst + j + c, v, mask=mw)
+
+
+def lrpad_dev(ly, out, H, I):
+    """device padded low-rank factors from the layer's resident ragged buffers (out [NE, 4, 3H+3I] fp16)"""
+    dev = out.device
+    m = getattr(ly, "_pff_meta", None)
+    if m is None or m[0].device != dev:
+        m = ly._pff_meta = tuple(t.to(dev) for t in (ly.lr_off, ly.lr4_off, ly.ru, ly.rd))
+    _lrpad[(out.shape[0], 4, 6)](ly.lr, ly.lr4, m[0], m[1], m[2], m[3], out, H=H, I=I, num_warps=4)
+    return out
+
+
 _HP = {}
 
 
@@ -251,19 +284,47 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
 
     def ev():
         e = torch.cuda.Event(enable_timing=True); e.record(); return e
+    # ERGO_PFF_OVL=1: pf_decode of group g+1 on a side stream into a second weight buffer while group g's GEMMs run
+    import os
+    ovl = os.environ.get("ERGO_PFF_OVL", "0") == "1" and len(groups) > 1
+    if ovl:
+        k = (dev, Wa.shape)
+        if _OV.get("k") != k:
+            _OV.clear(); _OV.update(k=k, Wa=torch.empty_like(Wa), Wd=torch.empty_like(Wd), st=torch.cuda.Stream(dev))
+        WB = [(Wa, Wd), (_OV["Wa"], _OV["Wd"])]; st = _OV["st"]
+        cur = torch.cuda.current_stream(dev)
+        done = [torch.cuda.Event(), torch.cuda.Event()]; free = [torch.cuda.Event(), torch.cuda.Event()]
+
+        def dec(gi):
+            b = gi % 2; grp = groups[gi]
+            st.wait_event(free[b]) if gi >= 2 else st.wait_stream(cur)
+            with torch.cuda.stream(st):
+                EN.ext().pf_decode(table, gex[gi * G:gi * G + len(grp)], WB[b][0], WB[b][1], H, I, 1)
+                done[b].record(st)
+        dec(0)
     for gi, grp in enumerate(groups):
         g0 = gi * G
         ge = gex[g0:g0 + len(grp)]
         e0 = ev() if prof is not None else None
-        EN.ext().pf_decode(table, ge, Wa, Wd, H, I, 1)
+        if ovl:
+            if gi + 1 < len(groups):
+                dec(gi + 1)
+            cur.wait_event(done[gi % 2]); Wg, Wdg = WB[gi % 2]
+        else:
+            EN.ext().pf_decode(table, ge, Wa, Wd, H, I, 1); Wg, Wdg = Wa, Wd
         e1 = ev() if prof is not None else None
         a0, a1 = int(start[grp[0]]), int(start[grp[-1] + 1]); n = a1 - a0
         tup = tl_all[:, ou[gi]:ou[gi + 1]]; tdn = tl_all[:, nu_tot + od[gi]:nu_tot + od[gi + 1]]
-        run_group(x, x.stride(0), tok_all[a0:a1], eg_all[a0:a1], ge, n, Wa, Wd, tup, tup.shape[1], tdn, tdn.shape[1],
+        run_group(x, x.stride(0), tok_all[a0:a1], eg_all[a0:a1], ge, n, Wg, Wdg, tup, tup.shape[1], tdn, tdn.shape[1],
                   sc_all, amx, sumax, z_all, lrp, l4f, ybuf, ws, H, I, prof=prof)
+        if ovl:
+            free[gi % 2].record(cur)
         e2 = ev() if prof is not None else None
         sink(order[a0:a1], ybuf[:n])
         if prof is not None:
             e3 = ev()
             prof.setdefault("pf_decode", []).append((e0, e1)); prof.setdefault("kernels", []).append((e1, e2))
             prof.setdefault("sink", []).append((e2, e3))
+
+
+_OV = {}
