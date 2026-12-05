@@ -154,7 +154,7 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   "${KV[@]}" \
   --compilation-config "${CG:-$CGDEF}" \
   --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo ${CUSTOM_AR:---disable-custom-all-reduce} \
-  --enable-prompt-tokens-details \
+  $( [ "${PROMPT_DETAILS:-1}" = 1 ] && echo --enable-prompt-tokens-details ) \
   ${SPEC:+--speculative-config "$SPEC"} ${SPEC:+--draft-kv-pool} \
   ${EXTRA_ARGS}
 echo "started $NAME (logs: docker logs -f $NAME)"
