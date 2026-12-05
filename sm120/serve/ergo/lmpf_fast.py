@@ -186,6 +186,8 @@ def make(EN):
             rb = ROW if s.dio else RAW_B
             nt = int(gb * 2**30 // rb)
             s.tier, s.tmap, s.tq = None, {}, {}
+            import threading
+            s.tlock = threading.Lock(); s.tpre = None
             nl = int(os.environ.get("ERGO_RING_RAM_NL", EN.NL))    # layers sharing the tier (tests: fewer)
             s.tquota = nt // nl if nt else 0
             s.tql = None                                  # per-layer quota (ERGO_RING_RAM_SKEW), else tquota everywhere
@@ -282,13 +284,97 @@ def make(EN):
             if s.tier is None:
                 return None, True
             k = (L, e)
-            if k in s.tmap:
-                return s.tier[s.tmap[k]], False
-            if s.tq.get(L, 0) < (s.tquota if s.tql is None else s.tql.get(L, 0)):
-                s.tq[L] = s.tq.get(L, 0) + 1; s.tmap[k] = s.tnext; s.tnext += 1
-                s.stats["tier_fill"] += 1
-                return s.tier[s.tmap[k]], True
+            with s.tlock:                        # the boot-time tier prefill thread assigns rows too
+                if k in s.tmap:
+                    return s.tier[s.tmap[k]], False
+                if s.tq.get(L, 0) < s._quota(L):
+                    s.tq[L] = s.tq.get(L, 0) + 1; s.tmap[k] = s.tnext; s.tnext += 1
+                    s.stats["tier_fill"] += 1
+                    return s.tier[s.tmap[k]], True
             return None, True
+
+        def _quota(s, L):
+            return s.tquota if s.tql is None else s.tql.get(L, 0)
+
+        def prefill_tier(s, nhot, floor_gb=70.0, mbps=1500.0, batch=8):
+            """background thread: fill the RAM tier before the first prefill (else the first prompt's ring reads double
+            as tier fills: 8K fill 18-22 s vs 8.7 s repeat). Per layer the quota's worth of the most popular experts
+            outside the prior's top `nhot` (the decode hot set lives on the GPU), layers round-robin so every layer
+            fills evenly; native O_DIRECT reads into the padded tier rows (the ring loader's layout), throttled to
+            `mbps` MB/s per rank; stops when MemAvailable < floor_gb (the tier is pinned already, so it should not
+            move) or when the tier is full. A row becomes visible to the loader only after its read completed."""
+            import threading, time
+            if s.tier is None or not s.dio or s.tpre is not None:
+                return
+            EN_ = EN
+
+            def mem_avail_gb():
+                try:
+                    for ln in open("/proc/meminfo"):
+                        if ln.startswith("MemAvailable:"):
+                            return int(ln.split()[1]) / 2**20
+                except OSError:
+                    pass
+                return 1e9
+
+            def run():
+                try:
+                    torch.cuda.set_device(s.rt.dev)
+                    Ls = sorted(s.rt.lay)
+                    cand = {}
+                    for L in Ls:
+                        pr = s.rt.pr[L - EN_.L0].numpy()
+                        cand[L] = [int(e) for e in np.argsort(-pr)[nhot:]]
+                    order = []
+                    for j in range(EN_.NE):
+                        for L in Ls:
+                            if j < len(cand[L]):
+                                order.append((L, cand[L][j]))
+                    t0 = time.time(); nb = 0; n = 0; why = "full"
+                    i = 0
+                    while i < len(order):
+                        if mem_avail_gb() < floor_gb:
+                            why = "MemAvailable floor"; break
+                        jobs = []
+                        while i < len(order) and len(jobs) < batch:
+                            L, e = order[i]; i += 1
+                            with s.tlock:
+                                if (L, e) in s.tmap or s.tq.get(L, 0) >= s._quota(L):
+                                    continue
+                                idx = s.tnext; s.tnext += 1; s.tq[L] = s.tq.get(L, 0) + 1
+                            jobs.append((L, e, idx))
+                        if not jobs:
+                            if i >= len(order):
+                                break
+                            continue
+                        J = [[], [], [], []]
+                        for L, e, idx in jobs:
+                            ly = s.rt.lay[L]; fd = s._fd(ly); row = s.tier[idx]
+                            for (o, nb_), base in zip(ly.p4src[e], (0, UPS)):
+                                a = o - o % AL
+                                J[0].append(fd); J[1].append(a); J[2].append((o + nb_ - a + AL - 1) // AL * AL)
+                                J[3].append(row.data_ptr() + base)
+                        if s.nio is not None and all(f is not None for f in J[0]):
+                            bad = s.nio.pread_batch(J[0], J[1], J[2], J[3], len(jobs))
+                        else:
+                            bad = 0
+                            for L, e, idx in jobs:
+                                s._read(s.rt.lay[L], e, s.tier[idx])
+                        if bad:
+                            why = f"read error ({bad})"; break
+                        with s.tlock:
+                            for L, e, idx in jobs:
+                                s.tmap.setdefault((L, e), idx)
+                        n += len(jobs); nb += len(jobs) * RAW_B
+                        lag = nb / (mbps * 1e6) - (time.time() - t0)   # throttle
+                        if lag > 0:
+                            time.sleep(lag)
+                    s.stats["tier_prefill"] = n
+                    EN_.log.info("ergo LMPF RAM tier prefill rank %d: %d rows (%.1f GB) in %.1f s, stop: %s", s.rt.rank, n,
+                                 nb / 1e9, time.time() - t0, why)
+                except Exception:
+                    EN_.log.exception("ergo LMPF RAM tier prefill failed (lazy fill continues)")
+            s.tpre = threading.Thread(target=run, name="ergo-tier-prefill", daemon=True); s.tpre.start()
 
         def _load(s, h, L, ex):
             import time
