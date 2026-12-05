@@ -716,6 +716,8 @@ class LMW:
                             aux[ai][o:o + nk].copy_(rb[o:o + nk])
                         if prof:
                             e0 = torch.cuda.Event(enable_timing=True); e0.record()
+                            if getattr(s.EN, "_EVT_ON", False):
+                                s.EN._tick("blk")         # buckets pre_moe (attention..router) and post_moe
                         r_, h_ = layers[L](P.pos, rb[o:o + nk], hb[o:o + nk], nn_)
                         rb[o:o + nk].copy_(r_); hb[o:o + nk].copy_(h_)
                         del r_, h_
@@ -732,8 +734,9 @@ class LMW:
             if getattr(s.EN, "_EVT_ON", False) and s.EN._EVT:   # ERGO_PF_EVT=1: MoE tick buckets (pf_tp4 naming)
                 acc = {}; ev = s.EN._EVT
                 for (n0, e0, _), (n1, e1, _) in zip(ev, ev[1:]):
-                    if n1 != "start":
-                        acc[n1] = acc.get(n1, 0.0) + e0.elapsed_time(e1)
+                    nm = "pre_moe" if (n0, n1) == ("blk", "start") else "post_moe" if n1 == "blk" else n1
+                    if nm != "start":
+                        acc[nm] = acc.get(nm, 0.0) + e0.elapsed_time(e1)
                 nv = sum(1 for n, _, _ in ev if n == "start") or 1
                 s.EN._EVT.clear()
                 log.info("Ergo LMPFW rank %d prof MoE ms per call (%d calls): %s", s.rt.rank, nv,
