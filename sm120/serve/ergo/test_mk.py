@@ -74,8 +74,8 @@ def work(rank, a):
         ref = ref_fin(rows, shared, ids, w, scale, eps, pg)
         line = [f"T={T:2d}"]
         for NP in ([int(x) for x in a.NPs.split(",")] if a.NPs else []):
-            for w16 in [0, 1]:
-                out = C.fin(rows, shared, ids, w, scale, eps, G=NP, wire16=w16)
+            for w16, ps in [(0, 1), (1, 1), (0, 0)]:
+                out = C.fin(rows, shared, ids, w, scale, eps, G=NP, wire16=w16, psync=ps)
                 torch.cuda.synchronize()
                 allo = [torch.empty_like(out) for _ in range(TP)]; dist.all_gather(allo, out, group=pg)
                 same = all(torch.equal(allo[0], o) for o in allo)
@@ -85,11 +85,11 @@ def work(rank, a):
                 ok = same and (w16 or (ulp0 <= 2.01 and d1.max().item() <= 1e-4 * ref[1].abs().max().item()))
                 # stress: 50 back-to-back calls must keep reproducing the same bits
                 for _ in range(50):
-                    o2 = C.fin(rows, shared, ids, w, scale, eps, G=NP, wire16=w16)
+                    o2 = C.fin(rows, shared, ids, w, scale, eps, G=NP, wire16=w16, psync=ps)
                 torch.cuda.synchronize()
                 stable = torch.equal(o2, out)
-                tus = gtime(lambda: C.fin(rows, shared, ids, w, scale, eps, out=out, G=NP, wire16=w16), a.iters)
-                line.append(f"G{NP}{'b' if w16 else 'f'} {tus:6.1f}us{'' if ok and stable else ' FAIL'}"
+                tus = gtime(lambda: C.fin(rows, shared, ids, w, scale, eps, out=out, G=NP, wire16=w16, psync=ps), a.iters)
+                line.append(f"G{NP}{'b' if w16 else 'f'}{'' if ps else 'n'} {tus:6.1f}us{'' if ok and stable else ' FAIL'}"
                             f"{'' if w16 else f' (diff frac {frac0:.4f} max {ulp0:.2f}ulp)'}")
         tref = gtime(lambda: ref_fin(rows, shared, ids, w, scale, eps, pg), a.iters)
         x = torch.randn(T, H, device=dev, generator=gr).to(torch.bfloat16)
