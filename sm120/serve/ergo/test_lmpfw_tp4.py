@@ -132,14 +132,15 @@ def worker(r, a):
         RT.lay[L].MB.apply()
     torch.cuda.synchronize(); RT.X._reap(); tr = time.time() - t
     dec1 = {L: EN.decode(RT.lay[L].table, RT.W, hx, hid[L]) for L in Ls}
-    dok = all(torch.equal(dec0[L], dec1[L]) for L in Ls)
+    decR = {L: EN.decode(RT.lay[L].table, RT.W, hx, hid[L]).clone() for L in Ls}      # repeat floor (atomics order)
+    dok = "rel %.1e (repeat floor %.1e)" % (max(rel(dec1[L], dec0[L]) for L in Ls), max(rel(decR[L], dec1[L]) for L in Ls))
     res_ok = all(set(RT.lay[L].slot) == set(np.nonzero(RT.hot[L - EN.L0])[0].tolist()) for L in Ls)
     st = dict(RT.lmpf.stats)
     print(f"rank {r}: borrow {lm.n['borrows']} ({tb * 1e3:.0f} ms, {lm.bwi if lm.bwi else ''}) residents during window "
           f"{nres}/{nhot * len(Ls)} | window {dt / len(Ls) * 1e3:.1f} ms/visit ({K} x {T} tokens; "
           f"{K * T / (dt / len(Ls)) / 63:,.0f} tok/s if 63 such layers) ring wait {lm.st['wait']:.2f}s sync {lm.st['sync']} | "
           f"L4 share {share:.4f} | window vs reference: exact {exact} worst rel {worst:.2e} | refill {tr:.2f}s, "
-          f"hot set restored {res_ok}, decode identical {dok}, free {len(RT.pool.free)} (before {free0}) | tier hit "
+          f"hot set restored {res_ok}, decode after refill vs before {dok}, free {len(RT.pool.free)} (before {free0}) | tier hit "
           f"{st.get('tier_hit')} miss {st.get('tier_miss')}", flush=True)
     torch.distributed.barrier()
 
