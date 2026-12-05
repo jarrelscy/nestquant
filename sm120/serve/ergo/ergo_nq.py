@@ -382,13 +382,13 @@ except Exception:                                   # unit tests without vLLM
 
 L0, NL = 1, 63                                      # MoE layers 1..63
 PF_DECODE_MAX = int(os.environ.get("ERGO_PF_DECODE_MAX", "512"))
-_PROF = os.environ.get("ERGO_PF_PROF") == "1"
+_PROF = [os.environ.get("ERGO_PF_PROF") == "1"]   # also runtime knob pf_prof (read at layer L0 of each prefill chunk)
 _PT = {}
 
 
 def _tick(name, t0=[0.0]):
     """ERGO_PF_PROF=1: synchronous wall-time buckets for the prefill path (adds syncs; profiling only)"""
-    if not _PROF:
+    if not _PROF[0]:
         return
     torch.cuda.synchronize(); t = time.time()
     if name != "start":
@@ -913,6 +913,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                 fill[0] += m; a0 += m
                 if fill[0] == RC:
                     flush()
+        if L == L0:
+            _PROF[0] = os.environ.get("ERGO_PF_PROF") == "1" or _knob("pf_prof", 0) == 1
         _tick("start")
         tab, lv, h = lmpf_table(L, ly, ids, lv)
         _tick("lmpf_table")
@@ -950,7 +952,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         else:
             res[0].copy_(out); res[1].copy_(tensor_model_parallel_all_reduce(shared))
         _tick("pf_finalize")
-        if _PROF and L == L0 + NL - 1:
+        if _PROF[0] and L == L0 + NL - 1:
             log.info("ergo PF prof (cumulative s): %s", {k: round(v, 2) for k, v in sorted(_PT.items())})
         return res
     if _SPEC_RS and T >= SPEC_RS_MIN:              # spec-decode verify batches: reduce-scatter finalize (T-only branch)
