@@ -725,8 +725,12 @@ class Runtime:
             s.nblk += 1
             if s.nblk % 50 == 0 and s.hit[0]:
                 st = s.X.stats
-                log.info("ergo hot %% of activated (decode): resident %.1f predicted %.1f | %d blk %d swaps | io %.1f GB %.0fs read",
-                         100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"])
+                mkto = -1
+                if _MK:                             # bounded P2P spins that hit MK_SPIN_NS (5 s) since boot; must stay 0
+                    import mk_decode
+                    mkto = mk_decode.ext().timeouts()
+                log.info("ergo hot %% of activated (decode): resident %.1f predicted %.1f | %d blk %d swaps | io %.1f GB %.0fs read | mk_timeouts %d",
+                         100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"], mkto)
         if s.mode != "float":
             return
         if not dec and s.net is not None:          # new request: the net's chain state restarts (pred_train features)

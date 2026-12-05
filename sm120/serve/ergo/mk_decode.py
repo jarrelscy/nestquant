@@ -43,7 +43,11 @@ class Comm:
         Hc = H // TP; f32, i32 = torch.float32, torch.int32
         s.Y = torch.zeros(RMAX, Hc, dtype=f32, device=s.dev)
         s.SS = torch.zeros(8 * TMAX, dtype=f32, device=s.dev)
-        s.agf_max = int(os.environ.get("ERGO_MK_AGF", "0"))   # T <= this: all-gather-full finalize (<= 4)
+        # T <= this: all-gather-full finalize (<= 4). DISABLED in-server: mk_fin_agf has ONE cross-GPU wait then reuses
+        # the recv slab / flagd slot, so a fast rank can start call k+1 and overwrite flagd(e) with e+1 (and the peer's recv
+        # slab) before a slow peer has observed e -> lost wakeup = 5 s bounded spin per hit (+ data race). Test showed a
+        # >5 min spin in test_mk.py. Also slower than mk_fin G32f at T=1-4. Needs an end barrier / double-buffered slots.
+        s.agf_max = int(os.environ.get("ERGO_MK_AGF", "0")) if os.environ.get("ERGO_MK_AGF_UNSAFE") == "1" else 0
         s.Yf = torch.zeros(36, H, dtype=f32, device=s.dev) if s.agf_max else None
         s.SSP = torch.zeros(36 * 8, dtype=f32, device=s.dev)
         s.ctl_fin = torch.zeros(4, dtype=i32, device=s.dev)
