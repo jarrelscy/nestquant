@@ -820,6 +820,8 @@ _MK = os.environ.get("ERGO_MK", "0") == "1"
 _MK_ROUTE = os.environ.get("ERGO_MK_ROUTE", "1") == "1"
 MK_TMAX = 16
 _MKC = [None]
+_MK_RUNS = os.environ.get("ERGO_MK_RUNS", "0") == "1"   # precomputed run table in the NQ decode kernels
+_MK_PERS = int(os.environ.get("ERGO_MK_PERS", "0"))        # persistent NQ decode grid, % of resident blocks (0 = grid)
 _MK_SHOVL = os.environ.get("ERGO_MK_SHOVL", "0") == "1"   # overlay passes x as `shared`; computed here
 SHMOD = {}                                          # layer -> ErgoMoEFeedForward (overlay registers every MoE layer)
 _MKS = {}
@@ -883,12 +885,16 @@ def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps, shmod
         if cnt is not None:
             cnt.index_add_(0, ids.reshape(-1), _count_weights(bad, T))
         xh = x.half(); w = w.float().contiguous()
-    ly.MB.apply()
+    if not _MK_RUNS:
+        ly.MB.apply()
     rows = torch.empty(TOPK * T, H, dtype=torch.float32, device=dev)
     for i in range(0, T, BMAX):
         j = min(T, i + BMAX)
-        decode(ly.table, RT.W, xh[i:j].contiguous() if T > BMAX else xh, ids[i:j].contiguous() if T > BMAX else ids,
-               out=rows[TOPK * i:TOPK * j])
+        xs, ii, oo = (xh[i:j].contiguous() if T > BMAX else xh), (ids[i:j].contiguous() if T > BMAX else ids), rows[TOPK * i:TOPK * j]
+        if _MK_RUNS:                                # mailbox apply + run table once per call (mk_moe.cu)
+            MK.decode2(sys.modules[__name__], ly.table, RT.W, xs, ii, oo, mb=ly.MB, pers=_MK_PERS)
+        else:
+            decode(ly.table, RT.W, xs, ii, out=oo)
     if shmod is not None:
         main.wait_stream(side); shared.record_stream(main)
     return _MKC[0].fin(rows, shared.contiguous(), ids, w, norm_scale, eps)
