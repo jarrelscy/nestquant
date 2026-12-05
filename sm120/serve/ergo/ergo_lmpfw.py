@@ -59,7 +59,26 @@ WMOE_RES = os.environ.get("ERGO_LMPFW_WMOE_RES", "1" if WMOE_ON else "0") == "1"
 WMOE_RMAX = int(os.environ.get("ERGO_LMPFW_WMOE_RMAX", "16384"))   # route rows per expert group (scratch bound)
 CARVE_NBUF = int(os.environ.get("ERGO_LMPFW_CARVE_NBUF", "3"))  # pf_nbuf the carve is sized for (more -> allocator)                                 # exists: per-block CUDA-event timing of exec windows
 GROUP_FILTER = os.environ.get("ERGO_LMPFW_GROUPS", "1") == "1"   # per-layer attention metadata only (0 = all groups)
-MIN_TOK = int(os.environ.get("ERGO_LMPFW_MIN_TOK", os.environ.get("ERGO_LMPF_MIN", "2048")))   # prefill chunks hooked
+_MIN_TOK0 = int(os.environ.get("ERGO_LMPFW_MIN_TOK", os.environ.get("ERGO_LMPFW_MIN_NEW", os.environ.get("ERGO_LMPF_MIN", "2048"))))
+_MT = [None, _MIN_TOK0]
+
+
+def min_tok():
+    """prefill chunks of >= this many new tokens run full 4-bit LMPFW; runtime knob shared with the engine side
+    (/dev/shm/ergo_lmpfw_min_new, change only while idle)"""
+    try:
+        m = os.stat("/dev/shm/ergo_lmpfw_min_new").st_mtime_ns
+    except OSError:
+        return _MIN_TOK0
+    if m != _MT[0]:
+        try:
+            _MT[1] = int(open("/dev/shm/ergo_lmpfw_min_new").read().split()[0]); _MT[0] = m
+        except Exception:
+            return _MIN_TOK0
+    return _MT[1]
+
+
+MIN_TOK = _MIN_TOK0                                    # (boot value; use min_tok() at run time)   # prefill chunks hooked
 
 
 # ---------------- pure helpers (CPU-tested: test_lmpfw_cpu.py) ----------------
@@ -572,13 +591,13 @@ class LMW:
         """annotation for an unannotated step that prefills a chunk of >= MIN_TOK tokens (several requests, or the engine
         hook off): run it as an 'op' step (ring borrowed, hook on) instead of the live hot-set table"""
         ns = getattr(so, "num_scheduled_tokens", None) or {}
-        if not ns or max(ns.values()) < MIN_TOK or getattr(so, "total_num_scheduled_tokens", 0) > s.mnbt:
+        if not ns or max(ns.values()) < min_tok() or getattr(so, "total_num_scheduled_tokens", 0) > s.mnbt:
             return None
         return dict(m="mixed", rid="__mixed__%d" % s.n["op"], start=-1, n=so.total_num_scheduled_tokens, last=True)
 
     def unhooked(s, T):
         """ergo_nq.moe: a prefill chunk of >= MIN_TOK tokens ran without the visit hook (counted, must stay 0)"""
-        if T >= MIN_TOK and not s.active:
+        if T >= min_tok() and not s.active:
             s.n["unhooked"] += 1
             if s.n["unhooked"] <= 5 or s.n["unhooked"] % 100 == 0:
                 log.error("Ergo LMPFW rank %d: prefill chunk of %d tokens ran without the full ring (%d so far)",
