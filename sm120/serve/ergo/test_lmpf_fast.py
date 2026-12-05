@@ -42,9 +42,13 @@ def main():
     for m, env in (("buf", dict(ERGO_LMPF_DIO="0", ERGO_RING_RAM_GB="0")), ("dio", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0")),
                    ("gds", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1")),
                    ("stripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="0", ERGO_STRIPE=a.stripe)),
-                   ("gdsstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_STRIPE=a.stripe))):
+                   ("gdsstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_STRIPE=a.stripe)),
+                   ("async", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="0", ERGO_LMPF_ASYNC="1")),
+                   ("asyncstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="0", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe)),
+                   ("gdsasync", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1")),
+                   ("gdsasyncstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe))):
         if m in modes:
-            os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m); os.environ["ERGO_STRIPE"] = ""
+            os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m); os.environ["ERGO_STRIPE"] = ""; os.environ["ERGO_LMPF_ASYNC"] = "0"
     if "tier" in modes:
         os.environ.update(ERGO_LMPF_DIO="1", ERGO_RING_RAM_NL=str(len(Ls)),
                           ERGO_RING_RAM_GB=str(len(Ls) * a.n * (EN.RAW_B + 8192) / 2**30 * 1.01))
