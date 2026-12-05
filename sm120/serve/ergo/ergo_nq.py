@@ -645,8 +645,11 @@ class Runtime:
             s.net.reset()
         a = 0.5 ** (1.0 / s.hl)
         s.ema = a * s.ema + (1 - a) * c
+        use_net = s.net is not None and _knob("pred", "net") == "net"
         if s.net is not None:
-            S = s.net.step(c)
+            Sn = s.net.step(c)                     # always stepped, so its state is current when switched back on
+        if use_net:
+            S = Sn
         else:
             S = s.ema + 1e-4 * s.pr
         sc = S * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
@@ -733,6 +736,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     from vllm.models.ergo.ops import expert_rmsnorm_weighted_sum
     import types
     T = x.shape[0]; ly = RT.lay[L]; dev = x.device
+    if L == L0 and T > 2 * BMAX and not torch.cuda.is_current_stream_capturing():
+        RT.lmpf_min = _knob("lmpf_min", int(os.environ.get("ERGO_LMPF_MIN", "2048")))
     logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
     w, ids = ergo_route(logits, router_bias, top_k, scale)
     ids = ids.long()
@@ -913,6 +918,15 @@ class LMPF:
 
     def release(s, h):
         ev = torch.cuda.Event(); ev.record(torch.cuda.current_stream()); s.free_ev[h] = ev
+
+
+def _knob(name, default):
+    """runtime override: a file $ERGO_KNOBS/<name> (default /ergobuild/knobs) holding the value"""
+    p = os.path.join(os.environ.get("ERGO_KNOBS", "/ergobuild/knobs"), name)
+    try:
+        return type(default)(open(p).read().strip()) if os.path.exists(p) else default
+    except Exception:
+        return default
 
 
 def lmpf_table(L, ly, ids, lv):
