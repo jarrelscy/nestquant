@@ -128,6 +128,8 @@ fi
 # ANTH=0 = image's stock file)
 ANTH_OV=""
 [ "${ANTH:-1}" = 1 ] && ANTH_OV="-v $HERE/overlays/anthropic/serving.py:/usr/local/lib/python3.14/dist-packages/vllm/entrypoints/anthropic/serving.py:ro"
+# auth middleware that also accepts "x-api-key" (Anthropic clients) next to "Authorization: Bearer"
+ANTH_OV="$ANTH_OV -v $HERE/overlays/auth/authenticate.py:/usr/local/lib/python3.14/dist-packages/vllm/entrypoints/serve/middleware/authenticate.py:ro"
 docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g $DOCKER_OPTS \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -e VLLM_API_KEY="$KEY" \
