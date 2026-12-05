@@ -1244,7 +1244,18 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                             rng.append(cur_)
                         cur_ = (o, nk)
                 rng.append(cur_)
+            wff = _knob("wfin_fused", int(os.environ.get("ERGO_WFIN_FUSED", "0"))) == 1
+            if wff:
+                import pf_fused
+                scf = sc_[c0:c0 + Hc].float().contiguous()
             for o, nk in rng:
+                if wff:                             # one Triton pass (same rounding points, FMA may contract)
+                    sf = WIN["sh_cols"][o:o + nk]; ss = sf.float().square().sum(-1)
+                    torch.distributed.all_reduce(ss, group=pg)
+                    out = torch.empty(nk, Hc, dtype=torch.bfloat16, device=dev)
+                    pf_fused.wfin(nr3[o:o + nk], wt[o:o + nk].contiguous(), sf, torch.rsqrt(ss / H + eps_), scf, out)
+                    WIN["out"][o:o + nk].copy_(tensor_model_parallel_all_gather(out, dim=-1))
+                    continue
                 acc = torch.zeros(nk, Hc, dtype=torch.float32, device=dev)
                 for k in range(TOPK):
                     acc += nr3[o:o + nk, k].float() * wt[o:o + nk, k, None]
