@@ -152,8 +152,9 @@ def work16(EN, dev):
         class W:
             pass
         w = W(); S = 16 * EN.TOPK; f32, i32 = torch.float32, torch.int32; I, H = EN.I, EN.H
-        w.acc_gu = torch.zeros(S * 2 * I, dtype=f32, device=dev); w.h = torch.zeros(S, I, dtype=torch.float16, device=dev)
-        w.acc_d = torch.zeros(S, H, dtype=f32, device=dev)
+        dt = "NQ_DET" in os.environ.get("ERGO_NQ_DEFS", "").split(",")
+        w.acc_gu = torch.zeros(S * 2 * I * (4 if dt else 1), dtype=f32, device=dev); w.h = torch.zeros(S, I, dtype=torch.float16, device=dev)
+        w.acc_d = torch.zeros(S * (8 if dt else 1), H, dtype=f32, device=dev)
         w.cnt_gu = torch.zeros(S * (I // 128), dtype=i32, device=dev); w.cnt_d = torch.zeros(H // 128, dtype=i32, device=dev)
         w.wq = torch.zeros(4, dtype=i32, device=dev)
         w.zd = torch.zeros(S * (I // 128) * 4, dtype=f32, device=dev); w.cnt_h = torch.zeros(S * (I // 128), dtype=i32, device=dev)

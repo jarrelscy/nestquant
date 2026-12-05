@@ -272,9 +272,12 @@ class Work:
 
     def __init__(s, dev):
         S = BMAX * TOPK; f32, i32 = torch.float32, torch.int32
-        s.acc_gu = torch.zeros(S * 2 * I, dtype=f32, device=dev)
+        # NQ_DET (ERGO_NQ_DEFS=NQ_DET): one fp32 plane per split-K slice (K1 H/1024 = 8 planes of S*I, K2 <= 8 planes of
+        # S*H), summed in slice order by the finisher -> bit-reproducible MoE (no float atomics)
+        dt = "NQ_DET" in os.environ.get("ERGO_NQ_DEFS", "").split(",")
+        s.acc_gu = torch.zeros(S * 2 * I * (4 if dt else 1), dtype=f32, device=dev)
         s.h = torch.zeros(S, I, dtype=torch.float16, device=dev)
-        s.acc_d = torch.zeros(S, H, dtype=f32, device=dev)
+        s.acc_d = torch.zeros(S * (8 if dt else 1), H, dtype=f32, device=dev)
         s.cnt_gu = torch.zeros(S * (I // 128), dtype=i32, device=dev); s.cnt_d = torch.zeros(H // 128, dtype=i32, device=dev)
         s.wq = torch.zeros(4, dtype=i32, device=dev)
         s.zd = torch.zeros(S * (I // 128) * 4, dtype=f32, device=dev); s.cnt_h = torch.zeros(S * (I // 128), dtype=i32, device=dev)

@@ -192,6 +192,9 @@ void moe_forward2(torch::Tensor x, torch::Tensor sel, torch::Tensor rw, torch::T
         a.NST = nst;
         int shm = std::max(8 * kslice * 2, std::max(8 * 2 * 128 * 4, sb * 128 * 4));
         int NX = N / 16 / sb, NY = K / kslice;
+#ifdef NQ_DET
+        TORCH_CHECK((mode == 0 ? acc_gu.numel() : acc_d.numel()) >= (int64_t)NY * S * N, "NQ_DET: split-K planes exceed the workspace");
+#endif
         if (!pers)
         {
             kfn f = mode == 0 ? pick<0>(G, cpw) : pick<1>(G, cpw);
