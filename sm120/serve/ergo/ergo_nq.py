@@ -388,8 +388,14 @@ _PROF = [os.environ.get("ERGO_PF_PROF") == "1"]   # also runtime knob pf_prof (r
 _PT = {}
 
 
+_EVT = []                                           # ERGO_PF_EVT=1: (name, cuda event, host time) per _tick, no syncs
+_EVT_ON = os.environ.get("ERGO_PF_EVT") == "1"
+
+
 def _tick(name, t0=[0.0]):
     """ERGO_PF_PROF=1: synchronous wall-time buckets for the prefill path (adds syncs; profiling only)"""
+    if _EVT_ON:
+        e = torch.cuda.Event(enable_timing=True); e.record(); _EVT.append((name, e, time.time()))
     if not _PROF[0]:
         return
     torch.cuda.synchronize(); t = time.time()
@@ -930,8 +936,13 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                 # issue this buffer's reduce-scatter (NCCL runs on its own stream, overlapping the next groups' math);
                 # it is completed when the buffer comes round again or at the end: the same collective order on all ranks
                 inp = buf[:n].view(n, tp, Hc).transpose(0, 1).contiguous()          # [tp, n, Hc]: chunk r -> rank r
+                nx = (k + 1) % nbuf
+                if pend[nx] is not None and os.environ.get("ERGO_PF_FIN_FIRST", "1") == "1":
+                    # complete the other buffer BEFORE issuing this one's RS: finish() ends in a blocking ss all-reduce
+                    # on the NCCL stream, which otherwise queues behind the new RS and stalls compute for a whole RS
+                    finish(nx)
                 w = torch.distributed.reduce_scatter_tensor(outs[k][:n], inp, group=pg, async_op=True)
-                pend[k] = (w, n); cur[0] = (k + 1) % nbuf
+                pend[k] = (w, n); cur[0] = nx
                 if pend[cur[0]] is not None:
                     finish(cur[0])
             elif RS:
