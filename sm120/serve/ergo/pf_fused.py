@@ -394,7 +394,7 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     # ERGO_PFF_THROTTLE=n: the host stays at most n groups ahead of the GPU (event sync releases the GIL). Otherwise it
     # runs far ahead, fills the CUDA launch queue and then blocks inside launches holding the GIL, starving the LMPF
     # loader thread (36 ms of its 65 ms per visit in the TP4 harness).
-    thr = int(os.environ.get("ERGO_PFF_THROTTLE", "2")); gev = []
+    thr = EN._knob("pff_throttle", int(os.environ.get("ERGO_PFF_THROTTLE", "2"))); gev = []   # runtime knob file
     for gi, grp in enumerate(groups):
         if thr > 0 and len(gev) >= thr:
             gev[-thr].synchronize()
