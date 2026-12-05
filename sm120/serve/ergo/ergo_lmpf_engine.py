@@ -17,11 +17,32 @@ Every rank gets the same annotation, so every TP/DCP rank runs the same order.
 Workers write /dev/shm/ergo_lmpfw_ready_<enginepid>_<starttime>_r<rank>.json (W, C, mnbt) once their ring and buffers fit;
 until all ranks have, nothing is granted or annotated (bud single-step prompts need it too: all ranks agree).
 Runtime knobs (re-read when the file's mtime changes): /dev/shm/ergo_lmpfw_min_new, /dev/shm/ergo_lmpfw_bud_min,
-/dev/shm/ergo_lmpfw_budget_s; /dev/shm/ergo_lmpfw_off = off (no new grants or annotations)."""
+/dev/shm/ergo_lmpfw_budget_s; /dev/shm/ergo_lmpfw_off = off (no new grants or annotations).
+
+HOLD (ERGO_LMPFW_HOLD=1, /dev/shm/ergo_lmpfw_hold): a window is also granted while other requests are RUNNING in decode
+  (before: any second running request = no window, mixed ~790 tok/s chunks for the whole prefill). The decoding requests
+  are skipped for that one schedule() call through vLLM's own per-request skip (Request.next_decode_eligible_step, the
+  PP cadence gate: `current_step < next_decode_eligible_step` -> `continue`), restored right after the call. Waiting
+  requests are already held during a grant (the window takes the whole token budget). A request is held for at most
+  ERGO_LMPFW_HOLD_MAX_S (default 120 s) per long prefill; after that this prefill runs mixed (no window) to its end.
+  Two prefilling requests at once -> no window (as before).
+
+LOOKBACK (ERGO_PC_LOOKBACK, default 256 tokens, 0 = off): patches vllm.v1.core.kv_cache_coordinator.replay_boundaries.
+  vLLM retains sliding-window (SWA 512) prefix-cache blocks only as 512-token tails ending at the replay boundaries
+  (prompt end, prompt end - 1 - lookahead) and the request's shared-prefix junction (prefix_cache_retention_interval 0 =
+  the default). The next turn hits at floor(d / 64) * 64 only if a tail ends exactly there (d = first token that
+  differs from this prompt); when the next turn diverges a few tokens BEFORE this prompt's end (Anthropic clients: the
+  volatile <total_tokens> line moved to the last message + the template tail = 24 tokens), it hits only if
+  P mod 64 >= 24 (62.5%), else it falls back to the previous junction (the turn before). The patch adds boundaries
+  P - 32, P - 64, ..., P - LOOKBACK, i.e. tails for every 64-aligned point in the prompt's last LOOKBACK tokens
+  (extra cached SWA blocks per request: LOOKBACK / 32 = 8, evictable, not pinned)."""
 import os,sys,json,time,logging,functools
 ON=os.environ.get('ERGO_LMPFW','0')=='1'
 OFF=os.environ.get('ERGO_LMPFW_OFF','/dev/shm/ergo_lmpfw_off')
 WINDOW=int(os.environ.get('ERGO_LMPFW_WINDOW','65536'))
+LOOKBACK=int(os.environ.get('ERGO_PC_LOOKBACK','256'))
+LOOKBACK_STEP=int(os.environ.get('ERGO_PC_LOOKBACK_STEP','32'))
+HOLD_MAX_S=float(os.environ.get('ERGO_LMPFW_HOLD_MAX_S','120'))
 log=logging.getLogger('vllm.ergonq.lmpfw')   # child of vllm's logger; no vllm import at site time
 
 class Knob:
@@ -38,6 +59,7 @@ class Knob:
             except Exception:return s.dflt
         return s.fv
 MIN_NEW=Knob('ERGO_LMPFW_MIN_NEW',2048,'/dev/shm/ergo_lmpfw_min_new',int)
+HOLD=Knob('ERGO_LMPFW_HOLD','0','/dev/shm/ergo_lmpfw_hold',int)
 BUD_MIN=Knob('ERGO_LMPFW_BUD_MIN',1<<40,'/dev/shm/ergo_lmpfw_bud_min',int)
 BUDGET_S=Knob('ERGO_LMPFW_BUDGET_S',0.0,'/dev/shm/ergo_lmpfw_budget_s',float)
 
@@ -71,7 +93,7 @@ class State:
         except Exception:s.world=1
         try:s.key=key or boot_key()
         except Exception as e:log.warning('Ergo LMPFW: no boot key (%s), off',e);s.dead=True;s.key=''
-        s.rd=None;s.rd_t=0.
+        s.rd=None;s.rd_t=0.;s.held=[];s.hold_t={};s.nohold=None
         log.info('Ergo LMPFW: scheduler hook on (mnbt %d, world %d, window %d, min_new %d, bud_min %d, budget %.2f s, key %s)',
                  s.mnbt,s.world,WINDOW,MIN_NEW(),BUD_MIN(),BUDGET_S(),s.key)
     def ready(s):
@@ -87,13 +109,17 @@ class State:
             W=min(W,int(d.get('W',W)))
         s.rd=W;return W
     def candidate(s,sched):
-        """(request, tokens left) the next schedule() will prefill alone, or None"""
+        """(request, tokens left, decoding running requests to hold) the next schedule() will prefill alone, or None"""
         rs=sched.running
-        if len(rs)>1:return None
-        if rs:
-            r=rs[0]
-            if r.num_computed_tokens>=r.num_prompt_tokens:return None
+        pf=[r for r in rs if r.num_computed_tokens<r.num_prompt_tokens]
+        if len(pf)>1:return None
+        hold=bool(HOLD())
+        if pf:
+            r=pf[0];held=[x for x in rs if x is not r]
         else:
+            r=None;held=list(rs)
+        if held and not hold:return None
+        if r is None:
             if not (sched.waiting or getattr(sched,'skipped_waiting',None)):return None
             try:q=sched._select_waiting_queue_for_scheduling()
             except Exception:q=sched.waiting or None
@@ -102,13 +128,22 @@ class State:
             if getattr(r.status,'name','') not in ('WAITING','PREEMPTED'):return None
         if r.has_encoder_inputs or getattr(r,'lora_request',None) is not None:return None
         if getattr(r,'pooling_params',None) is not None:return None
-        return r,r.num_tokens-r.num_computed_tokens
+        if held:
+            if any(not hasattr(x,'next_decode_eligible_step') for x in held):return None
+            if s.nohold==r.request_id:return None
+            t=time.time()
+            for x in held:
+                if t-s.hold_t.setdefault(x.request_id,t)>HOLD_MAX_S:
+                    s.nohold=r.request_id;s.n['hold_expired']=s.n.get('hold_expired',0)+1
+                    log.info('Ergo LMPFW: %s held > %.0f s, %s prefills mixed from here',x.request_id,HOLD_MAX_S,r.request_id)
+                    return None
+        return r,r.num_tokens-r.num_computed_tokens,held
     def pre(s,sched):
         s.saved=None
         if s.dead or not ON or os.path.exists(OFF):return
         c=s.candidate(sched)
-        if c is None:return
-        r,left=c
+        if c is None:s.hold_t.clear();return
+        r,left,held=c
         if left<=s.mnbt:return                       # (the port had "or left<BUD_MIN()": BUD_MIN = 2^40 with bud off -> no grant ever)
         st=s.req.get(r.request_id)
         if st is not None and st['m'] not in ('full','bud'):return
@@ -125,8 +160,16 @@ class State:
         sc=sched.scheduler_config;spec=sched.vllm_config.speculative_config
         ds=int(getattr(spec,'max_num_new_slots_for_drafting',0) or 0) if spec is not None else 0
         s.saved=(sched.max_num_scheduled_tokens,sched.max_num_running_reqs,sc.max_num_batched_tokens)
-        sched.max_num_scheduled_tokens=w;sched.max_num_running_reqs=max(1,len(sched.running));s.n['grants']+=1
+        # room for exactly the running requests (+ r itself when it is still waiting: it may sit next to held decodes)
+        nrun=len(sched.running)+(0 if any(x is r for x in sched.running) else 1)
+        sched.max_num_scheduled_tokens=w;sched.max_num_running_reqs=max(1,nrun);s.n['grants']+=1
         sc.max_num_batched_tokens=max(sc.max_num_batched_tokens,w+ds)
+        if held:
+            # skip the decoding requests for this call only (schedule() increments current_step first)
+            s.held=[(x,x.next_decode_eligible_step) for x in held]
+            for x in held:x.next_decode_eligible_step=max(x.next_decode_eligible_step,sched.current_step+2)
+            s.n['held_steps']=s.n.get('held_steps',0)+1
+        else:s.hold_t.clear()
     def kv_cap(s,sched,r,w):
         """largest w' <= w (steps of mnbt) whose KV slots fit the free blocks of every pool: sliding-window layers (Ergo
         SWA 512) and the DSpark draft's SWA layers hold KV for every token of the step, so a window needs w tokens of
@@ -161,6 +204,8 @@ class State:
                     d=getattr(m,'req_to_blocks',None)
                     if d is not None:d.pop(probe,None)
     def restore(s,sched):
+        for x,v in s.held:x.next_decode_eligible_step=v
+        s.held=[]
         if s.saved is not None:
             sched.max_num_scheduled_tokens,sched.max_num_running_reqs,sched.scheduler_config.max_num_batched_tokens=s.saved;s.saved=None
     def post(s,sched,out):
@@ -221,7 +266,23 @@ def patch_scheduler(mod):
     C.schedule=schedule;C._nq_lmpf=True
     log.info('Ergo LMPFW: Scheduler.schedule patched')
 
-_TARGETS={'vllm.v1.core.sched.scheduler':patch_scheduler}
+def lookback_boundaries(f0,R=None,step=None):
+    """replay_boundaries wrapper: the stock boundaries + P - step, P - 2 step, ... >= P - R (see LOOKBACK above)"""
+    R=LOOKBACK if R is None else R;step=LOOKBACK_STEP if step is None else step
+    @functools.wraps(f0)
+    def replay_boundaries(num_prompt_tokens,num_hash_lookahead_tokens=0,*a,**k):
+        b=tuple(f0(num_prompt_tokens,num_hash_lookahead_tokens,*a,**k))
+        lo=max(step,num_prompt_tokens-R)
+        return b+tuple(range(num_prompt_tokens-step,lo-1,-step))
+    replay_boundaries._ergo_lookback=(R,step)
+    return replay_boundaries
+
+def patch_coordinator(mod):
+    if LOOKBACK<=0 or getattr(mod.replay_boundaries,'_ergo_lookback',None):return
+    mod.replay_boundaries=lookback_boundaries(mod.replay_boundaries)
+    log.info('Ergo pcache: SWA replay-boundary lookback %d tokens (step %d)',LOOKBACK,LOOKBACK_STEP)
+
+_TARGETS={'vllm.v1.core.sched.scheduler':patch_scheduler,'vllm.v1.core.kv_cache_coordinator':patch_coordinator}
 
 class _Finder:
     """meta-path hook: run the patch right after the target module executes (no early vllm import)"""
@@ -244,6 +305,7 @@ class _Finder:
 def install():
     """standalone install (prefill-borrow off); with NQ_PREFILL_BORROW=1 nq_pb_engine.patch_scheduler chains us"""
     if not ON:return
+    if LOOKBACK<=0:_TARGETS.pop('vllm.v1.core.kv_cache_coordinator',None)
     for n,f in _TARGETS.items():
         if n in sys.modules:f(sys.modules[n])
     if not any(isinstance(f,_Finder) for f in sys.meta_path):sys.meta_path.insert(0,_Finder())

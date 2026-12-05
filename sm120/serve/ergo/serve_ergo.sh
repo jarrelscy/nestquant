@@ -105,6 +105,11 @@ if [ "${PF_PROD:-1}" = 1 ]; then
   PFD="$PFD -e ERGO_LMPFW_WINDOW=131072 -e ERGO_LMPF_ASYNC=1 -e ERGO_LMPFW_WMOE=1 -e ERGO_WFIN_FUSED=1 -e NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-8}"
   # every prefill chunk of >= 256 new tokens runs full 4-bit LMPFW (user, 2026-12-05; runtime knob /dev/shm/ergo_lmpfw_min_new)
   PFD="$PFD -e ERGO_LMPFW_MIN_NEW=${LMPFW_MIN:-256} -e ERGO_LMPFW_MIN_TOK=${LMPFW_MIN:-256}"
+  # a window also next to decoding requests (they skip the window steps, <= 120 s per prefill; runtime knob
+  # /dev/shm/ergo_lmpfw_hold) and SWA prefix-cache tails for every 64-aligned point of the prompt's last 256 tokens
+  # (next-turn divergence just before the prompt end: Anthropic <total_tokens> line). ergo_lmpf_engine.py, CPU test
+  # test_pcache_hold_cpu.py.
+  PFD="$PFD -e ERGO_LMPFW_HOLD=${LMPFW_HOLD:-1} -e ERGO_LMPFW_HOLD_MAX_S=${LMPFW_HOLD_MAX_S:-120} -e ERGO_PC_LOOKBACK=${PC_LOOKBACK:-256}"
   if ls /nvme5/ergonq2/layers/L1/tp0.idx.json >/dev/null 2>&1; then
     PFD="$PFD -e ERGO_STRIPE=/nvme{d}/ergonq2 -e ERGO_LMPF_DQ=1"
   else
