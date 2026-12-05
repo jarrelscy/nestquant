@@ -308,6 +308,137 @@ __global__ void __launch_bounds__(256) mk_fin(FinArgs a)
     }
 }
 
+
+// ---------------- small-T finalize: all-gather of the FULL partial rows, then every rank reduces + normalises locally ----------------
+// For T <= 4 (R = 9T rows): 3 one-destination push phases of [R, H] (fp32 or bf16), one wait, then local work only. No ss
+// round trip and no output all-gather (3 cross-GPU waits -> 1). All ranks sum the same 4 partials in rank order with the
+// same code, so the outputs stay bit-identical across ranks.
+template <bool WIRE16>
+__global__ void __launch_bounds__(256) mk_fin_agf(FinArgs a, float* Yf, float* SSP)
+{
+    __shared__ float sh[8];
+    __shared__ float rs[8];
+    const int me = a.me, T = a.T, H = a.H, R8 = 8 * T, R = 9 * T, G = gridDim.x;
+    const uint32_t e = (uint32_t)(*(volatile int*)&a.ctl[0]) + 1u;
+    const Lay L = lay_of(a.Hc, H);
+    char* my = a.peer.p[me];
+    const size_t slab = (size_t)MK_RMAX * a.Hc * 4;       // bytes per source slot (R * H * 4 <= slab for T <= 4)
+    const int H4 = H / 4;
+    auto src4 = [&](int j, int c4) -> float4 {
+        if (j < R8) return __ldg((const float4*)(a.rows + (size_t)j * H) + c4);
+        const __nv_bfloat162* s2 = (const __nv_bfloat162*)(a.shared + (size_t)(j - R8) * H) + 2 * c4;
+        const float2 x0 = __bfloat1622float2(s2[0]), x1 = __bfloat1622float2(s2[1]);
+        return make_float4(x0.x, x0.y, x1.x, x1.y);
+    };
+    for (int s = 1; s < TP; ++s)
+    {
+        const int d = (me + s) % TP;
+        char* dst = a.peer.p[d] + L.recv + (size_t)me * slab;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < R * H4; i += G * blockDim.x)
+        {
+            const float4 v = src4(i / H4, i % H4);
+            if (WIRE16)
+            {
+                __nv_bfloat162* q = (__nv_bfloat162*)dst + 2 * (size_t)i;
+                q[0] = __floats2bfloat162_rn(v.x, v.y); q[1] = __floats2bfloat162_rn(v.z, v.w);
+            }
+            else ((float4*)dst)[i] = v;
+        }
+        flag_block(a.peer.p[d], L.flagd, me, e);
+        if (s < TP - 1) gbar(a.ctl);
+    }
+    wait_all(my, L.flagd, me, e, G);
+    // reduce: item (row j, chunk q of 8 x 1024 columns); partial ss per (row, chunk)
+    for (int it = blockIdx.x; it < R * 8; it += G)
+    {
+        const int j = it / 8, q = it % 8;
+        float ssl = 0.f;
+        for (int c4 = q * 256 + threadIdx.x; c4 < (q + 1) * 256; c4 += blockDim.x)
+        {
+            float acc[4] = {0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int s = 0; s < TP; ++s)
+            {
+                float4 v;
+                if (s == me)
+                {
+                    v = src4(j, c4);
+                    if (WIRE16)
+                    {
+                        v.x = __bfloat162float(__float2bfloat16_rn(v.x)); v.y = __bfloat162float(__float2bfloat16_rn(v.y));
+                        v.z = __bfloat162float(__float2bfloat16_rn(v.z)); v.w = __bfloat162float(__float2bfloat16_rn(v.w));
+                    }
+                }
+                else if (WIRE16)
+                {
+                    const __nv_bfloat162* r = (const __nv_bfloat162*)(my + L.recv + (size_t)s * slab) + 2 * ((size_t)j * H4 + c4);
+                    const float2 x0 = __bfloat1622float2(__ldcg(r)), x1 = __bfloat1622float2(__ldcg(r + 1));
+                    v = make_float4(x0.x, x0.y, x1.x, x1.y);
+                }
+                else v = __ldcg((const float4*)(my + L.recv + (size_t)s * slab) + (size_t)j * H4 + c4);
+                acc[0] += v.x; acc[1] += v.y; acc[2] += v.z; acc[3] += v.w;
+            }
+            __stcg((float4*)(Yf + (size_t)j * H) + c4, make_float4(acc[0], acc[1], acc[2], acc[3]));
+            ssl += acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2] + acc[3] * acc[3];
+        }
+        ssl = block_sum(ssl, sh);
+        if (threadIdx.x == 0) SSP[it] = ssl;
+    }
+    gbar(a.ctl);
+    // normalise + weighted sum: item (token t, chunk q)
+    for (int it = blockIdx.x; it < T * 8; it += G)
+    {
+        const int t = it / 8, q = it % 8;
+        if (threadIdx.x < 8)
+        {
+            const int j = t * 8 + threadIdx.x; float s2 = 0.f;
+            for (int p = 0; p < 8; ++p) s2 += __ldcg(SSP + j * 8 + p);
+            rs[threadIdx.x] = rsqrtf(s2 / (float)H + a.eps);
+        }
+        __syncthreads();
+        for (int c2 = q * 512 + threadIdx.x; c2 < (q + 1) * 512; c2 += blockDim.x)
+        {
+            float s0 = 0.f, s1 = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+            {
+                const float2 y = __ldcg((const float2*)(Yf + (size_t)(t * 8 + k) * H) + c2);
+                const float2 c = __ldg((const float2*)(a.scale + (size_t)a.ids[t * 8 + k] * H) + c2);
+                const float wk = a.w[t * 8 + k];
+                const float2 n = __bfloat1622float2(__floats2bfloat162_rn(y.x * rs[k] * c.x, y.y * rs[k] * c.y));
+                s0 += n.x * wk; s1 += n.y * wk;
+            }
+            const float2 o = __bfloat1622float2(__floats2bfloat162_rn(s0, s1));
+            ((float2*)(a.out + (size_t)t * H))[c2] = o;
+            ((float2*)(a.out + ((size_t)T + t) * H))[c2] = __ldcg((const float2*)(Yf + (size_t)(R8 + t) * H) + c2);
+        }
+        __syncthreads();
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        __threadfence();
+        if (atomicAdd(a.ctl + 3, 1) == (int)gridDim.x - 1) { a.ctl[3] = 0; __threadfence(); atomicExch(a.ctl, (int)e); }
+    }
+}
+void fin_agf(std::vector<int64_t> peer, int64_t me, torch::Tensor rows, torch::Tensor shared, torch::Tensor ids, torch::Tensor w,
+             torch::Tensor scale, double eps, torch::Tensor out, torch::Tensor Yf, torch::Tensor SSP, torch::Tensor ctl, int64_t G, int64_t wire16)
+{
+    const int T = shared.size(0), H = shared.size(1);
+    TORCH_CHECK(T >= 1 && T <= 4 && H == 8192 && G >= 1 && G <= MK_GMAX, "mk_fin_agf: T <= 4, H 8192");
+    TORCH_CHECK(Yf.numel() >= (int64_t)9 * T * H && SSP.numel() >= (int64_t)9 * T * 8, "agf scratch");
+    TORCH_CHECK(rows.scalar_type() == at::kFloat && rows.is_contiguous() && shared.scalar_type() == at::kBFloat16 && shared.is_contiguous(), "agf in");
+    FinArgs a{};
+    a.peer = peers_of(peer); a.me = me; a.T = T; a.H = H; a.Hc = H / TP;
+    a.rows = (const float*)rows.data_ptr(); a.shared = (const __nv_bfloat16*)shared.data_ptr();
+    a.ids = (const int64_t*)ids.data_ptr(); a.w = (const float*)w.data_ptr(); a.scale = (const float*)scale.data_ptr();
+    a.eps = (float)eps; a.out = (float*)out.data_ptr(); a.ctl = (int*)ctl.data_ptr(); a.psync = 1;
+    auto st = at::cuda::getCurrentCUDAStream();
+    if (wire16) mk_fin_agf<true><<<G, 256, 0, st>>>(a, (float*)Yf.data_ptr(), (float*)SSP.data_ptr());
+    else mk_fin_agf<false><<<G, 256, 0, st>>>(a, (float*)Yf.data_ptr(), (float*)SSP.data_ptr());
+    cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "mk_fin_agf: ", cudaGetErrorString(e));
+}
+
 // one-shot bf16 all-reduce: grid NB blocks over n elements (n % 8 == 0); fp32 sum in rank order -> bf16
 struct ArArgs { Peers peer; int me, n, H, Hc, mode; const __nv_bfloat16* in; __nv_bfloat16* out; int* ctl; };
 __global__ void __launch_bounds__(256) mk_ar(ArArgs a)
@@ -862,5 +993,5 @@ void ar(std::vector<int64_t> peer, int64_t me, torch::Tensor in, torch::Tensor o
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("region_bytes", &region_bytes); m.def("timeouts", &timeouts); m.def("ipc_alloc", &ipc_alloc); m.def("ipc_open", &ipc_open);
-    m.def("fin", &fin); m.def("ar", &ar); m.def("route", &route); m.def("router", &router); m.def("push", &push); m.def("pingpong", &pingpong); m.def("arrn", &arrn); m.def("resnorm", &resnorm);
+    m.def("fin", &fin); m.def("fin_agf", &fin_agf); m.def("ar", &ar); m.def("route", &route); m.def("router", &router); m.def("push", &push); m.def("pingpong", &pingpong); m.def("arrn", &arrn); m.def("resnorm", &resnorm);
 }
