@@ -2,6 +2,7 @@
 
 ERGO_MK=1 turns on the decode paths in ergo_nq.moe (default off). Knobs:
   ERGO_MK_G      persistent grid of mk_fin (<= 64 blocks), default 32
+  ERGO_MK_AGF    T <= this (max 4) uses the all-gather-full finalize mk_fin_agf (1 cross-GPU wait), default 0 = off
   ERGO_MK_WIRE   fp32 (default, partial sums exact as NCCL fp32) | bf16 (half the PCIe bytes, partials bf16-rounded)
   ERGO_MK_AR     1 = attention wo all-reduce through mk_ar (needs the overlay hook), default 0
   ERGO_MK_AR_NB  blocks of mk_ar, default 16
@@ -42,6 +43,9 @@ class Comm:
         Hc = H // TP; f32, i32 = torch.float32, torch.int32
         s.Y = torch.zeros(RMAX, Hc, dtype=f32, device=s.dev)
         s.SS = torch.zeros(8 * TMAX, dtype=f32, device=s.dev)
+        s.agf_max = int(os.environ.get("ERGO_MK_AGF", "0"))   # T <= this: all-gather-full finalize (<= 4)
+        s.Yf = torch.zeros(36, H, dtype=f32, device=s.dev) if s.agf_max else None
+        s.SSP = torch.zeros(36 * 8, dtype=f32, device=s.dev)
         s.ctl_fin = torch.zeros(4, dtype=i32, device=s.dev)
         s.ctl_ar = torch.zeros(4, dtype=i32, device=s.dev)
         s.G = int(os.environ.get("ERGO_MK_G", "32"))
@@ -49,11 +53,17 @@ class Comm:
         s.wire16 = int(os.environ.get("ERGO_MK_WIRE", "fp32") == "bf16")
         s.ar_nb = int(os.environ.get("ERGO_MK_AR_NB", "16"))
 
-    def fin(s, rows, shared, ids, w, scale, eps, out=None, G=None, wire16=None, psync=None):
+    def fin(s, rows, shared, ids, w, scale, eps, out=None, G=None, wire16=None, psync=None, agf=None):
         """rows f32 [8T, H] (route partials, route row = t*8+k), shared bf16 [T, H] partial, ids i64 [T, 8],
         w f32 [T, 8], scale f32 [NE, H] -> out f32 [2, T, H] = (routed bf16-exact, shared all-reduced)"""
         T = shared.shape[0]
         out = torch.empty(2, T, s.H, dtype=torch.float32, device=rows.device) if out is None else out
+        if agf if agf is not None else T <= s.agf_max:
+            if s.Yf is None:
+                s.Yf = torch.zeros(36, s.H, dtype=torch.float32, device=rows.device)
+            ext().fin_agf(s.peer, s.me, rows, shared, ids, w, scale, float(eps), out, s.Yf, s.SSP, s.ctl_fin,
+                          s.G if G is None else G, s.wire16 if wire16 is None else wire16)
+            return out
         ext().fin(s.peer, s.me, rows, shared, ids, w, scale, float(eps), out, s.Y, s.SS, s.ctl_fin,
                   s.G if G is None else G, s.wire16 if wire16 is None else wire16,
                   int(T >= s.psync_min if psync is None else psync))
