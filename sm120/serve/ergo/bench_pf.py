@@ -48,6 +48,8 @@ def main():
     Wa = torch.empty(a.G, EN.I, EN.H, dtype=torch.float16, device=dev)
     Wd = torch.empty(a.G, EN.H, EN.I, dtype=torch.float16, device=dev)
     lrp = ly.lrpad.to(dev)
+    lrq = PF.lrpad_dev(ly, torch.full_like(lrp, 7.0), EN.H, EN.I); torch.cuda.synchronize()
+    print(f"lrpad_dev == lrpad: {bool(torch.equal(lrq, lrp))}", flush=True)
     N = T * EN.TOPK
     outs = {}
 
