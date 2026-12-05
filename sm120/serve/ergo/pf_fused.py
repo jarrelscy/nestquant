@@ -283,6 +283,9 @@ def seg_tiles(sgroups, BM):
     return out
 
 
+_GEMM = ["triton"]                               # expert GEMM backend of the current call (ERGO_PFF_GEMM / knob pff_gemm)
+
+
 def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, sc_all, amx, sumax, z_all, lrp, l4f,
               out, ws, H, I, prof=None):
     """one expert group: n route rows (expert-sorted; tok/eg int32 [n]); writes bf16 rows into out[:n] (row stride
@@ -296,7 +299,7 @@ def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, 
         if prof is not None:
             e = torch.cuda.Event(enable_timing=True); e.record(); evs.append(e)
     mark()
-    cub = os.environ.get("ERGO_PFF_GEMM", "triton") == "cublas"
+    cub = _GEMM[0] == "cublas"
     _prep_up[(triton.cdiv(n, C.PREP_BM),)](x, tok, eg, sc_all, amx, sumax, HP, xs, s1, n, sxt, scw, H=H, BM=C.PREP_BM,
                                           SMALL=cub, num_warps=4)
     if cub:
@@ -371,6 +374,8 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     lrp: device copy of ly.lrpad [NE, 4, 3H+3I] fp16. prof: optional dict name -> list of (start, end) cuda events."""
     import numpy as np
     NE, TOPK, H, I = EN.NE, EN.TOPK, EN.H, EN.I
+    import os
+    _GEMM[0] = EN._knob("pff_gemm", os.environ.get("ERGO_PFF_GEMM", "triton"))   # runtime knob (idle only)
     T = x.shape[0]; dev = x.device; G = Wa.shape[0]
     table = ly.table if table is None else table
     x = x.contiguous()
@@ -452,7 +457,7 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
         e1 = ev() if prof is not None else None
         a0, a1 = gr0[gi], gr1[gi]; n = a1 - a0
         tup = tl_all[:, ou[gi]:ou[gi + 1]]; tdn = tl_all[:, nu_tot + od[gi]:nu_tot + od[gi + 1]]
-        if os.environ.get("ERGO_PFF_GEMM", "triton") == "cublas":
+        if _GEMM[0] == "cublas":
             if "u16" not in ws:
                 ws["u16"] = torch.empty(R, I, dtype=torch.float16, device=dev)
                 ws["y16"] = torch.empty(R, H, dtype=torch.float16, device=dev)
