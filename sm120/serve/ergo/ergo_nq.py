@@ -598,9 +598,11 @@ class Runtime:
                 s.W = Work(s.dev)
                 s.pfx = dict(Wa=None, Wd=None)
                 s.lmpf = None; s.lmpf_min = int(os.environ.get("ERGO_LMPF_MIN", "2048"))
-                if os.environ.get("ERGO_LMPF", "1") == "1":
-                    s.lmpf = (__import__("lmpf_fast").make(sys.modules[__name__]) if os.environ.get("ERGO_LMPF_IMPL", "fast") == "fast"
-                              else LMPF)(s, min(NE - s.nhot, int(os.environ.get("ERGO_LMPF_RING", "96"))))
+                if os.environ.get("ERGO_LMPF", "1") == "1" or _LMPFW:
+                    # ERGO_LMPFW: no per-chunk ring (n = 0, no device buffer); the object is only the loader (native
+                    # O_DIRECT reads + RAM tier) that ergo_lmpfw rebases onto its borrowed slots
+                    s.lmpf = (__import__("lmpf_fast").make(sys.modules[__name__]) if (os.environ.get("ERGO_LMPF_IMPL", "fast") == "fast" or _LMPFW)
+                              else LMPF)(s, 0 if _LMPFW else min(NE - s.nhot, int(os.environ.get("ERGO_LMPF_RING", "96"))))
                     log.info("ergo NQ rank %d: layer-major prefill ring 2 x %d slots (%.1f GiB), >= %d tokens", rank,
                              s.lmpf.n, 2 * s.lmpf.n * SLOT_B / 2**30, s.lmpf_min)
                 log.info("ergo NQ rank %d: %d level-4 slots (%.1f GiB), %d per layer", rank, nslot, nslot * SLOT_B / 2**30, s.nhot)
@@ -813,6 +815,7 @@ class NetPredictor:
 
 
 RT = Runtime()
+_LMPFW = os.environ.get("ERGO_LMPFW", "0") == "1"
 LMW = [None]                                        # ergo_lmpfw.LMW (windowed layer-major prefill, ERGO_LMPFW=1)
 
 # ---- decode megakernel (ERGO_MK=1, default off): fused router epilogue + P2P MoE finalize for T <= 16 tokens ----
@@ -1261,6 +1264,10 @@ def _knob(name, default):
 def lmpf_table(L, ly, ids, lv):
     """layer-major prefill hook: (table, levels, ring half or None)"""
     lm = RT.lmpf
+    if _LMPFW:                                      # windowed LMPF build: no per-chunk ring (ergo_lmpfw hook only)
+        if LMW[0] is not None and not _WARM[0] and not torch.cuda.is_current_stream_capturing():
+            LMW[0].unhooked(ids.shape[0])
+        return ly.table, lv, None
     if lm is None or ids.shape[0] < RT.lmpf_min or _WARM[0]:   # no async ring loads while vLLM warms up / captures
         return ly.table, lv, None
     return lm.table(L, ly, ids, lv)
