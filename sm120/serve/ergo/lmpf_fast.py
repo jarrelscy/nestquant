@@ -530,6 +530,8 @@ def make(EN):
             s.tpre = threading.Thread(target=run, name="ergo-tier-prefill", daemon=True); s.tpre.start()
 
         def _load(s, h, L, ex):
+            if s.dio and s.nio is not None and os.environ.get("ERGO_LMPF_ASYNC", "0") == "1":
+                return s._load_async(h, L, ex)
             import time
             torch.cuda.set_device(s.rt.dev)
             T0 = time.time()
@@ -620,6 +622,105 @@ def make(EN):
                 s.stats["t_launch"] = s.stats.get("t_launch", 0.0) + time.time() - tl_
             ev = torch.cuda.Event(); ev.record(s.st)
             ev.synchronize() if os.environ.get("ERGO_LMPF_TIMEDONE") == "1" else None
+            s.stats["t_total"] = s.stats.get("t_total", 0.0) + time.time() - T0
+            s.stats["bytes"] += len(ex) * RAW_B
+            return ev
+
+        def _load_async(s, h, L, ex):
+            """= _load (same staging sets, same copies/repack, bit-identical) with the reads of batch b+1 issued as soon
+            as batch b's reads are done (native call on a reader thread, GIL released), BEFORE batch b's copies are
+            launched; batch b+1's job lists are built while batch b's reads are in flight. Removes the Python/GIL gap
+            between consecutive read batches (the drives idled between batches under main-thread GIL load)."""
+            import time
+            from concurrent.futures import ThreadPoolExecutor
+            if not hasattr(s, "rio"):
+                s.rio = ThreadPoolExecutor(1)
+            torch.cuda.set_device(s.rt.dev)
+            T0 = time.time()
+            if s.free_ev[h] is not None:
+                s.free_ev[h].synchronize()
+            T1 = time.time(); s.stats["t_free"] = s.stats.get("t_free", 0.0) + T1 - T0
+            ly = s.rt.lay[L]; nb = len(s.hb); dev = torch.cuda.current_device()
+            ioth = int(os.environ.get("ERGO_LMPF_IOTH", "16"))
+            evs = [None, None]
+            B = list(range(0, len(ex), nb))
+
+            def prep(bi):
+                k = bi & 1; hb = s.hbs[k]; b0 = B[bi]; grp = ex[b0:b0 + nb]
+                srcs, JG, JP = [], [[], [], [], [], []], [[], [], [], []]
+                ng = 0
+                for j, e in enumerate(grp):
+                    row, need = s._src(L, e)
+                    if row is None and s.gds is not None:
+                        gb0, go = s.grow[k][j]
+                        srcs.append(gb0 + go); s.stats["tier_miss"] += 1; ng += 1
+                        for k_, a, m_, base in s._spans(ly, L, e):
+                            JG[0].append(s._ghp(k_)); JG[1].append(gb0); JG[2].append(go + base); JG[3].append(a)
+                            JG[4].append(m_)
+                        continue
+                    if row is None:
+                        row = hb[j]; s.stats["tier_miss"] += 1
+                    elif not need:
+                        s.stats["tier_hit"] += 1
+                    srcs.append(row)
+                    if need:
+                        for k_, a, m_, base in s._spans(ly, L, e):
+                            JP[0].append(s._fdp(k_)); JP[1].append(a); JP[2].append(m_); JP[3].append(row.data_ptr() + base)
+                s.stats["gds_reads"] = s.stats.get("gds_reads", 0) + ng
+                return grp, srcs, JG, JP
+
+            def reads(JG, JP):
+                t = time.time(); bad = 0
+                if JG[0]:
+                    bad += s.gds.gds_batch(JG[0], JG[1], JG[2], JG[3], JG[4], dev, s.gthreads)
+                if JP[0]:
+                    bad += s.nio.pread_batch(JP[0], JP[1], JP[2], JP[3], ioth)
+                return bad, time.time() - t
+
+            def submit(bi):
+                k = bi & 1
+                if evs[k] is not None:
+                    tq = time.time()
+                    evs[k].synchronize()                 # the GPU has consumed this staging set (2 batches ago)
+                    s.stats["t_evsync"] = s.stats.get("t_evsync", 0.0) + time.time() - tq
+                return s.rio.submit(reads, P[bi][2], P[bi][3])
+
+            P = {0: prep(0)}; F = {0: submit(0)}
+            for bi, b0 in enumerate(B):
+                k = bi & 1
+                if bi + 1 < len(B):
+                    P[bi + 1] = prep(bi + 1)             # job lists of b+1 while b's reads run
+                tw = time.time()
+                bad, dt = F.pop(bi).result()
+                s.stats["t_rwait"] = s.stats.get("t_rwait", 0.0) + time.time() - tw
+                assert bad == 0, ("lmpf async read failed", ly.f.path, bad)
+                s.stats["read_s"] += dt
+                if bi + 1 < len(B):
+                    F[bi + 1] = submit(bi + 1)           # next reads go out before this batch's copies launch
+                grp, srcs, _, _ = P.pop(bi)
+                tl_ = time.time()
+                with torch.cuda.stream(s.st):
+                    m = len(grp); G_ = s.gbt[k]; D, S_, N_ = [], [], []
+                    for j, e in enumerate(grp):
+                        row = srcs[j]; g0 = G_[j].data_ptr()
+                        rp = row if isinstance(row, int) else row.data_ptr()
+                        (ou, _), (od, _) = ly.p4src[e]
+                        D += [g0, g0 + RAW_UP]; S_ += [rp + ou % AL, rp + UPS + od % AL]
+                        N_ += [RAW_UP, RAW_DN]
+                    if s.gds is not None:
+                        rc = s.gds.copy_batch(D, S_, N_, s.st.cuda_stream)
+                    else:
+                        rc = s.nio.h2d_batch(D, S_, N_, s.st.cuda_stream)
+                    assert rc == 0, ("lmpf h2d_batch failed", rc)
+                    sl = s.buf[h, b0:b0 + m]
+                    sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B].zero_()
+                    R = EN.nqr()
+                    R.repack(G_[:m, :RAW_UP], ly.inv["up"], EN.NREC, EN.BITS_UP, sl[:, :EN.P4UP_B], EN.NREC, 0)
+                    R.repack(G_[:m, RAW_UP:RAW_B], ly.inv["down"], EN.NREC, EN.BITS_DN,
+                             sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B], EN.NREC, 0)
+                    evs[k] = torch.cuda.Event(); evs[k].record(s.st)
+                s.stats["t_launch"] = s.stats.get("t_launch", 0.0) + time.time() - tl_
+            ev = torch.cuda.Event(); ev.record(s.st)
             s.stats["t_total"] = s.stats.get("t_total", 0.0) + time.time() - T0
             s.stats["bytes"] += len(ex) * RAW_B
             return ev
