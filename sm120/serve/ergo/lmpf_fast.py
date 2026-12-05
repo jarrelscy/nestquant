@@ -349,7 +349,7 @@ def make(EN):
             cand = [int(e) for e in np.argsort(-pr) if not hot[e]]
             top = cand[:s.n]
             if s.tier is None:
-                return top
+                return s.order(L, top)
             slack = int(os.environ.get("ERGO_RING_SLACK", "0"))   # 32 cost L4 share 0.71 -> 0.60
             ext = [e for e in cand[s.n:s.n + slack] if (L, e) in s.tmap]
             if ext:
@@ -358,7 +358,36 @@ def make(EN):
                 if k:
                     drop = set(nonres[len(nonres) - k:])
                     top = [e for e in top if e not in drop] + ext[:k]
-            return top
+            return s.order(L, top)
+
+        def order(s, L, ex):
+            """ERGO_STRIPE_ORDER=1 (with ERGO_STRIPE): ring order such that every read batch of nb experts holds the drives'
+            misses in proportion to drive speed (smooth weighted round robin over per-drive miss queues), RAM-tier rows
+            spread evenly between them: a batch ends when its slowest drive's share lands, so equal per-drive times per
+            batch keep all 4 drives busy. Order only (the table maps experts by this list): same slots, bit-identical."""
+            if not s.stripe or os.environ.get("ERGO_STRIPE_ORDER", "0") != "1":
+                return ex
+            ix = s._sidx(L); w = {int(k): float(v) for k, v in ix["w"].items()}
+            hits, q = [], {d: [] for d in w}
+            for e in ex:
+                if s.tier is not None and (L, e) in s.tmap:
+                    hits.append(e)
+                else:
+                    q[ix["map"][str(e)][0]].append(e)
+            cur = {d: 0.0 for d in w}; tot = sum(w.values()); miss = []
+            while any(q.values()):
+                live = [d for d in w if q[d]]
+                for d in live:
+                    cur[d] += w[d]
+                d = max(live, key=lambda x: cur[x]); cur[d] -= sum(w[x] for x in live); miss.append(q[d].pop(0))
+            if not hits:
+                return miss
+            n = len(miss) + len(hits)               # hits at evenly spaced positions, misses keep their WRR order
+            key = [((i + 0.5) * n / len(hits), 0, e) for i, e in enumerate(hits)] + \
+                  [((i + 0.5) * n / max(len(miss), 1), 1, e) for i, e in enumerate(miss)]
+            out = [e for _, _, e in sorted(key)]
+            assert sorted(out) == sorted(ex)
+            return out
 
         def table(s, L, ly, ids, lv):
             if not hasattr(s, "lastc"):
