@@ -665,6 +665,8 @@ class Runtime:
                          st["visits"], st["routes4"] / st["routes"], st["bytes"] / 1e9, st["wait"], st["sync"],
                          (torch.cuda.max_memory_allocated(s.dev) - getattr(s, "mem_base", 0)) / 2**30, torch.cuda.memory_reserved(s.dev) / 2**30,
                          torch.cuda.mem_get_info(s.dev)[0] / 2**30)
+                if "tier_hit" in st:
+                    log.info("ergo LMPF RAM tier: hit %d fill %d miss %d", st["tier_hit"], st["tier_fill"], st["tier_miss"])
             return
         pend = getattr(s, "_pend", None)
         if pend is not None and pend[1].query():   # previous block's counts have landed on the host (no sync)
