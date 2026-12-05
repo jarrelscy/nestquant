@@ -83,6 +83,7 @@ def worker(r, a):
             tab[e] = ly.rows(4, sl[j].data_ptr(), e)[0].to(dev)
         ftab[L] = tab
     orig_tab = {L: RT.lay[L].table for L in Ls}
+    RT.lmpf_min = 1 << 30                       # reference: no per-chunk ring (it would prefetch layers not loaded)
     with torch.inference_mode():
         for k in range(K):
             x = xs[k]
