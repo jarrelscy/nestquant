@@ -74,7 +74,7 @@ fi
 # device attributes from udev (without it: "GPUDirect Storage not supported on current file").
 if [ "${GDS:-0}" = 1 ]; then
   CUFILE=${CUFILE:-/data/Jarrel/nq-gds/v119/root/usr/local/cuda-13.4/targets/x86_64-linux}
-  CUFILE_JSON=${CUFILE_JSON:-/data/Jarrel/nq-gds/v119/cufile_p2pdma.json}
+  CUFILE_JSON=${CUFILE_JSON:-/data/Jarrel/nq-gds/v119/cufile_p2pdma_ctr.json}
   EXTRA_ENV="-e ERGO_GDS=1 -e CUFILE_USE_PCIP2PDMA=1 -e CUFILE_ENV_PATH_JSON=/opt/cufile.json -e CUFILE_LOGFILE_PATH=/ergobuild/cufile.log -v $CUFILE:/opt/cufile:ro -v $CUFILE_JSON:/opt/cufile.json:ro -v /run/udev:/run/udev:ro $EXTRA_ENV"
 fi
 docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g $DOCKER_OPTS \
