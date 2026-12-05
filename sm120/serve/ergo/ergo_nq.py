@@ -1105,7 +1105,8 @@ def hook_worker():
             if n:
                 ns = dict(getattr(so, "num_scheduled_tokens", {}) or {})
                 nreq = len(ns) or 1
-                RT.on_step(n, nreq, prefill=max(ns.values() or [1]) > 2 * BMAX)
+                with torch.inference_mode():        # RT.cnt / pinned count buffers may be inference tensors
+                    RT.on_step(n, nreq, prefill=max(ns.values() or [1]) > 2 * BMAX)
         except Exception:
             log.exception("ergo predictor step failed")
         return r
