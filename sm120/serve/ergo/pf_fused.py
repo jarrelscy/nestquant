@@ -1,0 +1,269 @@
+"""Fused prefill MoE kernels for the Ergo NQ routed experts (ERGO_PF_IMPL=fused; default off until gated).
+
+Same math as ergo_nq.prefill_rows (per routed expert e, rows = its route rows, this rank's I = 1024 columns):
+  u  = Had(Had(x * su_u) Qu^T) * sv_u + (x Vu^T) Uu          Uu = U2u + [lv4] U4u
+  a  = relu(u)^2
+  y  = Had(Had(a * su_d) Qd^T) * sv_o + (a Vd^T) Ud          Ud = U2d + [lv4] U4d
+with Q* the pf_decode'd fp16 weights (rotated domain) and Had = blockwise WHT128. Instead of ~20 elementwise fp32
+passes over [rows, H] per group, three Triton kernels per expert group:
+  _prep_up : xs = fp16(Had(x[tok] * su_u) / s1) with an exact power-of-two row scale s1 (bounded from max|x| max|su|)
+  _up      : grouped GEMM xs @ Qu^T; epilogue *s1 -> Had -> *sv_u -> + z Uu -> relu^2 -> (a Vd^T partials) ->
+             Had(a * su_d) (fp32) + per-128-block row amax
+  _down    : grouped GEMM fp16(hr / s2) @ Qd^T; epilogue *s2 -> Had -> *sv_o -> + zd Ud -> bf16 route rows
+Hadamards in the epilogues are tensor-core dots of the fp16-rounded block (exact power-of-two row scale, max in
+[2^14, 2^15)) against the +-1 matrix: the same 10-bit mantissa rounding as the TF32 Hadamards of the gmm path.
+"""
+import torch, triton, triton.language as tl
+
+RSQ = 0.08838834764831845           # 1 / sqrt(128)
+
+
+@triton.jit
+def _p2(m):
+    """exact power of two <= m (m > 0 normal fp32)"""
+    b = tl.cast(tl.maximum(m, 1e-30), tl.int32, bitcast=True) & 0x7F800000
+    return tl.cast(b, tl.float32, bitcast=True)
+
+
+@triton.jit
+def _had(v, HP):
+    """rows of v fp32 [BM, 128] -> Had128 (normalised) fp32; HP = +-1 fp16 [128, 128]"""
+    s = _p2(tl.max(tl.abs(v), 1)) * 6.103515625e-05          # 2^-14: |v| / s in [2^14, 2^15)
+    q = (v / s[:, None]).to(tl.float16)
+    return tl.dot(q, HP) * (s * 0.08838834764831845)[:, None]
+
+
+@triton.jit
+def _prep_up(X, TOK, EG, SC, AMX, SUMAX, HP, XS, S1, n, sxt, scw, H: tl.constexpr, BM: tl.constexpr):
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM); msk = rm < n
+    tok = tl.load(TOK + rm, mask=msk, other=0).to(tl.int64)
+    e = tl.load(EG + rm, mask=msk, other=0).to(tl.int64)
+    bnd = tl.load(AMX + tok, mask=msk, other=1.0) * tl.load(SUMAX + e, mask=msk, other=1.0) * 11.3137085
+    s1 = _p2(bnd) * 0.0009765625                               # |Had(x su)| / s1 < 2^11
+    tl.store(S1 + rm, s1, mask=msk)
+    c = tl.arange(0, 128)
+    hp = tl.load(HP + c[:, None] * 128 + c[None, :])
+    rml = rm.to(tl.int64)
+    for kb in range(0, H, 128):
+        xv = tl.load(X + tok[:, None] * sxt + kb + c[None, :], mask=msk[:, None], other=0.).to(tl.float32)
+        su = tl.load(SC + e[:, None] * scw + kb + c[None, :], mask=msk[:, None], other=0.).to(tl.float32)
+        v = _had(xv * su, hp)
+        tl.store(XS + rml[:, None] * H + kb + c[None, :], (v / s1[:, None]).to(tl.float16), mask=msk[:, None])
+
+
+@triton.jit
+def _up(XS, W, TJ, TM0, TM1, GE, S1, SC, ZA, LRP, L4, HP, HR, AMB, ZDP, TOK,
+        scw, lrw, zaw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr):
+    NB: tl.constexpr = I // 128
+    pid = tl.program_id(0)
+    pm = pid // NB; pn = pid % NB
+    j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
+    rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
+    rn = pn * 128 + tl.arange(0, 128); rk = tl.arange(0, BK)
+    a_p = XS + rml[:, None] * H + rk[None, :]
+    w_p = W + j * (I * H) + rn[None, :].to(tl.int64) * H + rk[:, None]
+    acc = tl.zeros((BM, 128), dtype=tl.float32)
+    for k in range(0, H, BK):
+        a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
+        acc = tl.dot(a, b, acc)
+        a_p += BK; w_p += BK
+    c = tl.arange(0, 128)
+    hp = tl.load(HP + c[:, None] * 128 + c[None, :])
+    acc = acc * tl.load(S1 + rm, mask=msk, other=1.0)[:, None]
+    e = tl.load(GE + j).to(tl.int64)
+    acc = _had(acc, hp) * tl.load(SC + e * scw + H + rn).to(tl.float32)[None, :]
+    tok = tl.load(TOK + rm, mask=msk, other=0).to(tl.int64)
+    l4 = tl.load(L4 + e)
+    lb = LRP + e * 4 * lrw
+    for kk in tl.static_range(4):
+        z = tl.load(ZA + tok * zaw + e * 4 + kk, mask=msk, other=0.)
+        uu = tl.load(lb + kk * lrw + H + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + H + I + rn).to(tl.float32)
+        acc += z[:, None] * uu[None, :]
+    acc = tl.maximum(acc, 0.)
+    acc = acc * acc
+    for kk in tl.static_range(4):
+        vd = tl.load(lb + kk * lrw + H + 2 * I + rn).to(tl.float32)
+        tl.store(ZDP + rml * (NB * 4) + pn * 4 + kk, tl.sum(acc * vd[None, :], 1), mask=msk)
+    hr = _had(acc * tl.load(SC + e * scw + H + I + rn).to(tl.float32)[None, :], hp)
+    tl.store(HR + rml[:, None] * I + rn[None, :], hr, mask=msk[:, None])
+    tl.store(AMB + rml * NB + pn, tl.max(tl.abs(hr), 1), mask=msk)
+
+
+@triton.jit
+def _down(A, W, TJ, TM0, TM1, GE, S2, SC, ZD, LRP, L4, HP, OUT, so,
+          scw, lrw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
+    NB: tl.constexpr = H // 128
+    pid = tl.program_id(0)
+    pm = pid // NB; pn = pid % NB
+    j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
+    rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
+    rn = pn * 128 + tl.arange(0, 128); rk = tl.arange(0, BK)
+    a_p = A + rml[:, None] * I + rk[None, :]
+    w_p = W + j * (H * I) + rn[None, :].to(tl.int64) * I + rk[:, None]
+    acc = tl.zeros((BM, 128), dtype=tl.float32)
+    for k in range(0, I, BK):
+        a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
+        acc = tl.dot(a, b, acc)
+        a_p += BK; w_p += BK
+    c = tl.arange(0, 128)
+    hp = tl.load(HP + c[:, None] * 128 + c[None, :])
+    acc = acc * tl.load(S2 + rm, mask=msk, other=1.0)[:, None]
+    e = tl.load(GE + j).to(tl.int64)
+    acc = _had(acc, hp) * tl.load(SC + e * scw + H + 2 * I + rn).to(tl.float32)[None, :]
+    l4 = tl.load(L4 + e)
+    lb = LRP + e * 4 * lrw
+    for kk in tl.static_range(4):
+        z = tl.load(ZD + rml * 4 + kk, mask=msk, other=0.)
+        ud = tl.load(lb + kk * lrw + H + 3 * I + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + 2 * H + 3 * I + rn).to(tl.float32)
+        acc += z[:, None] * ud[None, :]
+    tl.store(OUT + rml[:, None] * so + rn[None, :], acc.to(OUT.dtype.element_ty), mask=msk[:, None])
+
+
+@triton.jit
+def _mid(HR, AMB, ZDP, A16, S2, ZD, n, I: tl.constexpr, BM: tl.constexpr):
+    """s2 = 16 p2(row amax) (= the reference's exact scale), A16 = fp16(hr / s2), zd = sum of the 8 block partials"""
+    NB: tl.constexpr = I // 128
+    pid = tl.program_id(0)
+    rm = pid * BM + tl.arange(0, BM); msk = rm < n; rml = rm.to(tl.int64)
+    b = tl.arange(0, NB)
+    am = tl.max(tl.load(AMB + rml[:, None] * NB + b[None, :], mask=msk[:, None], other=0.), 1)
+    s2 = _p2(am) * 16.0
+    tl.store(S2 + rm, s2, mask=msk)
+    k4 = tl.arange(0, 4)
+    zp = tl.load(ZDP + rml[:, None, None] * (NB * 4) + b[None, :, None] * 4 + k4[None, None, :], mask=msk[:, None, None], other=0.)
+    tl.store(ZD + rml[:, None] * 4 + k4[None, :], tl.sum(zp, 1), mask=msk[:, None])
+    c = tl.arange(0, 128)
+    for kb in range(0, I, 128):
+        v = tl.load(HR + rml[:, None] * I + kb + c[None, :], mask=msk[:, None], other=0.)
+        tl.store(A16 + rml[:, None] * I + kb + c[None, :], (v / s2[:, None]).to(tl.float16), mask=msk[:, None])
+
+
+_HP = {}
+
+
+def hpm1(dev):
+    k = str(dev)
+    if k not in _HP:
+        Hm = torch.ones(1, 1)
+        while Hm.shape[0] < 128:
+            Hm = torch.cat([torch.cat([Hm, Hm], 1), torch.cat([Hm, -Hm], 1)], 0)
+        _HP[k] = Hm.half().contiguous().to(dev)
+    return _HP[k]
+
+
+class Cfg:
+    import os as _os
+    PREP_BM = 32
+    UP_BM, UP_BK, UP_W, UP_S = (int(v) for v in _os.environ.get("ERGO_PFF_UP", "64,64,4,3").split(","))
+    DN_BM, DN_BK, DN_W, DN_S = (int(v) for v in _os.environ.get("ERGO_PFF_DN", "64,64,4,3").split(","))
+
+
+def tile_lists(cnt, groups, BM):
+    """per group: (int32 [3, ntiles] host: local expert j, row0, row1 within the group's rows)"""
+    out = []
+    for grp in groups:
+        tj, t0, t1 = [], [], []; u = 0
+        for j, e in enumerate(grp):
+            v = u + cnt[e]
+            for m in range(u, v, BM):
+                tj.append(j); t0.append(m); t1.append(min(v, m + BM))
+            u = v
+        out.append((tj, t0, t1))
+    return out
+
+
+def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, sc_all, amx, sumax, z_all, lrp, l4f,
+              out, ws, H, I, prof=None):
+    """one expert group: n route rows (expert-sorted; tok/eg int32 [n]); writes bf16 rows into out[:n] (row stride
+    out.stride(0)). ws: dict of scratch tensors sized for the largest group."""
+    dev = x.device; HP = hpm1(dev); C = Cfg
+    scw, lrw = sc_all.stride(0), lrp.stride(1)
+    xs, s1, hr, amb, zdp, a16, s2, zd = (ws[k] for k in ("xs", "s1", "hr", "amb", "zdp", "a16", "s2", "zd"))
+    evs = []
+
+    def mark():
+        if prof is not None:
+            e = torch.cuda.Event(enable_timing=True); e.record(); evs.append(e)
+    mark()
+    _prep_up[(triton.cdiv(n, C.PREP_BM),)](x, tok, eg, sc_all, amx, sumax, HP, xs, s1, n, sxt, scw, H=H, BM=C.PREP_BM,
+                                          num_warps=4)
+    mark()
+    _up[(nt_up * (I // 128),)](xs, Wa, tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f, HP,
+                                hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, BK=C.UP_BK, GM=1,
+                                num_warps=C.UP_W, num_stages=C.UP_S)
+    mark()
+    _mid[(triton.cdiv(n, 32),)](hr, amb, zdp, a16, s2, zd, n, I=I, BM=32, num_warps=4)
+    mark()
+    _down[(nt_dn * (H // 128),)](a16, Wd, tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
+                                  out, out.stride(0), scw, lrw, H=H, I=I, BM=C.DN_BM, BK=C.DN_BK,
+                                  num_warps=C.DN_W, num_stages=C.DN_S)
+    mark()
+    if prof is not None:
+        for k, a_, b_ in (("k_prep", 0, 1), ("k_up", 1, 2), ("k_mid", 2, 3), ("k_down", 3, 4)):
+            prof.setdefault(k, []).append((evs[a_], evs[b_]))
+
+
+def workspace(R, H, I, dev):
+    f32 = torch.float32
+    return dict(xs=torch.empty(R, H, dtype=torch.float16, device=dev), s1=torch.empty(R, dtype=f32, device=dev),
+                hr=torch.empty(R, I, dtype=f32, device=dev), amb=torch.empty(R, I // 128, dtype=f32, device=dev),
+                zdp=torch.empty(R, I // 128 * 4, dtype=f32, device=dev), a16=torch.empty(R, I, dtype=torch.float16, device=dev),
+                s2=torch.empty(R, dtype=f32, device=dev), zd=torch.empty(R, 4, dtype=f32, device=dev))
+
+
+def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, lrp=None, prof=None):
+    """Drop-in for ergo_nq.prefill_rows_gmm (EN = the ergo_nq module): sink(route_idx, bf16 rows [n, H]) per group.
+    lrp: device copy of ly.lrpad [NE, 4, 3H+3I] fp16. prof: optional dict name -> list of (start, end) cuda events."""
+    import numpy as np
+    NE, TOPK, H, I = EN.NE, EN.TOPK, EN.H, EN.I
+    T = x.shape[0]; dev = x.device; G = Wa.shape[0]
+    table = ly.table if table is None else table
+    x = x.contiguous()
+    flat = ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    cnt = torch.bincount(flat, minlength=NE).cpu().tolist()
+    start = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64)
+    exl = [e for e in range(NE) if cnt[e]]
+    groups = [exl[i:i + G] for i in range(0, len(exl), G)]
+    lv_t = torch.as_tensor(np.asarray(table_host_lv, np.int64), device=dev)
+    is4 = (lv_t == 4)
+    sc_all = torch.where(is4[:, None], ly.sc[4], ly.sc[2]).contiguous()          # [NE, 2H+2I] fp16
+    l4f = is4.float()
+    sumax = sc_all[:, :H].abs().amax(1).float()
+    amx = x.abs().amax(1).float()
+    tf0 = torch.backends.cuda.matmul.allow_tf32; torch.backends.cuda.matmul.allow_tf32 = True
+    z_all = torch.mm(x.float(), lrp[:, :, :H].reshape(NE * 4, H).float().t())    # [T, NE*4] = x Vu^T (TF32)
+    torch.backends.cuda.matmul.allow_tf32 = tf0
+    tok_all = (order // TOPK).to(torch.int32)
+    eg_all = flat[order].to(torch.int32)
+    gex = torch.tensor(exl, dtype=torch.int32, device=dev)
+    C = Cfg
+    tu, td = tile_lists(cnt, groups, C.UP_BM), tile_lists(cnt, groups, C.DN_BM)
+    # all tile lists in one upload: [3, total] + offsets
+    ou, od = np.cumsum([0] + [len(t[0]) for t in tu]), np.cumsum([0] + [len(t[0]) for t in td])
+    cat = lambda ts: [sum((t[i] for t in ts), []) for i in range(3)]
+    tl_all = torch.tensor([a + b for a, b in zip(cat(tu), cat(td))], dtype=torch.int32).pin_memory().to(dev, non_blocking=True)
+    nu_tot = int(ou[-1])
+    R = max(int(start[g[-1] + 1] - start[g[0]]) for g in groups)
+    ws = workspace(R, H, I, dev)
+    ybuf = torch.empty(R, H, dtype=torch.bfloat16, device=dev)
+
+    def ev():
+        e = torch.cuda.Event(enable_timing=True); e.record(); return e
+    for gi, grp in enumerate(groups):
+        g0 = gi * G
+        ge = gex[g0:g0 + len(grp)]
+        e0 = ev() if prof is not None else None
+        EN.ext().pf_decode(table, ge, Wa, Wd, H, I, 1)
+        e1 = ev() if prof is not None else None
+        a0, a1 = int(start[grp[0]]), int(start[grp[-1] + 1]); n = a1 - a0
+        tup = tl_all[:, ou[gi]:ou[gi + 1]]; tdn = tl_all[:, nu_tot + od[gi]:nu_tot + od[gi + 1]]
+        run_group(x, x.stride(0), tok_all[a0:a1], eg_all[a0:a1], ge, n, Wa, Wd, tup, tup.shape[1], tdn, tdn.shape[1],
+                  sc_all, amx, sumax, z_all, lrp, l4f, ybuf, ws, H, I, prof=prof)
+        e2 = ev() if prof is not None else None
+        sink(order[a0:a1], ybuf[:n])
+        if prof is not None:
+            e3 = ev()
+            prof.setdefault("pf_decode", []).append((e0, e1)); prof.setdefault("kernels", []).append((e1, e2))
+            prof.setdefault("sink", []).append((e2, e3))

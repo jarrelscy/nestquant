@@ -280,10 +280,20 @@ class Work:
         s.cnt_all = torch.zeros(1, dtype=i32, device=dev)
 
 
+_RW = {}
+
+
+def _ones_rw(T, dev):
+    k = (T, str(dev))
+    if k not in _RW:
+        _RW[k] = torch.ones(T, TOPK, dtype=torch.float16, device=dev)
+    return _RW[k]
+
+
 def decode(table, W, x, ids, out=None, hits_ptr=0, force_level=0):
     """x fp16 [T<=BMAX, H], ids int64 [T, 8] -> per-route partial rows fp32 [T*8, H] (this rank's share, pre-norm)."""
     T = x.shape[0]
-    rw = torch.ones(T, TOPK, dtype=torch.float16, device=x.device)
+    rw = _ones_rw(T, x.device)
     out = torch.empty(T * TOPK, H, dtype=torch.float32, device=x.device) if out is None else out
     ext().moe_forward(x, ids, rw, table, out, W.acc_gu, W.h, W.acc_d, W.cnt_gu, W.cnt_d, W.wq, I, 0, 0,
                       CFG_GU[T], CFG_DN[T], G_RING, force_level, 3, hits_ptr, W.zd, W.cnt_h, W.h32, W.hmax, W.cnt_all)
@@ -423,10 +433,7 @@ def finalize_rs_shard(y, ss, w, ids, norm_scale_cols, eps):
     T = w.shape[0]
     rstd = torch.rsqrt(ss / H + eps)[:, None]
     nr = (y * rstd * norm_scale_cols[ids.reshape(-1)]).to(torch.bfloat16).view(T, TOPK, -1)
-    acc = torch.zeros(T, nr.shape[-1], dtype=torch.float32, device=y.device); wt = w.float()
-    for k in range(TOPK):
-        acc += nr[:, k].float() * wt[:, k, None]
-    return acc.to(torch.bfloat16)
+    return torch.einsum("tkh,tk->th", nr.float(), w.float()).to(torch.bfloat16)   # one kernel (was 3 x TOPK)
 
 
 class Mailbox:
@@ -792,8 +799,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     ids = ids.long()
     # warmup / graph-capture dummy inputs (NaN logits) can give out-of-range or repeated ids; the decode kernel assumes
     # 8 distinct experts per token (<= BMAX tokens per expert run), so such rows get experts 0..7 (graph-safe, no sync)
-    si = ids.sort(1).values
-    bad = ((ids < 0) | (ids >= NE)).any(1) | (si[:, 1:] == si[:, :-1]).any(1)
+    # (pairwise compare instead of a sort: the bitonic sort cost ~1.5 ms per verify step over 63 layers)
+    bad = ((ids < 0) | (ids >= NE)).any(1) | ((ids[:, :, None] == ids[:, None, :]).sum((1, 2)) > TOPK)
     ids = torch.where(bad[:, None], torch.arange(TOPK, device=dev)[None], ids)
     ly.MB.apply()
     if _SPEC and T <= CNT_MAX:
@@ -902,7 +909,15 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         tab, lv, h = lmpf_table(L, ly, ids, lv)
         _tick("lmpf_table")
         impl = os.environ.get("ERGO_PF_IMPL", "gmm")
-        if impl == "gmm":
+        if impl == "fused":                         # pf_fused.py: Triton GEMMs with fused epilogues (bf16 rows)
+            import pf_fused
+            lrp = RT.pfx.get("lrpad")
+            if lrp is None:
+                lrp = RT.pfx["lrpad"] = torch.empty(NE, 4, 3 * H + 3 * I, dtype=torch.half, device=dev)
+            lrp.copy_(ly.lrpad, non_blocking=True)
+            pf_fused.prefill_rows_fused(sys.modules[__name__], ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink,
+                                        table=tab, lrp=lrp)
+        elif impl == "gmm":
             prefill_rows_gmm(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
         elif impl == "batched":
             prefill_rows_batched(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
@@ -931,13 +946,13 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         tp = get_tensor_model_parallel_world_size()
         if tp > 1:
             Hc = H // tp; c0 = get_tensor_model_parallel_rank() * Hc
-            y = tensor_model_parallel_reduce_scatter(buf[:TOPK * T], dim=-1)             # [8T, H/tp] fp32 reduced
+            # route rows AND the shared expert's rows in one reduce-scatter; one all-gather returns both
+            ya = tensor_model_parallel_reduce_scatter(buf, dim=-1)                       # [9T, H/tp] fp32 reduced
+            y = ya[:TOPK * T]
             ss = tensor_model_parallel_all_reduce(y.square().sum(-1))                     # [8T] fp32
             part = finalize_rs_shard(y, ss, w, ids, norm_scale[:, c0:c0 + Hc], eps)
-            res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
-            res[0].copy_(tensor_model_parallel_all_gather(part, dim=-1))
-            res[1].copy_(tensor_model_parallel_all_reduce(buf[TOPK * T:]))
-            return res
+            g = tensor_model_parallel_all_gather(torch.stack([part.float(), ya[TOPK * T:]]), dim=-1)   # [2, T, H]
+            return g
     buf = tensor_model_parallel_all_reduce(buf)
     res = torch.empty(2, T, H, dtype=torch.float32, device=dev)
     routed = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
