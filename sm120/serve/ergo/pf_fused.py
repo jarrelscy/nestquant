@@ -59,7 +59,8 @@ def _prep_up(X, TOK, EG, SC, AMX, SUMAX, HP, XS, S1, n, sxt, scw, H: tl.constexp
 
 @triton.jit
 def _up(XS, W, TJ, TM0, TM1, GE, S1, SC, ZA, LRP, L4, HP, HR, AMB, ZDP, TOK,
-        scw, lrw, zaw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr):
+        scw, lrw, zaw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr,
+        SA=None, SW=None, F8: tl.constexpr = False):
     NB: tl.constexpr = I // 128
     pid = tl.program_id(0)
     pm = pid // NB; pn = pid % NB
@@ -73,6 +74,8 @@ def _up(XS, W, TJ, TM0, TM1, GE, S1, SC, ZA, LRP, L4, HP, HR, AMB, ZDP, TOK,
         a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
         acc = tl.dot(a, b, acc)
         a_p += BK; w_p += BK
+    if F8:                                         # fp8 operands: per-row activation scale x per-output-row weight scale
+        acc = acc * tl.load(SA + rm, mask=msk, other=0.0)[:, None] * tl.load(SW + j * I + rn)[None, :]
     c = tl.arange(0, 128)
     hp = tl.load(HP + c[:, None] * 128 + c[None, :])
     acc = acc * tl.load(S1 + rm, mask=msk, other=1.0)[:, None]
@@ -97,7 +100,8 @@ def _up(XS, W, TJ, TM0, TM1, GE, S1, SC, ZA, LRP, L4, HP, HR, AMB, ZDP, TOK,
 
 @triton.jit
 def _down(A, W, TJ, TM0, TM1, GE, S2, SC, ZD, LRP, L4, HP, OUT, so,
-          scw, lrw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr):
+          scw, lrw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
+          SA=None, SW=None, F8: tl.constexpr = False):
     NB: tl.constexpr = H // 128
     pid = tl.program_id(0)
     pm = pid // NB; pn = pid % NB
@@ -111,6 +115,8 @@ def _down(A, W, TJ, TM0, TM1, GE, S2, SC, ZD, LRP, L4, HP, OUT, so,
         a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
         acc = tl.dot(a, b, acc)
         a_p += BK; w_p += BK
+    if F8:
+        acc = acc * tl.load(SA + rm, mask=msk, other=0.0)[:, None] * tl.load(SW + j * H + rn)[None, :]
     c = tl.arange(0, 128)
     hp = tl.load(HP + c[:, None] * 128 + c[None, :])
     acc = acc * tl.load(S2 + rm, mask=msk, other=1.0)[:, None]
@@ -283,6 +289,30 @@ def seg_tiles(sgroups, BM):
     return out
 
 
+@triton.jit
+def _q8_rows(X, Y, S, n, K: tl.constexpr, BK: tl.constexpr):
+    """fp16 rows [n, K] -> e4m3 rows + fp32 row scale (amax / 448); one program per row"""
+    r = tl.program_id(0).to(tl.int64)
+    c = tl.arange(0, BK)
+    m = tl.zeros((BK,), dtype=tl.float32)
+    for k in range(0, K, BK):
+        m = tl.maximum(m, tl.abs(tl.load(X + r * K + k + c).to(tl.float32)))
+    sc = tl.maximum(tl.max(m, 0), 1e-30) / 448.0
+    for k in range(0, K, BK):
+        v = tl.load(X + r * K + k + c).to(tl.float32) / sc
+        tl.store(Y + r * K + k + c, v.to(tl.float8e4nv))
+    tl.store(S + r, sc)
+
+
+def q8_rows(x2d, out=None, sc=None):
+    n, K = x2d.shape
+    out = torch.empty(n, K, dtype=torch.float8_e4m3fn, device=x2d.device) if out is None else out
+    sc = torch.empty(n, dtype=torch.float32, device=x2d.device) if sc is None else sc
+    if n:
+        _q8_rows[(n,)](x2d, out, sc, n, K=K, BK=1024 if K >= 1024 else K, num_warps=4)
+    return out, sc
+
+
 _GEMM = ["triton"]                               # expert GEMM backend of the current call (ERGO_PFF_GEMM / knob pff_gemm)
 
 
@@ -325,16 +355,37 @@ def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, 
                 prof.setdefault(k, []).append((evs[a_], evs[b_]))
         return
     mark()
-    _up[(nt_up * (I // 128),)](xs, Wa, tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f, HP,
-                                hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, BK=C.UP_BK, GM=1,
-                                num_warps=C.UP_W, num_stages=C.UP_S)
-    mark()
-    _mid[(triton.cdiv(n, 32),)](hr, amb, zdp, a16, s2, zd, n, I=I, BM=32, num_warps=4)
-    mark()
-    _down[(nt_dn * (H // 128),)](a16, Wd, tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
-                                  out, out.stride(0), scw, lrw, H=H, I=I, BM=C.DN_BM, BK=C.DN_BK,
-                                  num_warps=C.DN_W, num_stages=C.DN_S)
-    mark()
+    if _GEMM[0] == "fp8":                          # experimental: e4m3 operands, per-row scales (KL gate needed)
+        G_ = Wa.shape[0]
+        if "wa8" not in ws or ws["wa8"].shape[0] != G_ * I:
+            ws["wa8"] = torch.empty(G_ * I, H, dtype=torch.float8_e4m3fn, device=dev); ws["swa"] = torch.empty(G_ * I, device=dev)
+            ws["wd8"] = torch.empty(G_ * H, I, dtype=torch.float8_e4m3fn, device=dev); ws["swd"] = torch.empty(G_ * H, device=dev)
+            ws["x8"] = torch.empty(xs.shape[0], H, dtype=torch.float8_e4m3fn, device=dev); ws["sx"] = torch.empty(xs.shape[0], device=dev)
+            ws["a8"] = torch.empty(a16.shape[0], I, dtype=torch.float8_e4m3fn, device=dev); ws["sa"] = torch.empty(a16.shape[0], device=dev)
+        q8_rows(Wa.view(-1, H), ws["wa8"], ws["swa"]); q8_rows(Wd.view(-1, I), ws["wd8"], ws["swd"])
+        q8_rows(xs[:n], ws["x8"][:n], ws["sx"][:n])
+        _up[(nt_up * (I // 128),)](ws["x8"], ws["wa8"], tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f,
+                                    HP, hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, BK=max(C.UP_BK, 64),
+                                    GM=1, SA=ws["sx"], SW=ws["swa"], F8=True, num_warps=C.UP_W, num_stages=C.UP_S)
+        mark()
+        _mid[(triton.cdiv(n, 32),)](hr, amb, zdp, a16, s2, zd, n, I=I, BM=32, num_warps=4)
+        q8_rows(a16[:n], ws["a8"][:n], ws["sa"][:n])
+        mark()
+        _down[(nt_dn * (H // 128),)](ws["a8"], ws["wd8"], tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
+                                      out, out.stride(0), scw, lrw, H=H, I=I, BM=C.DN_BM, BK=max(C.DN_BK, 64),
+                                      SA=ws["sa"], SW=ws["swd"], F8=True, num_warps=C.DN_W, num_stages=C.DN_S)
+        mark()
+    else:
+        _up[(nt_up * (I // 128),)](xs, Wa, tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f, HP,
+                                    hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, BK=C.UP_BK, GM=1,
+                                    num_warps=C.UP_W, num_stages=C.UP_S)
+        mark()
+        _mid[(triton.cdiv(n, 32),)](hr, amb, zdp, a16, s2, zd, n, I=I, BM=32, num_warps=4)
+        mark()
+        _down[(nt_dn * (H // 128),)](a16, Wd, tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
+                                      out, out.stride(0), scw, lrw, H=H, I=I, BM=C.DN_BM, BK=C.DN_BK,
+                                      num_warps=C.DN_W, num_stages=C.DN_S)
+        mark()
     if prof is not None:
         for k, a_, b_ in (("k_prep", 0, 1), ("k_up", 1, 2), ("k_mid", 2, 3), ("k_down", 3, 4)):
             prof.setdefault(k, []).append((evs[a_], evs[b_]))
