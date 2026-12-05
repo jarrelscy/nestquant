@@ -30,7 +30,7 @@ def main():
         exo = {L: (lm.order(L, ex[L]) if hasattr(lm, "order") else ex[L]) for L in Ls}   # ERGO_STRIPE_ORDER ring order
         torch.cuda.synchronize(); t = time.time()
         for L in Ls:
-            ev = lm._load(0, L, exo[L]); ev.synchronize(); o = lm.buf[0, :a.n].clone()
+            exo[L] = list(exo[L]); ev = lm._load(0, L, exo[L]); ev.synchronize(); o = lm.buf[0, :a.n].clone()
             if exo[L] != ex[L]:                        # back to the reference order: slot of expert e
                 pos = {e: j for j, e in enumerate(exo[L])}
                 o = o[torch.tensor([pos[e] for e in ex[L]], device=o.device)]
@@ -53,9 +53,10 @@ def main():
                    ("asyncstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="0", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe)),
                    ("gdsasync", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1")),
                    ("gdsasyncstripe", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe)),
-                   ("gdsasyncstripeord", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe, ERGO_STRIPE_ORDER="1"))):
+                   ("gdsasyncstripeord", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_LMPF_ASYNC="1", ERGO_STRIPE=a.stripe, ERGO_STRIPE_ORDER="1")),
+                   ("gdsdq", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1", ERGO_STRIPE=a.stripe, ERGO_STRIPE_ORDER="1", ERGO_LMPF_DQ="1"))):
         if m in modes:
-            os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m); os.environ["ERGO_STRIPE"] = ""; os.environ["ERGO_LMPF_ASYNC"] = "0"; os.environ["ERGO_STRIPE_ORDER"] = "0"
+            os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m); os.environ["ERGO_STRIPE"] = ""; os.environ["ERGO_LMPF_ASYNC"] = "0"; os.environ["ERGO_STRIPE_ORDER"] = "0"; os.environ["ERGO_LMPF_DQ"] = "0"
     if "tier" in modes:
         os.environ.update(ERGO_LMPF_DIO="1", ERGO_RING_RAM_NL=str(len(Ls)),
                           ERGO_RING_RAM_GB=str(len(Ls) * a.n * (EN.RAW_B + 8192) / 2**30 * 1.01))
