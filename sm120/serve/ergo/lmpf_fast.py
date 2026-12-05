@@ -56,6 +56,75 @@ int64_t pread_batch(std::vector<int64_t> fd, std::vector<int64_t> off, std::vect
     for (auto& t : th) t.join();
     return bad.load();
 }
+// ---- per-drive read queues (ERGO_LMPF_DQ=1): persistent worker threads per drive, each pulling from its own drive's
+// queue, so a fast drive runs ahead instead of idling at batch ends; completion is reported per tag (= expert) ----
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <unordered_map>
+#include <memory>
+#include <unistd.h>
+#include <errno.h>
+struct DQJob { int64_t fh, base, boff, off, len, tag; int mode; };
+struct DQ {
+    std::vector<std::deque<DQJob>> q; std::vector<std::thread> th; std::mutex m;
+    std::vector<std::unique_ptr<std::condition_variable>> cj; std::condition_variable cd;
+    std::vector<int64_t> done; std::unordered_map<int64_t, int> rem; int64_t bad = 0; bool stop = false; int dev = 0;
+};
+static std::vector<std::unique_ptr<DQ>> g_dq;
+static void dq_work(DQ* d, int qi) {
+    for (;;) {
+        DQJob j;
+        {
+            std::unique_lock<std::mutex> lk(d->m);
+            d->cj[qi]->wait(lk, [&] { return d->stop || !d->q[qi].empty(); });
+            if (d->stop && d->q[qi].empty()) return;
+            j = d->q[qi].front(); d->q[qi].pop_front();
+        }
+        int64_t k = 0; bool ok = true;
+        while (k < j.len) {
+            ssize_t r;
+            r = pread((int)j.fh, (char*)(j.base + j.boff) + k, (size_t)(j.len - k), (off_t)(j.off + k));
+            if (r < 0 && errno == EINTR) continue;
+            if (r == 0) break;
+            if (r < 0) { ok = false; break; }
+            k += r;
+        }
+        std::lock_guard<std::mutex> lk(d->m);
+        if (!ok) d->bad++;
+        if (--d->rem[j.tag] == 0) { d->rem.erase(j.tag); d->done.push_back(j.tag); d->cd.notify_all(); }
+    }
+}
+// threads[i] workers on queue i; returns the engine id
+int64_t dq_create(std::vector<int64_t> threads, int64_t dev) {
+    auto d = std::make_unique<DQ>(); d->dev = (int)dev; d->q.resize(threads.size());
+    for (size_t i = 0; i < threads.size(); ++i) d->cj.emplace_back(new std::condition_variable());
+    DQ* p = d.get();
+    for (size_t i = 0; i < threads.size(); ++i) for (int64_t t = 0; t < threads[i]; ++t) p->th.emplace_back(dq_work, p, (int)i);
+    g_dq.push_back(std::move(d)); return (int64_t)g_dq.size() - 1;
+}
+// jobs: queue index, mode (1 cuFileRead into registered base + boff, 0 pread into base + boff), fh/fd, file off, len, tag
+void dq_submit(int64_t id, std::vector<int64_t> qi, std::vector<int64_t> mode, std::vector<int64_t> fh, std::vector<int64_t> base,
+               std::vector<int64_t> boff, std::vector<int64_t> off, std::vector<int64_t> len, std::vector<int64_t> tag) {
+    DQ* d = g_dq[id].get();
+    std::lock_guard<std::mutex> lk(d->m);
+    for (size_t i = 0; i < qi.size(); ++i) {
+        d->rem[tag[i]]++;
+        d->q[qi[i]].push_back(DQJob{fh[i], base[i], boff[i], off[i], len[i], tag[i], (int)mode[i]});
+    }
+    for (auto& c : d->cj) c->notify_all();
+}
+// block (GIL released) until >= min_n tags completed; returns them; a leading -1 entry = read errors happened
+std::vector<int64_t> dq_wait(int64_t id, int64_t min_n) {
+    py::gil_scoped_release nogil;
+    DQ* d = g_dq[id].get();
+    std::unique_lock<std::mutex> lk(d->m);
+    d->cd.wait(lk, [&] { return (int64_t)d->done.size() >= min_n || d->bad > 0; });
+    std::vector<int64_t> out;
+    if (d->bad) { out.push_back(-1); d->bad = 0; }
+    out.insert(out.end(), d->done.begin(), d->done.end()); d->done.clear();
+    return out;
+}
 #include <cuda_runtime_api.h>
 // all H2D copies of one loader batch in one call (no per-copy python / GIL round trip)
 int64_t h2d_batch(std::vector<int64_t> dst, std::vector<int64_t> src, std::vector<int64_t> len, int64_t stream) {
@@ -243,9 +312,9 @@ def _io():
         if os.environ.get("ERGO_LMPF_NATIVE_IO", "1") == "1":
             try:
                 from torch.utils.cpp_extension import load_inline
-                b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfio"
+                b = os.environ.get("ERGO_BUILD", "/tmp/ergo_build") + "_lmpfio3"
                 os.makedirs(b, exist_ok=True)
-                m = load_inline("ergo_lmpf_io2", cpp_sources=[_IO_SRC], functions=["pread_batch", "h2d_batch"], build_directory=b,
+                m = load_inline("ergo_lmpf_io2", cpp_sources=[_IO_SRC], functions=["pread_batch", "h2d_batch", "dq_create", "dq_submit", "dq_wait"], build_directory=b,
                                 extra_cflags=["-O2"], with_cuda=True, verbose=False)
             except Exception as ex:                       # build problems: keep the python path
                 import logging; logging.getLogger("ergonq").warning("lmpf native io unavailable: %s", ex)
@@ -647,7 +716,8 @@ def make(EN):
             s.tpre = threading.Thread(target=run, name="ergo-tier-prefill", daemon=True); s.tpre.start()
 
         def _load(s, h, L, ex):
-            if s.gds is not None and s.stripe and EN._knob("lmpf_dq", int(os.environ.get("ERGO_LMPF_DQ", "0"))) == 1:   # knob
+            if (s.gds is not None or (s.dio and s.nio is not None)) and s.stripe and \
+                    EN._knob("lmpf_dq", int(os.environ.get("ERGO_LMPF_DQ", "0"))) == 1:   # knob (idle only)
                 return s._load_dq(h, L, ex)
             if s.dio and s.nio is not None and os.environ.get("ERGO_LMPF_ASYNC", "0") == "1":
                 return s._load_async(h, L, ex)
@@ -749,16 +819,20 @@ def make(EN):
             """per-drive queue engine + its device staging pool (ERGO_LMPF_DQ=1, needs ERGO_GDS=1 and ERGO_STRIPE)"""
             GA = 1 << 16
             M = int(os.environ.get("ERGO_LMPF_DQ_ROWS", str(3 * len(s.hb))))
-            t = torch.empty(M * ROW + GA, dtype=torch.uint8, device=s.rt.dev)
-            p0 = (t.data_ptr() + GA - 1) // GA * GA
-            e = s.gds.gds_bufreg(p0, M * ROW)
-            assert not e, ("ERGO_LMPF_DQ", e)
+            s.dqx = s.gds if s.gds is not None else s.nio            # engine: cuFile reads or native O_DIRECT pread
+            if s.gds is not None:                                     # device staging rows (cuFile registered)
+                t = torch.empty(M * ROW + GA, dtype=torch.uint8, device=s.rt.dev)
+                p0 = (t.data_ptr() + GA - 1) // GA * GA
+                e = s.gds.gds_bufreg(p0, M * ROW)
+                assert not e, ("ERGO_LMPF_DQ", e)
+            else:                                                     # pinned host staging rows (page aligned)
+                t, rows = _pinned_rows(M, ROW); p0 = rows[0].data_ptr()
             s._dqown, s.dqbase, s.dqM = t, p0, M
             spec = os.environ.get("ERGO_LMPF_DQ_THREADS", "5:8,1:4,3:4,4:4")     # drive:threads
             s.dqdrv = {}; th = []
             for i, kv in enumerate(spec.split(",")):
                 d, n = kv.split(":"); s.dqdrv[int(d)] = i; th.append(int(n))
-            s.dq = s.gds.dq_create(th, torch.cuda.current_device())
+            s.dq = s.dqx.dq_create(th, torch.cuda.current_device())
             EN.log.info("ergo LMPF per-drive read queues on rank %d: %s threads, %d staging rows (%.0f MiB)", s.rt.rank,
                         spec, M, M * ROW / 2**20)
 
@@ -799,7 +873,11 @@ def make(EN):
                     if trow is None:
                         r = free.pop(); gtag[e] = ("g", r)
                         for k_, a, m_, base in s._spans(ly, L, e):
-                            J[0].append(s.dqdrv.get(ix["map"][str(e)][0], 0)); J[1].append(1); J[2].append(s._ghp(k_))
+                            J[0].append(s.dqdrv.get(ix["map"][str(e)][0], 0))
+                            if s.gds is not None:
+                                J[1].append(1); J[2].append(s._ghp(k_))
+                            else:
+                                J[1].append(0); J[2].append(s._fdp(k_))
                             J[3].append(s.dqbase); J[4].append(r * ROW + base); J[5].append(a); J[6].append(m_); J[7].append(e)
                     else:
                         gtag[e] = ("t", trow)
@@ -808,7 +886,7 @@ def make(EN):
                             J[3].append(trow.data_ptr()); J[4].append(base); J[5].append(a); J[6].append(m_); J[7].append(e)
                     outst += 1
                 if J[0]:
-                    s.gds.dq_submit(s.dq, *J)
+                    s.dqx.dq_submit(s.dq, *J)
             submit_some()
             order = []; evs = [None, None]; bi = 0; hq = list(hits)
             ttr = 0.0
@@ -816,7 +894,7 @@ def make(EN):
                 ready = []
                 if outst:
                     tq = time.time()
-                    got = s.gds.dq_wait(s.dq, min(outst, nb))
+                    got = s.dqx.dq_wait(s.dq, min(outst, nb))
                     ttr += time.time() - tq
                     assert not (got and got[0] == -1), ("lmpf per-drive read failed", ly.f.path)
                     outst -= len(got); ready = got
@@ -838,7 +916,8 @@ def make(EN):
                             (ou, _), (od, _) = ly.p4src[e]
                             g0 = G_[j].data_ptr()
                             D += [g0, g0 + RAW_UP]; S_ += [rp + ou % AL, rp + UPS + od % AL]; N_ += [RAW_UP, RAW_DN]
-                        rc = s.gds.copy_batch(D, S_, N_, s.st.cuda_stream)
+                        rc = s.gds.copy_batch(D, S_, N_, s.st.cuda_stream) if s.gds is not None else \
+                            s.nio.h2d_batch(D, S_, N_, s.st.cuda_stream)
                         assert rc == 0, ("lmpf copy_batch failed", rc)
                         sl = s.buf[h, b0:b0 + m]
                         sl[:, EN.DN_OFF:EN.DN_OFF + EN.P4DN_B].zero_()
