@@ -885,6 +885,7 @@ _MKC = [None]
 _MK_RUNS = os.environ.get("ERGO_MK_RUNS", "0") == "1"   # run table + single NQ decode call for T <= 16 (mk_moe.cu)
 _MK_PERS = int(os.environ.get("ERGO_MK_PERS", "0"))        # persistent NQ decode grid, % of resident blocks (0 = grid)
 _MK_SHOVL = os.environ.get("ERGO_MK_SHOVL", "0") == "1"   # overlay passes x as `shared`; computed here
+_MK_TOGGLE = os.environ.get("ERGO_MK_TOGGLE", "0") == "1"   # per-call knob read (exact in-boot MK on/off gate, eager)
 SHMOD = {}                                          # layer -> ErgoMoEFeedForward (overlay registers every MoE layer)
 _MKS = {}
 
@@ -1001,6 +1002,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     if L == L0 and T > 2 * BMAX and not torch.cuda.is_current_stream_capturing():
         RT.lmpf_min = _knob("lmpf_min", int(os.environ.get("ERGO_LMPF_MIN", "2048")))
     mk = _MK and T <= MK_TMAX and _MKC[0] is not None and _wt is None
+    if mk and _MK_TOGGLE and not torch.cuda.is_current_stream_capturing():
+        mk = _knob("mk", 1) == 1                    # ERGO_MK_TOGGLE=1 (eager gate boots only): knob mk=0 -> NCCL path
     if _MK_SHOVL and mk:                            # shared expert starts before the router logits
         return _mk_moe(L, ly, x, None, router_bias, norm_scale, None, scale, eps, shmod=SHMOD[L], gate_kernel=gate_kernel)
     if _MK_SHOVL:
