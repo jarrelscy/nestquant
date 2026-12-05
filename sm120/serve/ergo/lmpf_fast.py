@@ -253,7 +253,10 @@ def make(EN):
     class LMPFFast(EN.LMPF):
         def __init__(s, rt, n):
             super().__init__(rt, n)
-            nb = len(s.hb)
+            nb = int(os.environ.get("ERGO_LMPF_NB", "0")) or len(s.hb)   # experts per read batch (one read barrier each)
+            if nb != len(s.hb):
+                s.hb = [torch.empty(RAW_B, dtype=torch.uint8).pin_memory() for _ in range(nb)]
+                s.gb = [torch.empty(RAW_B, dtype=torch.uint8, device=rt.dev) for _ in range(nb)]
             s.dio = os.environ.get("ERGO_LMPF_DIO", "1") == "1"
             s.fds = {}
             s.stripe = os.environ.get("ERGO_STRIPE", "")          # e.g. /nvme{d}/ergonq2 (speed-proportional stripes)
@@ -577,7 +580,7 @@ def make(EN):
                             for k_, a, m_, base in s._spans(ly, L, e):
                                 J[0].append(s._fdp(k_)); J[1].append(a); J[2].append(m_)
                                 J[3].append(row.data_ptr() + base)
-                        nbad = s.nio.pread_batch(J[0], J[1], J[2], J[3], len(s.hb))
+                        nbad = s.nio.pread_batch(J[0], J[1], J[2], J[3], int(os.environ.get("ERGO_LMPF_IOTH", "16")))
                         assert nbad == 0, ("lmpf native pread failed", ly.f.path, nbad)
                     else:
                         list(s.io.map(lambda a: s._read(ly, a[1], a[0]), reads))
