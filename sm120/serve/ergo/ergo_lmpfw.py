@@ -48,6 +48,7 @@ MARGIN = int(os.environ.get("ERGO_LMPFW_MARGIN", "8"))
 PAUSE_S = float(os.environ.get("ERGO_LMPFW_PAUSE_S", "30"))
 WIN_MAX = int(os.environ.get("ERGO_LMPFW_WINDOW", "65536"))
 OFF = "/dev/shm/ergo_lmpfw_off"
+MIN_TOK = int(os.environ.get("ERGO_LMPFW_MIN_TOK", os.environ.get("ERGO_LMPF_MIN", "2048")))   # prefill chunks hooked
 
 
 # ---------------- pure helpers (CPU-tested: test_lmpfw_cpu.py) ----------------
@@ -152,7 +153,8 @@ class LMW:
         s.active = False; s.curL = None; s.cur = None; s.wrap = False
         s.bwi = None; s.bwrid = None; s.ret_pending = False; s.saved = None
         s.hb = s.rb = None; s.aux = []
-        s.n = dict(op=0, exec=0, plain=0, fallback=0, visits=0, hook_err=0, borrows=0, returns=0, cant=0)
+        s.n = dict(op=0, exec=0, plain=0, fallback=0, visits=0, hook_err=0, borrows=0, returns=0, cant=0, below=0,
+                   unhooked=0)
         s.st = dict(wait=0.0, sync=0, prep_s=0.0)
         s.last = {}; s.refill = {}; s.fail_logged = 0
         s.acc = None; s.tot = 0
@@ -251,9 +253,11 @@ class LMW:
     # ---------- slot borrow ----------
     def _drain_streamer(s):
         rt = s.rt; X = rt.X; t = time.time()
+        tw = t
         while not X.idle():                             # RT.held stops the streamer after its current batch
-            if time.time() - t > PAUSE_S:
-                return False
+            if time.time() - tw > PAUSE_S:
+                tw = time.time(); log.warning("Ergo LMPFW rank %d: streamer still busy after %.0f s (borrow waits)",
+                                              rt.rank, tw - t)
             for ly in rt.lay.values():                  # demotes / waits need the layers' mailboxes applied, which
                 ly.MB.apply()                           # otherwise only a forward does (idle server: never)
             _sync(rt.dev); time.sleep(0.002)
@@ -267,17 +271,15 @@ class LMW:
         """collective: hold a borrow of >= need(ntok) slots for request rid (ring rebased onto it). False on every rank
         when any rank cannot."""
         EN = s.EN; n = need_slots(RING, ntok, s.ptok, EN.SLOT_B)
-        cant = os.path.exists(OFF) or n > s.Bw
         redo = s.bwi is None or s.bwi["n"] < n
-        v = s._ar(np.array([int(cant), int(redo), n]))
-        if v[0]:
-            s.n["cant"] += 1; s.give_back(); return False
+        v = s._ar(np.array([0, int(redo), n]))
         if not v[1]:
             s.bwrid = rid; return True
         s.give_back()
         info = s.borrow(int(v[2]))
-        if info is None:
-            s.n["cant"] += 1; log.warning("Ergo LMPFW rank %d: slot borrow of %d refused", s.rt.rank, int(v[2])); return False
+        if info is None:                                # a bug, not a mode: callers still run the hook (live table)
+            s.n["cant"] += 1; log.error("Ergo LMPFW rank %d: BUG: slot borrow of %d slots failed", s.rt.rank, int(v[2]))
+            return False
         s.bwi = info; s.bwrid = rid; s.n["borrows"] += 1
         s.rebase(info)
         if s.n["borrows"] <= 3 or s.n["borrows"] % 50 == 0:
@@ -466,6 +468,8 @@ class LMW:
     # ---------- step ----------
     def step(s, orig, so, a, k):
         info = None if k.get("dummy_run", False) else getattr(so, "ergo_lmpfw", None)
+        if info is None and not k.get("dummy_run", False) and not s.dead:
+            info = s.mixed(so)                          # unannotated batch with a prefill chunk: full 4-bit too
         if s.bwi is not None and (info is None or info.get("rid") != s.bwrid):
             s.give_back()
         if info is None or s.dead:
@@ -475,10 +479,10 @@ class LMW:
         t0 = time.perf_counter(); n = so.total_num_scheduled_tokens
         offs = split(n, s.mnbt); K = len(offs)
         s.last = dict(m=info["m"], n=n, start=info["start"], K=K)
+        a0, t0r = int(s.acc.item()), s.tot
         try:
-            if K == 1:
-                if info["m"] != "full" or not s.ensure(0, info["rid"]):
-                    return orig(so, *a, **k)
+            if K == 1:                                  # 'op': every annotated / mixed single-chunk step, any mode
+                s.ensure(0, info["rid"])
                 s.n["op"] += 1; s.begin(info)
                 try:
                     return orig(so, *a, **k)
@@ -490,12 +494,35 @@ class LMW:
             return s.run_exec(so, info, offs)
         finally:
             s.last["t_s"] = round(time.perf_counter() - t0, 3)
+            da, dt = int(s.acc.item()) - a0, s.tot - t0r
+            s.last["share"] = round(da / dt, 4) if dt else None
+            if dt and da < dt:                          # a step that ran below level-4 share 1.0 (must never happen)
+                s.n["below"] += 1
+                log.error("Ergo LMPFW rank %d: step below share 1.0: %s", s.rt.rank, s.last)
             if info.get("last"):
                 s.ret_pending = s.bwi is not None
                 sh = int(s.acc.item()) / s.tot if s.tot else None
-                log.info("Ergo LMPFW rank %d: request %s done: %s | L4 share %s | ring wait %.1fs sync %d | %s", s.rt.rank,
-                         info["rid"], s.last, None if sh is None else round(sh, 4), s.st["wait"], s.st["sync"], s.n)
+                log.info("Ergo LMPFW rank %d: request %s done: %s | L4 share %s | below-1.0 steps %d, unhooked prefill "
+                         "chunks %d | ring wait %.1fs sync %d | %s", s.rt.rank, info["rid"], s.last,
+                         None if sh is None else round(sh, 4), s.n["below"], s.n["unhooked"], s.st["wait"],
+                         s.st["sync"], s.n)
             s.publish()
+
+    def mixed(s, so):
+        """annotation for an unannotated step that prefills a chunk of >= MIN_TOK tokens (several requests, or the engine
+        hook off): run it as an 'op' step (ring borrowed, hook on) instead of the live hot-set table"""
+        ns = getattr(so, "num_scheduled_tokens", None) or {}
+        if not ns or max(ns.values()) < MIN_TOK or getattr(so, "total_num_scheduled_tokens", 0) > s.mnbt:
+            return None
+        return dict(m="mixed", rid="__mixed__%d" % s.n["op"], start=-1, n=so.total_num_scheduled_tokens, last=True)
+
+    def unhooked(s, T):
+        """ergo_nq.moe: a prefill chunk of >= MIN_TOK tokens ran without the visit hook (counted, must stay 0)"""
+        if T >= MIN_TOK and not s.active:
+            s.n["unhooked"] += 1
+            if s.n["unhooked"] <= 5 or s.n["unhooked"] % 100 == 0:
+                log.error("Ergo LMPFW rank %d: prefill chunk of %d tokens ran without the full ring (%d so far)",
+                          s.rt.rank, T, s.n["unhooked"])
 
     def prefix(s, so):
         R = s.R
@@ -547,17 +574,23 @@ class LMW:
         return None
 
     def run_plain(s, so, info, prefixed):
-        """sub-chunks in order through the normal model forward (per-chunk LMPF path)"""
+        """sub-chunks in order through the normal model forward, each a full-ring visit sequence (hook on, ring
+        borrowed): the TP-vote fallback, still every routed expert at level 4"""
         R = s.R
         if not prefixed:
             s.prefix(so)
         rid = info["rid"]; idx = R.req_states.req_id_to_index[rid]; c0 = int(R.req_states.num_computed_tokens_np[idx])
         offs = split(so.total_num_scheduled_tokens, s.mnbt)
+        s.ensure(0, rid)
         for k, (o, nk) in enumerate(offs):
             P = s.prep(so, rid, idx, c0 + o, nk)
-            with s.fctx(P, nk):
-                out = R.model(input_ids=P.ib.input_ids, positions=P.pos, intermediate_tensors=None, inputs_embeds=None,
-                              **{x: y for x, y in P.extra.items() if x != "positions"})
+            s.begin(dict(last=k == len(offs) - 1 and info.get("last", True)))
+            try:
+                with s.fctx(P, nk):
+                    out = R.model(input_ids=P.ib.input_ids, positions=P.pos, intermediate_tensors=None, inputs_embeds=None,
+                                  **{x: y for x, y in P.extra.items() if x != "positions"})
+            finally:
+                s.end()
             hs, aux = (out if isinstance(out, tuple) else (out, None))
             s.sample_sub(P, hs, aux, k == len(offs) - 1, so)
         return None
@@ -568,7 +601,7 @@ class LMW:
         n = so.total_num_scheduled_tokens
         if c0 != info["start"] and s.fail_logged < 5:
             s.fail_logged += 1; log.warning("Ergo LMPFW: worker start %d != scheduler start %d (%s)", c0, info["start"], rid)
-        ok = n <= s.W and not os.path.exists(OFF)
+        ok = n <= s.W
         if not s.vote(ok):
             s.n["fallback"] += 1; return s.run_plain(so, info, prefixed=True)
         if not s.ensure(n, rid):
