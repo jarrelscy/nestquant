@@ -658,10 +658,18 @@ class Runtime:
                          (torch.cuda.max_memory_allocated(s.dev) - getattr(s, "mem_base", 0)) / 2**30, torch.cuda.memory_reserved(s.dev) / 2**30,
                          torch.cuda.mem_get_info(s.dev)[0] / 2**30)
             return
+        pend = getattr(s, "_pend", None)
+        if pend is not None and pend[1].query():   # previous block's counts have landed on the host (no sync)
+            s._pend = None; s._end(pend[0].clone())
         s.tok += ntok / max(nreq, 1)
-        if s.tok >= BLOCK:
+        if s.tok >= BLOCK and getattr(s, "_pend", None) is None:
+            # counts go to pinned host memory asynchronously and are consumed at a later step: a blocking .cpu() here
+            # stalled vLLM's async scheduling every block (every ~2 verify steps with DSpark)
+            if not hasattr(s, "_cpin"):
+                s._cpin = torch.empty(NL, NE, dtype=torch.float32).pin_memory()
             c = s.cnt * (BLOCK / (s.tok * max(nreq, 1))); s.cnt.zero_(); s.tok = 0.0
-            s._end(c)
+            s._cpin.copy_(c, non_blocking=True); ev = torch.cuda.Event(); ev.record()
+            s._pend = (s._cpin, ev)
 
     def _end(s, cnt, dec=True):
         c = cnt.cpu()
