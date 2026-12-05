@@ -25,9 +25,33 @@ import torch
 AL = 4096
 
 
+_CRT = []
+
+
+def _cudart():
+    if not _CRT:
+        import ctypes, glob
+        lib = None
+        for nm in ("libcudart.so.13", "libcudart.so.12", "libcudart.so"):
+            try:
+                lib = ctypes.CDLL(nm); break
+            except OSError:
+                pass
+        if lib is None:
+            lib = ctypes.CDLL(glob.glob(os.path.dirname(torch.__file__) + "/../nvidia/cu*/lib/libcudart.so*")[0])
+        _CRT.append(lib)
+    return _CRT[0]
+
+
 def _pinned_rows(n, row):
-    """n page-aligned pinned rows of `row` bytes (row % AL == 0) -> (owner tensor, [row views])"""
-    t = torch.empty(n * row + AL, dtype=torch.uint8).pin_memory()
+    """n page-aligned pinned rows of `row` bytes (row % AL == 0) -> (owner tensor, [row views]). Pinned with
+    cudaHostRegister on an exact-size host tensor: tensor.pin_memory() goes through torch's caching host allocator,
+    which rounds every block up to a power of two (a 25 GB tier pinned 32 GiB)."""
+    import ctypes
+    t = torch.empty(n * row + AL, dtype=torch.uint8)
+    rc = _cudart().cudaHostRegister(ctypes.c_void_p(t.data_ptr()), ctypes.c_size_t(t.numel()), ctypes.c_uint(1))  # portable
+    if rc != 0:                                  # fall back to the caching allocator
+        t = t.pin_memory()
     o = (-t.data_ptr()) % AL
     return t, [t[o + i * row:o + (i + 1) * row] for i in range(n)]
 

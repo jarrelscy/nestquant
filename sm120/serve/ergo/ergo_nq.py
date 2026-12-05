@@ -209,7 +209,9 @@ class Layer:
         s.lr_off, s.lr4_off = off(L2), off(L4)
         s.lr = torch.cat(L2 + [torch.zeros(8, dtype=torch.half)]).to(dev)
         s.lr4 = torch.cat(L4 + [torch.zeros(8, dtype=torch.half)]).to(dev)
-        if os.environ.get("ERGO_PF_LRPAD", "1") == "1":
+        # not needed by the fused prefill (padded factors built on the GPU from s.lr / s.lr4): 63 x 64 MiB pinned per worker
+        lrpad_def = "0" if (os.environ.get("ERGO_PF_IMPL") == "fused" and os.environ.get("ERGO_PFF_LRDEV", "1") == "1") else "1"
+        if os.environ.get("ERGO_PF_LRPAD", lrpad_def) == "1":
             # padded rank-4 low-rank factors for the batched prefill: pinned host [NE, 4, H+I+I+I+H+H] fp16 =
             # Vu | U2u | U4u | Vd | U2d | U4d (zeros beyond each expert's rank); uploaded once per layer visit
             P = torch.zeros(NE, 4, 3 * H + 3 * I, dtype=torch.half)
@@ -636,6 +638,10 @@ class Runtime:
         more level-4 slots per layer. The per-layer increase is the minimum over the TP ranks (same hot set size
         everywhere)."""
         res = float(os.environ.get("ERGO_GROW_RESERVE_GB", "3.0"))
+        try:                                        # load-time pinned staging cached by torch's host allocator
+            torch._C._host_emptyCache()
+        except Exception:
+            pass
         if os.environ.get("ERGO_GROW_EMPTY", "1") == "1":
             # warmup's MNBT-sized prefill transients sit in the caching allocator: without this they count against the
             # slots on top of the reserve that is meant to hold them
