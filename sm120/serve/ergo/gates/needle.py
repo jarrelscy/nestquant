@@ -25,7 +25,14 @@ def main():
     q = doc + "\n\nWhat is the secret vault code mentioned in the text above? Answer with the number only."
     ttft, dt, n, txt = stream_completion({"model": "local", "messages": [{"role": "user", "content": q}],
                                           "max_tokens": 2048, "temperature": 0.0}, timeout=14400)
-    r = dict(len=a.len, depth=a.depth, secret=secret, pass_=secret in txt, ttft=ttft, answer=txt[-300:])
+    r = dict(len=a.len, depth=a.depth, secret=secret, pass_=secret in txt, ttft=ttft, prefill_tok_s=a.len / ttft,
+             answer=txt[-300:])
+    print(json.dumps(r), flush=True)
+    # decode speed at this depth: same document (prefix-cache hit), 256 forced tokens
+    q2 = doc + "\n\nSummarise the text above in detail."
+    t2, dt, n, _ = stream_completion({"model": "local", "messages": [{"role": "user", "content": q2}],
+                                      "max_tokens": 256, "temperature": 0.0, "ignore_eos": True}, timeout=14400)
+    r.update(depth_ttft=t2, depth_decode_tok_s=(n - 1) / dt if dt > 0 else None)
     print(json.dumps(r))
 
 
