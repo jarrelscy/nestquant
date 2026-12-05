@@ -17,15 +17,15 @@ SHORT = {
 }
 
 
-def corpus_ids(n):
+def corpus_ids(n, skip=0):
     """n tokens of raw calibration text (github code + fineweb docs: pieces whose seg starts at pos 0), concatenated"""
     t = np.load("/data/Jarrel/ergo-nq/corpus/tokens.npy", mmap_mode="r")
     out = []
     for w in range(t.shape[0]):
         out.extend(int(x) for x in t[w] if x > 3)
-        if len(out) >= n:
+        if len(out) >= n + skip:
             break
-    return out[:n]
+    return out[skip:skip + n]
 
 
 def main():
@@ -33,6 +33,7 @@ def main():
     ap.add_argument("mode", choices=["short", "long"])
     ap.add_argument("--n", type=int, default=1024); ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--lens", default="8192,65536,262144,1000000"); ap.add_argument("--out", default="")
+    ap.add_argument("--skip", type=int, default=0, help="start offset into the corpus (avoid the prefix cache across runs)")
     a = ap.parse_args(); res = []
     if a.mode == "short":
         for name, p in SHORT.items():
@@ -42,7 +43,7 @@ def main():
                 r = dict(kind=name, rep=k, ttft=ttft, tokens=n, tok_s=(n - 1) / dt); res.append(r); print(json.dumps(r), flush=True)
     else:
         for L in map(int, a.lens.split(",")):
-            ids = corpus_ids(L)
+            ids = corpus_ids(L, a.skip)
             ttft, dt, n, _ = stream_completion({"model": "local", "prompt": ids, "max_tokens": 256, "temperature": 0.0,
                                                 "ignore_eos": True})
             r = dict(kind="long", L=L, ttft=ttft, prefill_tok_s=L / ttft, tokens=n, decode_tok_s=(n - 1) / dt)
