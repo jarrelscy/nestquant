@@ -651,7 +651,11 @@ __device__ __forceinline__ void do_item(const MoeArgs& a, const RunInfo& R, int 
         for (int i = 0; i < 4; ++i)
         {
             int bb = t4 * 2 + (i & 1), row = strip * 16 + g + (i >> 1) * 8;
+#ifdef NQ_DET   // deterministic split-K: each k-slice stores its partial in its own plane; the finisher sums them in order
+            if (bb < ntok) __stcg(accb + (size_t)by * (a.B * a.topk) * N + (size_t)R.slot[bb] * N + row, acc[i]);
+#else
             if (bb < ntok) atomicAdd(accb + (size_t)R.slot[bb] * N + row, acc[i]);
+#endif
         }
     }
     // arrival counters
@@ -693,7 +697,16 @@ __device__ __forceinline__ void do_item(const MoeArgs& a, const RunInfo& R, int 
         {
             const int col = grp * 128 + lane * 4;
             float* p = a.acc_gu + (size_t)R.slot[j] * N + col;
+#ifdef NQ_DET
+            float4 f = __ldcg((const float4*)p);
+            for (int sl = 1; sl < NY; ++sl)
+            {
+                const float4 q = __ldcg((const float4*)(p + (size_t)sl * (a.B * a.topk) * N));
+                f.x += q.x; f.y += q.y; f.z += q.z; f.w += q.w;
+            }
+#else
             float4 f = __ldcg((const float4*)p); __stcg((float4*)p, make_float4(0, 0, 0, 0));
+#endif
             float v[4] = {f.x, f.y, f.z, f.w}, s[4];
             wht128_warp(v, lane);
             ld4h(sv_u + col, s);
@@ -740,7 +753,16 @@ __device__ __forceinline__ void do_item(const MoeArgs& a, const RunInfo& R, int 
             if (w == 0.f || ent[0] <= 0) { *(float4*)po = make_float4(0, 0, 0, 0); continue; }
             const half* sv_o = (const half*)ent[9] + a.H + 2 * a.I;
             float* p = a.acc_d + (size_t)s * a.H + grp * 128 + lane * 4;
+#ifdef NQ_DET
+            float4 f = __ldcg((const float4*)p);
+            for (int sl = 1; sl < NY; ++sl)
+            {
+                const float4 q = __ldcg((const float4*)(p + (size_t)sl * S * a.H));
+                f.x += q.x; f.y += q.y; f.z += q.z; f.w += q.w;
+            }
+#else
             float4 f = __ldcg((const float4*)p); __stcg((float4*)p, make_float4(0, 0, 0, 0));
+#endif
             float v[4] = {f.x, f.y, f.z, f.w}, sg[4];
             wht128_warp(v, lane);
             ld4h(sv_o + grp * 128 + lane * 4, sg);
@@ -900,6 +922,9 @@ void moe_forward(torch::Tensor x, torch::Tensor sel, torch::Tensor rw, torch::Te
         a.NST = nst;
         int shm = std::max(8 * kslice * 2, std::max(8 * 2 * 128 * 4, sb * 128 * 4));
         int NX = N / 16 / sb, NY = K / kslice;
+#ifdef NQ_DET
+        TORCH_CHECK((mode == 0 ? acc_gu.numel() : acc_d.numel()) >= (int64_t)NY * S * N, "NQ_DET: split-K planes exceed the workspace");
+#endif
         if (!pers)
         {
             kfn f = mode == 0 ? pick<0>(G, cpw) : pick<1>(G, cpw);
