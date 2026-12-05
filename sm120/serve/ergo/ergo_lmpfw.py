@@ -829,6 +829,8 @@ class LMW:
                 inp = sh.contiguous().view(nk, tp, Hc).transpose(0, 1).contiguous(); del sh
                 works.append(torch.distributed.reduce_scatter_tensor(s.shc[o:o + nk], inp, group=pg, async_op=True))
                 keep.append(inp)
+                if len(keep) > 2:                    # bound the held shared partials (128 MB per 8K sub-chunk) to 2
+                    works[len(keep) - 3].wait(); keep[len(keep) - 3] = None
         EN._WIN[0] = dict(offs=offs, out=hb[:W], sh_cols=s.shc[:W], sh_works=works, rmax=WMOE_RMAX)
         EN._CARVE[0] = s.carver(s.wcarve)
         try:
