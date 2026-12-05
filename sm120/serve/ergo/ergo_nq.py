@@ -588,7 +588,8 @@ class Runtime:
                 s.pfx = dict(Wa=None, Wd=None)
                 s.lmpf = None; s.lmpf_min = int(os.environ.get("ERGO_LMPF_MIN", "2048"))
                 if os.environ.get("ERGO_LMPF", "1") == "1":
-                    s.lmpf = LMPF(s, min(NE - s.nhot, int(os.environ.get("ERGO_LMPF_RING", "96"))))
+                    s.lmpf = (__import__("lmpf_fast").make(sys.modules[__name__]) if os.environ.get("ERGO_LMPF_IMPL", "fast") == "fast"
+                              else LMPF)(s, min(NE - s.nhot, int(os.environ.get("ERGO_LMPF_RING", "96"))))
                     log.info("ergo NQ rank %d: layer-major prefill ring 2 x %d slots (%.1f GiB), >= %d tokens", rank,
                              s.lmpf.n, 2 * s.lmpf.n * SLOT_B / 2**30, s.lmpf_min)
                 log.info("ergo NQ rank %d: %d level-4 slots (%.1f GiB), %d per layer", rank, nslot, nslot * SLOT_B / 2**30, s.nhot)
@@ -850,6 +851,11 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             from vllm.distributed import get_tp_group
             pg = get_tp_group().device_group
             outs = [torch.empty(RC, Hc, dtype=torch.bfloat16, device=dev) for _ in range(nbuf)]
+        sh_work = None
+        if ASYNC and os.environ.get("ERGO_PF_SHARED_ASYNC", "1") == "1":
+            # the shared expert's partial is ready on entry: all-reduce it now, hidden under the routed MoE compute
+            shared = shared.contiguous().clone()
+            sh_work = torch.distributed.all_reduce(shared, group=pg, async_op=True)
 
         def finish(k):
             """complete buffer k's reduce-scatter: norm over the full row (sum of squares all-reduced) on our columns"""
@@ -937,7 +943,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         out = acc.to(torch.bfloat16)
         if RS:
             out = tensor_model_parallel_all_gather(out, dim=-1)
-        res[0].copy_(out); res[1].copy_(tensor_model_parallel_all_reduce(shared))
+        if sh_work is not None:
+            sh_work.wait(); res[0].copy_(out); res[1].copy_(shared)
+        else:
+            res[0].copy_(out); res[1].copy_(tensor_model_parallel_all_reduce(shared))
         _tick("pf_finalize")
         if _PROF and L == L0 + NL - 1:
             log.info("ergo PF prof (cumulative s): %s", {k: round(v, 2) for k, v in sorted(_PT.items())})
