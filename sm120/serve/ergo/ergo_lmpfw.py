@@ -54,7 +54,8 @@ PIPE = "/dev/shm/ergo_lmpfw_pipe"           # exists: pipelined exec (sub-chunk 
 PIPE_RES = os.environ.get("ERGO_LMPFW_PIPE_RES", "0") == "1"   # boot: reserve the 2 carve sets in window borrows
 WMOE = "/dev/shm/ergo_lmpfw_wmoe"           # exists: window-level MoE (decode each expert group once per window per
                                             # layer, all window tokens through it); toggle only while idle
-WMOE_RES = os.environ.get("ERGO_LMPFW_WMOE_RES", "0") == "1"   # boot: reserve its per-token + fixed buffers in borrows
+WMOE_ON = os.environ.get("ERGO_LMPFW_WMOE", "0") == "1"        # window MoE on by default (needs WMOE_RES; /dev/shm flag + "_off" overrides)
+WMOE_RES = os.environ.get("ERGO_LMPFW_WMOE_RES", "1" if WMOE_ON else "0") == "1"   # boot: reserve its per-token + fixed buffers in borrows
 WMOE_RMAX = int(os.environ.get("ERGO_LMPFW_WMOE_RMAX", "16384"))   # route rows per expert group (scratch bound)
 CARVE_NBUF = int(os.environ.get("ERGO_LMPFW_CARVE_NBUF", "3"))  # pf_nbuf the carve is sized for (more -> allocator)                                 # exists: per-block CUDA-event timing of exec windows
 GROUP_FILTER = os.environ.get("ERGO_LMPFW_GROUPS", "1") == "1"   # per-layer attention metadata only (0 = all groups)
@@ -706,7 +707,7 @@ class LMW:
             torch.cuda.synchronize()
         try:
             pipe = os.path.exists(PIPE) and s.carve is not None
-            wmoe = os.path.exists(WMOE) and s.wcarve is not None
+            wmoe = (os.path.exists(WMOE) or (WMOE_ON and not os.path.exists(WMOE + "_off"))) and s.wcarve is not None
             s.last["pipe"] = pipe; s.last["wmoe"] = wmoe
             for L in range(nl):
                 nn_ = layers[L + 1].attention_norm if L + 1 < nl else inner.norm
