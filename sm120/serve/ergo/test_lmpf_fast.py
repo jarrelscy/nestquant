@@ -1,6 +1,7 @@
 """1-GPU check of the LMPF ring loaders: slots of lmpf_fast (buffered, O_DIRECT, RAM tier fill + hit) == ergo_nq.LMPF,
 and load GB/s. Run one process per rank at once (--rank r, all on one GPU is fine) for the 4-drive aggregate.
-  CUDA_VISIBLE_DEVICES=0 python test_lmpf_fast.py --rank 0 --Ls 20,33,47 [--n 96] [--modes orig,buf,dio,tier]"""
+  CUDA_VISIBLE_DEVICES=0 python test_lmpf_fast.py --rank 0 --Ls 20,33,47 [--n 96] [--modes orig,buf,dio,tier,gds,gdstier]
+  gds/gdstier: ERGO_GDS=1 (cuFile; needs ERGO_CUFILE_HOME, CUFILE_ENV_PATH_JSON)"""
 import argparse, os, sys, time, types
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.environ.setdefault("NQ_HOME", os.path.abspath(f"{HERE}/../../.."))
@@ -29,7 +30,7 @@ def main():
             ev = lm._load(0, L, ex[L]); ev.synchronize(); outs[L] = lm.buf[0, :a.n].clone()
         dt = time.time() - t; nb = len(Ls) * a.n * EN.RAW_B
         print(f"rank {a.rank} {tag:10s}: {dt * 1e3:7.1f} ms for {len(Ls)} x {a.n} x {EN.RAW_B / 1e6:.2f} MB = "
-              f"{nb / dt / 1e9:5.1f} GB/s | {({k: v for k, v in lm.stats.items() if k.startswith('tier') or k == 'read_s'})}",
+              f"{nb / dt / 1e9:5.1f} GB/s | {({k: v for k, v in lm.stats.items() if k.startswith('tier') or k in ('read_s', 'gds_reads')})}",
               flush=True)
         if refs:
             print(f"   {tag} == orig: {all(torch.equal(outs[L], refs[L]) for L in Ls)}", flush=True)
@@ -37,7 +38,8 @@ def main():
     modes = a.modes.split(",")
     if "orig" in modes:
         refs.update(run(EN.LMPF(rt, a.n), "orig"))
-    for m, env in (("buf", dict(ERGO_LMPF_DIO="0", ERGO_RING_RAM_GB="0")), ("dio", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0"))):
+    for m, env in (("buf", dict(ERGO_LMPF_DIO="0", ERGO_RING_RAM_GB="0")), ("dio", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0")),
+                   ("gds", dict(ERGO_LMPF_DIO="1", ERGO_RING_RAM_GB="0", ERGO_GDS="1"))):
         if m in modes:
             os.environ.update(env); run(lmpf_fast.make(EN)(rt, a.n), m)
     if "tier" in modes:
@@ -45,6 +47,12 @@ def main():
                           ERGO_RING_RAM_GB=str(len(Ls) * a.n * (EN.RAW_B + 8192) / 2**30 * 1.01))
         lm = lmpf_fast.make(EN)(rt, a.n)
         run(lm, "tier fill"); run(lm, "tier hit")
+    if "gdstier" in modes:                             # tier fill (pread) + misses (cuFile) mixed, then hits
+        os.environ.update(ERGO_LMPF_DIO="1", ERGO_GDS="1", ERGO_RING_RAM_NL=str(len(Ls)),
+                          ERGO_RING_RAM_GB=str(len(Ls) * a.n * (EN.RAW_B + 8192) / 2**30 * 0.5))
+        lm = lmpf_fast.make(EN)(rt, a.n)
+        run(lm, "gdstier 1"); run(lm, "gdstier 2")
+    os.environ["ERGO_GDS"] = "0"
 
 
 if __name__ == "__main__":
