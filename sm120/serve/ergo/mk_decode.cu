@@ -33,18 +33,19 @@ static __host__ __device__ inline Lay lay_of(int Hc, int H)
     Lay l; int64_t o = 0;
     auto take = [&](int64_t b) { int64_t r = o; o += (b + 255) / 256 * 256; return r; };
     l.recv = take((int64_t)TP * MK_RMAX * Hc * 4);          // [src][row][Hc] fp32 (bf16 wire uses the first half)
-    l.flagd = take((int64_t)TP * MK_RMAX * MK_NPMAX * 4);   // [src][row*NP+q] u32
+    l.flagd = take((int64_t)TP * 64 * 128);                 // [src][block] u32, 128 B stride (PCIe false sharing)
     l.ss = take((int64_t)TP * 8 * MK_TMAX * 8);             // [src][route row] {f32 ss, u32 epoch}
     l.gr = take((int64_t)TP * MK_TMAX * Hc * 2);            // [src][t][Hc] bf16 routed (finalised)
     l.gs = take((int64_t)TP * MK_TMAX * Hc * 4);            // [src][t][Hc] fp32 shared (reduced, pre-norm)
-    l.flagg = take((int64_t)TP * 64 * 4);                   // [src][block] u32
+    l.flagg = take((int64_t)TP * 64 * 128);                 // [src][block] u32, 128 B stride
     l.ar = take((int64_t)2 * TP * MK_TMAX * H * 2);         // [parity][src][T*H] bf16
-    l.flaga = take((int64_t)TP * AR_NBMAX * 4);             // [src][block] u32
+    l.flaga = take((int64_t)TP * AR_NBMAX * 128);           // [src][block] u32, 128 B stride
     l.end = o;
     return l;
 }
 
 struct Peers { char* p[TP]; };
+static Peers peers_of(std::vector<int64_t> p) { Peers P; for (int i = 0; i < TP; ++i) P.p[i] = (char*)p[i]; return P; }
 
 __device__ __forceinline__ void st_rel_sys(uint32_t* a, uint32_t v) { asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(a), "r"(v) : "memory"); }
 __device__ __forceinline__ uint32_t ld_acq_sys(const uint32_t* a) { uint32_t v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(a) : "memory"); return v; }
@@ -146,14 +147,14 @@ __device__ __forceinline__ void push_rows(const FinArgs& a, int d, char* dst, in
 __device__ __forceinline__ void flag_block(char* peerbase, int64_t off, int me, uint32_t e)
 {   // after this block's writes to that peer: system fence, release-store of the block's flag
     __syncthreads();
-    if (threadIdx.x == 0) { __threadfence_system(); st_rel_sys((uint32_t*)(peerbase + off) + (size_t)me * MK_GMAX + blockIdx.x, e); }
+    if (threadIdx.x == 0) { __threadfence_system(); st_rel_sys((uint32_t*)(peerbase + off) + ((size_t)me * MK_GMAX + blockIdx.x) * 32, e); }
 }
 __device__ __forceinline__ void wait_all(const char* my, int64_t off, int me, uint32_t e, int G)
 {   // every block of every peer has flagged this rank
     for (int i = threadIdx.x; i < TP * G; i += blockDim.x)
     {
         const int s = i / G, b = i % G;
-        if (s != me) spin_eq((const uint32_t*)(my + off) + (size_t)s * MK_GMAX + b, e);
+        if (s != me) spin_eq((const uint32_t*)(my + off) + ((size_t)s * MK_GMAX + b) * 32, e);
     }
     __syncthreads();
 }
@@ -319,14 +320,14 @@ __global__ void __launch_bounds__(256) mk_ar(ArArgs a)
         __syncthreads();
         if (threadIdx.x == 0)
         {
-            uint32_t* f = (uint32_t*)(a.peer.p[d] + L.flaga) + (size_t)me * AR_NBMAX + blockIdx.x;
+            uint32_t* f = (uint32_t*)(a.peer.p[d] + L.flaga) + ((size_t)me * AR_NBMAX + blockIdx.x) * 32;
             if (!(a.mode & 1)) __threadfence_system();
             st_rel_sys(f, e);
         }
         if ((a.mode & 8) && sft < TP - 1) gbar(a.ctl + 1);
     }
     if (threadIdx.x < TP && threadIdx.x != me)
-        spin_eq((const uint32_t*)(a.peer.p[me] + L.flaga) + (size_t)threadIdx.x * AR_NBMAX + blockIdx.x, e);
+        spin_eq((const uint32_t*)(a.peer.p[me] + L.flaga) + ((size_t)threadIdx.x * AR_NBMAX + blockIdx.x) * 32, e);
     __syncthreads();
     const char* my = a.peer.p[me];
     for (int i = b0 + threadIdx.x; i < b1; i += blockDim.x)
@@ -354,19 +355,119 @@ __global__ void __launch_bounds__(256) mk_ar(ArArgs a)
 }
 
 
+
+// ---------------- attention boundary: phased bf16 all-reduce of the wo partials fused with Ergo residual_norm ----------------
+// out rows identical on every rank: fp32 sum of the 4 bf16 partials in rank order -> bf16 (= the all-reduced wo output),
+// then residual_norm (no shared term): b = rmsnorm(branch) * post_w; res = bcoef * b + rcoef * res; next = bf16(rmsnorm(res) * next_w)
+struct ArRnArgs
+{
+    Peers peer; int me, T, H, Hc;
+    const __nv_bfloat16* in; const float* residual; const float* post_w; const float* bcoef; const float* rcoef; const float* next_w;
+    float eps; float* res_out; __nv_bfloat16* next_in; int* ctl;
+};
+#define RN_PT 32   // H / 256 elements per thread (H = 8192)
+__global__ void __launch_bounds__(256) mk_arrn(ArRnArgs a)
+{
+    __shared__ float sh[8];
+    const uint32_t e = (uint32_t)(*(volatile int*)&a.ctl[0]) + 1u;
+    const Lay L = lay_of(a.Hc, a.H);
+    const int me = a.me, par = e & 1, G = gridDim.x;
+    const size_t slot = (size_t)MK_TMAX * a.H;
+    const int n8 = a.T * a.H / 8, per = (n8 + G - 1) / G, b0 = blockIdx.x * per, b1 = min(n8, b0 + per);
+    for (int sft = 1; sft < TP; ++sft)
+    {
+        const int d = (me + sft) % TP;
+        uint4* dst = (uint4*)((__nv_bfloat16*)(a.peer.p[d] + L.ar) + ((size_t)par * TP + me) * slot);
+        for (int i = b0 + threadIdx.x; i < b1; i += blockDim.x) dst[i] = __ldg((const uint4*)a.in + i);
+        __syncthreads();
+        if (threadIdx.x == 0) { __threadfence_system(); st_rel_sys((uint32_t*)(a.peer.p[d] + L.flaga) + ((size_t)me * AR_NBMAX + blockIdx.x) * 32, e); }
+        if (sft < TP - 1) gbar(a.ctl + 1);
+    }
+    // every row needs every block's piece from every peer
+    for (int i = threadIdx.x; i < TP * G; i += blockDim.x)
+    {
+        const int s = i / G, b = i % G;
+        if (s != me) spin_eq((const uint32_t*)(a.peer.p[me] + L.flaga) + ((size_t)s * AR_NBMAX + b) * 32, e);
+    }
+    __syncthreads();
+    const char* my = a.peer.p[me];
+    for (int t = blockIdx.x; t < a.T; t += G)
+    {
+        float v[RN_PT]; float ss = 0.f;
+        #pragma unroll
+        for (int u = 0; u < RN_PT / 8; ++u)
+        {
+            const int i8 = t * (a.H / 8) + u * 256 + threadIdx.x;   // uint4 index
+            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int s = 0; s < TP; ++s)
+            {
+                const uint4 q = s == me ? __ldg((const uint4*)a.in + i8)
+                                        : __ldcg((const uint4*)((const __nv_bfloat16*)(my + L.ar) + ((size_t)par * TP + s) * slot) + i8);
+                const __nv_bfloat162* h = (const __nv_bfloat162*)&q;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) { const float2 f = __bfloat1622float2(h[k]); acc[2 * k] += f.x; acc[2 * k + 1] += f.y; }
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) { const float b = __bfloat162float(__float2bfloat16_rn(acc[k])); v[u * 8 + k] = b; ss += b * b; }
+        }
+        float rstd = rsqrtf(block_sum(ss, sh) / (float)a.H + a.eps);
+        float ss2 = 0.f;
+        #pragma unroll
+        for (int u = 0; u < RN_PT / 8; ++u)
+        {
+            const int c0 = (u * 256 + threadIdx.x) * 8;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+            {
+                const int c = c0 + k;
+                const float b = v[u * 8 + k] * rstd * a.post_w[c];
+                const float r = a.bcoef[c] * b + a.rcoef[c] * a.residual[(size_t)t * a.H + c];
+                v[u * 8 + k] = r; ss2 += r * r;
+                a.res_out[(size_t)t * a.H + c] = r;
+            }
+        }
+        rstd = rsqrtf(block_sum(ss2, sh) / (float)a.H + a.eps);
+        #pragma unroll
+        for (int u = 0; u < RN_PT / 8; ++u)
+        {
+            const int c0 = (u * 256 + threadIdx.x) * 8;
+            uint4 o; __nv_bfloat162* oh = (__nv_bfloat162*)&o;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k)
+                oh[k] = __floats2bfloat162_rn(v[u * 8 + 2 * k] * rstd * a.next_w[c0 + 2 * k], v[u * 8 + 2 * k + 1] * rstd * a.next_w[c0 + 2 * k + 1]);
+            *(uint4*)(a.next_in + (size_t)t * a.H + c0) = o;
+        }
+    }
+    if (threadIdx.x == 0)
+    {
+        __threadfence();
+        if (atomicAdd(a.ctl + 1, 1) == (int)gridDim.x - 1) { a.ctl[1] = 0; __threadfence(); atomicExch(a.ctl, (int)e); }
+    }
+}
+void arrn(std::vector<int64_t> peer, int64_t me, torch::Tensor in, torch::Tensor residual, torch::Tensor post_w, torch::Tensor bcoef,
+          torch::Tensor rcoef, torch::Tensor next_w, double eps, torch::Tensor res_out, torch::Tensor next_in, torch::Tensor ctl, int64_t G)
+{
+    const int T = in.size(0), H = in.size(1);
+    TORCH_CHECK(H == 256 * RN_PT && T >= 1 && T <= MK_TMAX && G >= 1 && G <= AR_NBMAX, "arrn: H 8192, T <= 16");
+    TORCH_CHECK(in.scalar_type() == at::kBFloat16 && in.is_contiguous() && residual.scalar_type() == at::kFloat && residual.is_contiguous(), "arrn in bf16, residual f32");
+    TORCH_CHECK(post_w.scalar_type() == at::kFloat && bcoef.scalar_type() == at::kFloat && rcoef.scalar_type() == at::kFloat && next_w.scalar_type() == at::kFloat, "arrn weights f32");
+    TORCH_CHECK(res_out.scalar_type() == at::kFloat && next_in.scalar_type() == at::kBFloat16 && res_out.is_contiguous() && next_in.is_contiguous(), "arrn outs");
+    ArRnArgs a{}; a.peer = peers_of(peer); a.me = me; a.T = T; a.H = H; a.Hc = H / TP;
+    a.in = (const __nv_bfloat16*)in.data_ptr(); a.residual = (const float*)residual.data_ptr(); a.post_w = (const float*)post_w.data_ptr();
+    a.bcoef = (const float*)bcoef.data_ptr(); a.rcoef = (const float*)rcoef.data_ptr(); a.next_w = (const float*)next_w.data_ptr();
+    a.eps = (float)eps; a.res_out = (float*)res_out.data_ptr(); a.next_in = (__nv_bfloat16*)next_in.data_ptr(); a.ctl = (int*)ctl.data_ptr();
+    mk_arrn<<<G, 256, 0, at::cuda::getCurrentCUDAStream()>>>(a);
+    cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "mk_arrn: ", cudaGetErrorString(e));
+}
+
 // ---------------- router epilogue: sigmoid + bias top-8, sanitiser, routing counts, fp16 x ----------------
 // grid T blocks x 256 threads. warp 0: top-8 of token t (selection by sigmoid(l) + bias, ties -> lower id; weight =
 // sigmoid(l), renormalised by the k-ordered sum, times rsf). Rows with a non-finite / duplicate pick get ids 0..7
 // (= ergo_nq's junk-id clamp) and count weight 0; padding rows (pad != nullptr) count weight 0.
-__global__ void __launch_bounds__(256) mk_route(const float* logits, const float* bias, float rsf, int renorm_mode,
-                                                const __nv_bfloat16* x, __half* xh, int H, int64_t* ids, float* w,
-                                                float* cnt, const bool* pad)
+__device__ __forceinline__ void topk_token(const float* logits, const float* bias, float rsf, int renorm_mode, int t,
+                                           int64_t* ids, float* w, float* cnt, const bool* pad, int lane)
 {
-    const int t = blockIdx.x;
-    for (int i = threadIdx.x; i < H / 2; i += blockDim.x)
-        ((__half2*)(xh + (size_t)t * H))[i] = __float22half2_rn(__bfloat1622float2(((const __nv_bfloat162*)(x + (size_t)t * H))[i]));
-    if (threadIdx.x >= 32) return;
-    const int lane = threadIdx.x;
     float s[8], c[8];
     #pragma unroll
     for (int i = 0; i < 8; ++i)
@@ -391,8 +492,7 @@ __global__ void __launch_bounds__(256) mk_route(const float* logits, const float
         }
         if (bi < 0 || bi >= 256) { bad = true; bi = 0; }
         pick[k] = bi;
-        const float sv = __shfl_sync(0xffffffffu, s[bi >> 5 & 7], bi & 31);
-        ws[k] = sv;
+        ws[k] = __shfl_sync(0xffffffffu, s[(bi >> 5) & 7], bi & 31);
         #pragma unroll
         for (int i = 0; i < 8; ++i) if (i * 32 + lane == bi) c[i] = -INFINITY;
     }
@@ -411,6 +511,85 @@ __global__ void __launch_bounds__(256) mk_route(const float* logits, const float
         ids[t * 8 + k] = e;
         if (cnt) { const float cw = (bad || (pad && pad[t])) ? 0.f : 1.f; if (cw != 0.f) atomicAdd(cnt + e, cw); }
     }
+}
+
+__global__ void __launch_bounds__(256) mk_route(const float* logits, const float* bias, float rsf, int renorm_mode,
+                                                const __nv_bfloat16* x, __half* xh, int H, int64_t* ids, float* w,
+                                                float* cnt, const bool* pad)
+{
+    const int t = blockIdx.x;
+    for (int i = threadIdx.x; i < H / 2; i += blockDim.x)
+        ((__half2*)(xh + (size_t)t * H))[i] = __float22half2_rn(__bfloat1622float2(((const __nv_bfloat162*)(x + (size_t)t * H))[i]));
+    if (threadIdx.x >= 32) return;
+    topk_token(logits, bias, rsf, renorm_mode, t, ids, w, cnt, pad, threadIdx.x);
+}
+
+// router GEMV + top-8 in one launch: 128 blocks x 64 threads, warp = one expert, all T (<= 16) tokens; logits fp32
+// (lane-sequential partial sums + fixed xor tree: deterministic); the last block to finish runs top-8 for every token.
+template <int TT>
+__global__ void __launch_bounds__(64) mk_router(const __nv_bfloat16* x, const __nv_bfloat16* Wg, int T, int H, float* logits,
+                                                const float* bias, float rsf, int renorm_mode, __half* xh, int64_t* ids,
+                                                float* w, float* cnt, const bool* pad, int* done)
+{
+    __shared__ int last;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, e = blockIdx.x * 2 + warp;
+    float acc[TT];
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) acc[t] = 0.f;
+    const uint4* wr = (const uint4*)(Wg + (size_t)e * H);
+    for (int k = lane; k < H / 8; k += 32)
+    {
+        const uint4 q = __ldg(wr + k);
+        const __nv_bfloat162* qh = (const __nv_bfloat162*)&q;
+        float wf[8];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { const float2 f = __bfloat1622float2(qh[i]); wf[2 * i] = f.x; wf[2 * i + 1] = f.y; }
+        #pragma unroll
+        for (int t = 0; t < TT; ++t)
+            if (t < T)
+            {
+                const uint4 xq = __ldg((const uint4*)(x + (size_t)t * H) + k);
+                const __nv_bfloat162* xh2 = (const __nv_bfloat162*)&xq;
+                float d = 0.f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) { const float2 f = __bfloat1622float2(xh2[i]); d = fmaf(f.x, wf[2 * i], d); d = fmaf(f.y, wf[2 * i + 1], d); }
+                acc[t] += d;
+            }
+    }
+    #pragma unroll
+    for (int t = 0; t < TT; ++t)
+        if (t < T)
+        {
+            float v = acc[t];
+            #pragma unroll
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) logits[t * 256 + e] = v;
+        }
+    // fp16 copy of x (decode kernel input): spread over the grid
+    for (int i = blockIdx.x * 64 + threadIdx.x; i < T * H / 2; i += gridDim.x * 64)
+        ((__half2*)xh)[i] = __float22half2_rn(__bfloat1622float2(((const __nv_bfloat162*)x)[i]));
+    __syncthreads();
+    if (threadIdx.x == 0) { __threadfence(); last = atomicAdd(done, 1) == (int)gridDim.x - 1; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int t = warp; t < T; t += 2) topk_token(logits, bias, rsf, renorm_mode, t, ids, w, cnt, pad, lane);
+    if (threadIdx.x == 0) *done = 0;
+}
+
+void router(torch::Tensor x, torch::Tensor Wg, torch::Tensor logits, torch::Tensor bias, double rsf, int64_t renorm_mode,
+            torch::Tensor xh, torch::Tensor ids, torch::Tensor w, int64_t cnt_ptr, int64_t pad_ptr, torch::Tensor done)
+{
+    const int T = x.size(0), H = x.size(1);
+    TORCH_CHECK(T >= 1 && T <= 16 && Wg.size(0) == 256 && Wg.size(1) == H && H % 256 == 0, "router: T <= 16, Wg [256, H]");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && Wg.scalar_type() == at::kBFloat16 && x.is_contiguous() && Wg.is_contiguous(), "router bf16");
+    auto st = at::cuda::getCurrentCUDAStream();
+#define RL(TT) mk_router<TT><<<128, 64, 0, st>>>((const __nv_bfloat16*)x.data_ptr(), (const __nv_bfloat16*)Wg.data_ptr(), T, H, \
+        (float*)logits.data_ptr(), (const float*)bias.data_ptr(), (float)rsf, (int)renorm_mode, (__half*)xh.data_ptr(), \
+        (int64_t*)ids.data_ptr(), (float*)w.data_ptr(), (float*)cnt_ptr, (const bool*)pad_ptr, (int*)done.data_ptr())
+    if (T <= 1) RL(1); else if (T <= 2) RL(2); else if (T <= 4) RL(4); else if (T <= 8) RL(8); else RL(16);
+#undef RL
+    cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "mk_router: ", cudaGetErrorString(e));
 }
 
 void route(torch::Tensor logits, torch::Tensor bias, double rsf, int64_t renorm_mode, torch::Tensor x, torch::Tensor xh,
@@ -435,8 +614,22 @@ void push(int64_t src, int64_t dst, int64_t bytes, int64_t nb)
     mk_push<<<nb, 256, 0, at::cuda::getCurrentCUDAStream()>>>((const uint4*)src, (uint4*)dst, bytes / 16);
 }
 
+
+__global__ void mk_pingpong(uint32_t* peer_flag, uint32_t* own_flag, int iters, int initiator, uint32_t base)
+{
+    if (threadIdx.x) return;
+    for (int i = 1; i <= iters; ++i)
+    {
+        if (initiator) { st_rel_sys(peer_flag, base + i); while (ld_acq_sys(own_flag) != base + i) {} }
+        else { while (ld_acq_sys(own_flag) != base + i) {} st_rel_sys(peer_flag, base + i); }
+    }
+}
+void pingpong(int64_t peer_flag, int64_t own_flag, int64_t iters, int64_t initiator, int64_t base)
+{
+    mk_pingpong<<<1, 32, 0, at::cuda::getCurrentCUDAStream()>>>((uint32_t*)peer_flag, (uint32_t*)own_flag, iters, initiator, (uint32_t)base);
+}
+
 // ---------------- host side ----------------
-static Peers peers_of(std::vector<int64_t> p) { Peers P; for (int i = 0; i < TP; ++i) P.p[i] = (char*)p[i]; return P; }
 
 int64_t region_bytes(int64_t H) { return lay_of((int)H / TP, (int)H).end; }
 int64_t timeouts() { int v = 0; cudaMemcpyFromSymbol(&v, g_mk_timeouts, sizeof(int)); return v; }
@@ -494,5 +687,5 @@ void ar(std::vector<int64_t> peer, int64_t me, torch::Tensor in, torch::Tensor o
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("region_bytes", &region_bytes); m.def("timeouts", &timeouts); m.def("ipc_alloc", &ipc_alloc); m.def("ipc_open", &ipc_open);
-    m.def("fin", &fin); m.def("ar", &ar); m.def("route", &route); m.def("push", &push);
+    m.def("fin", &fin); m.def("ar", &ar); m.def("route", &route); m.def("router", &router); m.def("push", &push); m.def("pingpong", &pingpong); m.def("arrn", &arrn);
 }

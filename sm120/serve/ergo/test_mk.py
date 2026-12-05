@@ -100,6 +100,18 @@ def work(rank, a):
         da = ((oa.float() - ra.float()).abs() / ra.float().abs().clamp_min(1e-3)).max().item()
         tnc = gtime(lambda: dist.all_reduce(x, group=pg), a.iters)
         tar = {f'{nb}m{md}': gtime(lambda: C.ar(x, out=oa, nb=nb, mode=md), a.iters) for nb in (8, 16, 32) for md in (0, 8)}
+        # fused attention boundary: AR(wo partials) + residual_norm
+        resid = torch.randn(T, H, device=dev, generator=g0) * 3
+        pw, bc, rc, nw = [torch.rand(H, device=dev, generator=g0) + 0.5 for _ in range(4)]
+        xb = ra.float()
+        bb = torch.nn.functional.rms_norm(xb, (H,), pw, eps); r_ref = bc * bb + rc * resid
+        n_ref = torch.nn.functional.rms_norm(r_ref, (H,), nw, eps).to(torch.bfloat16)
+        ro, ni = C.arrn(x, resid, pw, bc, rc, nw, eps); torch.cuda.synchronize()
+        allr = [torch.empty_like(ni) for _ in range(TP)]; dist.all_gather(allr, ni, group=pg)
+        srn = all(torch.equal(allr[0], o) for o in allr)
+        dn = ((ni.float() - n_ref.float()).abs() / n_ref.float().abs().clamp_min(1e-2)).max().item()
+        trn = {G: gtime(lambda: C.arrn(x, resid, pw, bc, rc, nw, eps, G=G), a.iters) for G in (8, 16, 32)}
+        line.append("| arrn " + " ".join(f"G{k}:{v:5.1f}" for k, v in trn.items()) + f" (same {srn}, next rel {dn:.4f})")
         line.append(f"| nccl-fin {tref:6.1f}us | AR bf16 nccl {tnc:5.1f}us mk " +
                     " ".join(f"nb{k}:{v:5.1f}" for k, v in tar.items()) + f" (same {sa}, rel {da:.3f})")
         res.append("  ".join(line))
