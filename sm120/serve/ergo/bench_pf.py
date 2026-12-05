@@ -22,8 +22,11 @@ def main():
     ap.add_argument("--root", default="/pool/jarrelscy/models/Ergo-NQ-serve")
     ap.add_argument("--ref", type=int, default=1, help="run the per-expert fp32 reference (slow)")
     ap.add_argument("--impls", default="gmm,fused"); ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--rmax", type=int, default=0, help="window-scale segment groups (wmoe), e.g. 16384")
+    ap.add_argument("--gemm", default="triton", help="triton | cublas (pf_fused expert GEMMs)")
     ap.add_argument("--sweep", default="", help="fused tile sweep: 'UP:BM,BK,W,S;...|DN:...' -> times each")
     a = ap.parse_args(); dev = torch.device("cuda:0"); L, T = a.L, a.T
+    os.environ["ERGO_PFF_GEMM"] = a.gemm
     EN.stack_limit()
     t0 = time.time()
     ly = EN.Layer(a.root, L, 0, dev)
@@ -63,7 +66,7 @@ def main():
         if impl == "gmm":
             EN.prefill_rows_gmm(ly, lv, x, ids, Wa, Wd, sink, table=table)
         elif impl == "fused":
-            PF.prefill_rows_fused(EN, ly, lv, x, ids, Wa, Wd, sink, table=table, lrp=lrp, prof=prof)
+            PF.prefill_rows_fused(EN, ly, lv, x, ids, Wa, Wd, sink, table=table, lrp=lrp, prof=prof, rmax=a.rmax or None)
         elif impl == "ref":
             EN.prefill_rows(ly, lv, x, ids, Wa, Wd, G=a.G, sink=sink, table=table)
 
@@ -93,6 +96,8 @@ def main():
             which, cfgs = part.split(":")
             for cf in cfgs.split(";"):
                 v = [int(t) for t in cf.split(",")]
+                ev = "ERGO_PFF_UP" if which == "UP" else "ERGO_PFF_DN"; oldenv = os.environ.get(ev)
+                os.environ[ev] = cf                 # prefill_rows_fused re-reads the tile config per call
                 old = (PF.Cfg.UP_BM, PF.Cfg.UP_BK, PF.Cfg.UP_W, PF.Cfg.UP_S) if which == "UP" else (PF.Cfg.DN_BM, PF.Cfg.DN_BK, PF.Cfg.DN_W, PF.Cfg.DN_S)
                 if which == "UP":
                     PF.Cfg.UP_BM, PF.Cfg.UP_BK, PF.Cfg.UP_W, PF.Cfg.UP_S = v
@@ -104,10 +109,10 @@ def main():
                     print(f"sweep {which} {cf}: {(time.time() - t) * 1e3:.1f} ms; " + ", ".join(f"{k} {sum(s.elapsed_time(e) for s, e in vv):.1f}" for k, vv in prof.items()), flush=True)
                 except Exception as ex:
                     print(f"sweep {which} {cf}: FAIL {str(ex)[:120]}", flush=True)
-                if which == "UP":
-                    PF.Cfg.UP_BM, PF.Cfg.UP_BK, PF.Cfg.UP_W, PF.Cfg.UP_S = old
+                if oldenv is None:
+                    os.environ.pop(ev, None)
                 else:
-                    PF.Cfg.DN_BM, PF.Cfg.DN_BK, PF.Cfg.DN_W, PF.Cfg.DN_S = old
+                    os.environ[ev] = oldenv
     # pf_decode alone
     cnt = torch.bincount(ids.reshape(-1), minlength=EN.NE).cpu().tolist(); exl = [e for e in range(EN.NE) if cnt[e]]
     torch.cuda.synchronize(); t = time.time()
