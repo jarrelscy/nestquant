@@ -973,7 +973,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
 
         RC = int(os.environ.get("ERGO_PF_ROWS", "8192"))  # route rows per collective (bf16 [RC, H] buffers)
         ASYNC = RS and os.environ.get("ERGO_PF_ASYNC", "1") == "1"
-        nbuf = 2 if ASYNC else 1
+        nbuf = int(os.environ.get("ERGO_PF_NBUF", "2")) if ASYNC else 1   # route-row RS buffers in flight
         bufs = [torch.empty(RC, H, dtype=torch.bfloat16, device=dev) for _ in range(nbuf)]
         bris = [torch.empty(RC, dtype=torch.long, device=dev) for _ in range(nbuf)]
         cur = [0]; fill = [0]; pend = [None] * nbuf
