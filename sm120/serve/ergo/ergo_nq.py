@@ -891,7 +891,7 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         # normalise our columns (row sum of squares all-reduced) and add bf16(shared / rms * scale) into the routed
         # columns before the existing all-gather = the boundary's bf16(branch + bf16(...)); the op then returns
         # shared = 0, which the boundary norm turns into an exact + 0
-        FOLD = ASYNC and RS and os.environ.get("ERGO_PF_SHARED_FOLD", "0") == "1" and L in _SHN
+        FOLD = ASYNC and RS and os.environ.get("ERGO_PF_SHARED_FOLD", "1") == "1" and L in _SHN
         if FOLD:
             sh_cols = torch.empty(T, Hc, dtype=shared.dtype, device=dev)
             sh_work = torch.distributed.reduce_scatter_tensor(
