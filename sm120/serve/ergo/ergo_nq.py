@@ -386,11 +386,28 @@ class Mailbox:
 
 
 class SlotPool:
+    """level-4 slots in one or more chunks (grow() adds a chunk after the KV cache is allocated)"""
+
     def __init__(s, n, dev):
-        s.n = n; s.buf = torch.empty(n, SLOT_B, dtype=torch.uint8, device=dev); s.free = list(range(n))
+        s.dev = dev; s.chunks = []; s.base = []; s.n = 0; s.free = []
+        s.grow(n)
+
+    def grow(s, n):
+        if n <= 0:
+            return
+        s.chunks.append(torch.empty(n, SLOT_B, dtype=torch.uint8, device=s.dev)); s.base.append(s.n)
+        s.free += list(range(s.n, s.n + n)); s.n += n
+
+    def _loc(s, i):
+        for c in range(len(s.base) - 1, -1, -1):
+            if i >= s.base[c]:
+                return s.chunks[c], i - s.base[c]
+
+    def slot(s, i):
+        b, j = s._loc(i); return b[j]
 
     def ptr(s, i):
-        return s.buf.data_ptr() + i * SLOT_B
+        b, j = s._loc(i); return b.data_ptr() + j * SLOT_B
 
 
 class Streamer:
@@ -464,7 +481,7 @@ class Streamer:
                     time.sleep(0.0005)
                 with torch.cuda.stream(s.st):
                     s.gb[k].copy_(s.hb[k], non_blocking=True)
-                    Layer.fill_slot(s.gb[k], P.buf[i], ly.inv)
+                    Layer.fill_slot(s.gb[k], P.slot(i), ly.inv)
                     ev = torch.cuda.Event(); ev.record(s.st); s.ev[k] = ev
                 ly.MB.post(e, ly.rows(4, P.ptr(i), e)[0], s.st); ly.slot[e] = i
                 s.stats["ups"] += 1; s.stats["bytes"] += RAW_B
@@ -537,6 +554,26 @@ class Runtime:
         log.info("ergo NQ rank %d: initial hot set (%s, %d/layer) at level 4 in %.1fs (%.1f GB read)", s.rank, s.mode,
                  s.nhot, time.time() - t, s.X.stats["bytes"] / 1e9)
 
+    def grow(s):
+        """After the KV cache is final: turn free GPU memory (minus ERGO_GROW_RESERVE_GB for prefill transients) into
+        more level-4 slots per layer. The per-layer increase is the minimum over the TP ranks (same hot set size
+        everywhere)."""
+        res = float(os.environ.get("ERGO_GROW_RESERVE_GB", "3.0"))
+        free = torch.cuda.mem_get_info(s.dev)[0] - int(res * 2**30)
+        add = max(0, free // SLOT_B // NL)
+        try:
+            from vllm.distributed import get_tp_group
+            t = torch.tensor([add], dtype=torch.int64, device=s.dev)
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().device_group)
+            add = int(t.item())
+        except Exception:
+            log.exception("ergo NQ grow: TP min failed, not growing"); add = 0
+        add = min(add, int(os.environ.get("ERGO_NHOT_MAX", "200")) - s.nhot)
+        if add > 0:
+            s.pool.grow(add * NL); s.nhot += add; s.topup = True
+        log.info("ergo NQ rank %d: slot pool grown by %d/layer -> %d hot slots/layer (%.1f GiB pool, %.1f GiB free left)",
+                 s.rank, max(add, 0), s.nhot, s.pool.n * SLOT_B / 2**30, torch.cuda.mem_get_info(s.dev)[0] / 2**30)
+
     # ---- predictor (host side, after every engine step; identical on every rank: same routing everywhere) ----
     def on_step(s, ntok, nreq, prefill):
         if s.X is None:
@@ -581,7 +618,10 @@ class Runtime:
         else:
             S = s.ema + 1e-4 * s.pr
         sc = S * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
-        if s.swap_cap > 0:                          # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
+        if getattr(s, "topup", False) or int(s.hot.sum(1).min()) < s.nhot:   # after grow(): fill up to nhot by score
+            s.topup = False
+            hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
+        elif s.swap_cap > 0:                        # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
             R = torch.from_numpy(s.hot)
             ci, cidx = torch.topk(torch.where(R, torch.full_like(sc, -1e30), sc), s.swap_cap, 1)
             wo, widx = torch.topk(torch.where(R, -sc, torch.full_like(sc, -1e30)), s.swap_cap, 1)
@@ -828,6 +868,11 @@ def hook_worker():
         n = int(getattr(so, "total_num_scheduled_tokens", 0) or 0)
         if n and not RT.started and not _WARM[0]:
             RT.started = True; RT.cnt.zero_(); RT.tok = 0.0
+            if os.environ.get("ERGO_GROW", "1") == "1":
+                try:
+                    RT.grow()
+                except Exception:
+                    log.exception("ergo NQ grow failed")
         r = ex0(self, so, *a, **k)
         try:
             if n:
