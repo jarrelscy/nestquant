@@ -40,6 +40,19 @@ fi
 docker rm -f $NAME >/dev/null 2>&1 || true
 KV=( --kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window )
 CGDEF='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}'   # CG overrides
+# Decode production defaults (DEC_PROD=1, default; DEC_PROD=0 = bare; decode agent 2026-12-05, PROGRESS "Decode push"):
+# decode megakernel (fused router + P2P MoE finalize, run table, K2 cfg, shared expert on a side stream, bf16 wire),
+# deterministic split-K in the NQ MoE kernels (NQ_DET: bit-reproducible with a static hot set, no measurable cost), hot-set
+# predictor swap cap 6 + block length 4x the plain spec default (live L4 share ~51% -> ~63%, no speed cost), DSpark
+# FP8 draft with SPEC_K=3 unless SPEC_K is set (SPEC_K= empty = no draft). EXTRA_ENV entries come later and override.
+if [ "${DEC_PROD:-1}" = 1 ]; then
+  SPEC_K=${SPEC_K-3}
+  DRAFT=${DRAFT:-/pool/jarrelscy/models/Ergo-dspark-fp8}
+  [ -n "$SPEC_K" ] && BLKDIV=${BLKDIV:-$(awk -v k=$SPEC_K 'BEGIN{d=4*(k+1)/3; if(k<=3)d=4; printf "%.2f", d}')}
+  DECD="-e ERGO_MK=1 -e ERGO_MK_RUNS=1 -e ERGO_MK_CFGDN=1,8,4 -e ERGO_MK_SHOVL=1 -e ERGO_MK_WIRE=bf16 -e ERGO_NQ_DEFS=NQ_DET"
+  DECD="$DECD -e ERGO_SWAP_CAP=${SWAP_CAP:-6}"
+  EXTRA_ENV="$DECD $EXTRA_ENV"
+fi
 # DSpark (Amazon-FMR/Ergo-dspark): SPEC_K=<draft tokens> builds the recipe's speculative config for SM120: FA2 draft
 # attention (FLASH_ATTN; FA2 has no FP8 KV on SM120, so the draft KV stays BF16: kv_cache_dtype auto), probabilistic
 # drafts + block verification (DRAFT_SAMPLE / REJECT override), draft DRAFT (default the BF16 checkpoint; the FP8 one is
