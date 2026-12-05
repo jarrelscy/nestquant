@@ -52,6 +52,10 @@ PROF = "/dev/shm/ergo_lmpfw_prof"
 PIPE = "/dev/shm/ergo_lmpfw_pipe"           # exists: pipelined exec (sub-chunk i's MoE finalize behind i+1's compute);
                                             # toggle only while idle (changes the collective order)
 PIPE_RES = os.environ.get("ERGO_LMPFW_PIPE_RES", "0") == "1"   # boot: reserve the 2 carve sets in window borrows
+WMOE = "/dev/shm/ergo_lmpfw_wmoe"           # exists: window-level MoE (decode each expert group once per window per
+                                            # layer, all window tokens through it); toggle only while idle
+WMOE_RES = os.environ.get("ERGO_LMPFW_WMOE_RES", "0") == "1"   # boot: reserve its per-token + fixed buffers in borrows
+WMOE_RMAX = int(os.environ.get("ERGO_LMPFW_WMOE_RMAX", "16384"))   # route rows per expert group (scratch bound)
 CARVE_NBUF = int(os.environ.get("ERGO_LMPFW_CARVE_NBUF", "3"))  # pf_nbuf the carve is sized for (more -> allocator)                                 # exists: per-block CUDA-event timing of exec windows
 GROUP_FILTER = os.environ.get("ERGO_LMPFW_GROUPS", "1") == "1"   # per-layer attention metadata only (0 = all groups)
 MIN_TOK = int(os.environ.get("ERGO_LMPFW_MIN_TOK", os.environ.get("ERGO_LMPF_MIN", "2048")))   # prefill chunks hooked
@@ -77,6 +81,14 @@ def carve_bytes(mnbt, H, tp=4, nbuf=4, rc=8192, al=256):
     Hc = H // tp
     parts = [mnbt * 8 * Hc * 2] + [rc * H * 2, rc * Hc * 2, rc * 8] * nbuf + [mnbt * Hc * 2]
     return sum(-(-b // al) * al for b in parts)
+
+
+def wmoe_bytes(H, tp=4, nbuf=3, rc=8192, rmax=WMOE_RMAX, ne=256):
+    """(per-token, fixed) bytes of a window-level MoE call kept in the borrowed span: per token nr [8, H/tp] bf16 + z
+    [NE*4] fp32 + shared cols [H/tp] bf16; fixed: nbuf RS buffer sets + the rmax-row group scratch (+ ybuf)"""
+    Hc, I = H // tp, 4096 // tp
+    ws_row = H * 2 + 4 + I * 4 + I // 128 * 4 + I // 128 * 16 + I * 2 + 4 + 16 + H * 2
+    return 8 * Hc * 2 + ne * 4 * 4 + Hc * 2, nbuf * (rc * H * 2 + rc * Hc * 2 + rc * 8) + rmax * ws_row + 64 * 2**20
 
 
 def size_window(B, ring, slot_b, ptok, mnbt, wmax=WIN_MAX, extra=0):
@@ -166,6 +178,7 @@ class LMW:
         s.dead = False; s.W = 0; s.C = RING; s.R = None; s.key = None; s.sp = None
         s.active = False; s.curL = None; s.cur = None; s.wrap = False
         s.bwi = None; s.bwrid = None; s.ret_pending = False; s.saved = None; s.carve = None; s.carve_b = 0
+        s.wm_tok = s.wm_fix = 0; s.shc = s.wcarve = None
         s.hb = s.rb = None; s.aux = []
         s.n = dict(op=0, exec=0, plain=0, fallback=0, visits=0, hook_err=0, borrows=0, returns=0, cant=0, below=0,
                    unhooked=0)
@@ -218,7 +231,9 @@ class LMW:
         if 2 * RING > s.B:
             return s._off(f"slot pool chunk 0 ({n0}) too small for a 2 x {RING} ring")
         s.carve_b = carve_bytes(s.mnbt, s.H, nbuf=CARVE_NBUF) if PIPE_RES else 0   # 2 sets (sub-chunks k % 2) reserved in every window borrow
-        s.W, s.Bw = size_window(s.B, RING, EN.SLOT_B, s.ptok, s.mnbt, extra=2 * s.carve_b)
+        s.wm_tok, s.wm_fix = wmoe_bytes(s.H) if WMOE_RES else (0, 0)
+        s.ptok += s.wm_tok
+        s.W, s.Bw = size_window(s.B, RING, EN.SLOT_B, s.ptok, s.mnbt, extra=2 * s.carve_b + s.wm_fix)
         s.acc = torch.zeros((), dtype=torch.int64, device=rt.dev)
         orig_ex, orig_st = R.execute_model, R.sample_tokens
         lm = s
@@ -291,7 +306,7 @@ class LMW:
     def ensure(s, ntok, rid):
         """collective: hold a borrow of >= need(ntok) slots for request rid (ring rebased onto it). False on every rank
         when any rank cannot."""
-        EN = s.EN; n = need_slots(RING, ntok, s.ptok, EN.SLOT_B, 2 * s.carve_b if ntok else 0)
+        EN = s.EN; n = need_slots(RING, ntok, s.ptok, EN.SLOT_B, (2 * s.carve_b + s.wm_fix) if ntok else 0)
         redo = s.bwi is None or s.bwi["n"] < n
         v = s._ar(np.array([0, int(redo), n]))
         if not v[1]:
@@ -381,6 +396,12 @@ class LMW:
         s.rb = take(ntok * H * 4, torch.float32, (ntok, H))
         s.aux = [take(ntok * H * 2, s.dtype, (ntok, H)) for _ in s.auxi]
         s.carve = [take(s.carve_b, torch.uint8, (s.carve_b,)) for _ in range(2)] if s.carve_b else None
+        if s.wm_tok:                                    # window MoE: shared cols + one bump region (per token + fixed)
+            s.shc = take(ntok * (H // 4) * 2, s.dtype, (ntok, H // 4))
+            nb = ntok * (s.wm_tok - (H // 4) * 2) + s.wm_fix
+            s.wcarve = take(nb, torch.uint8, (nb,))
+        else:
+            s.shc = s.wcarve = None
         assert off[0] <= fl.numel(), (off[0], fl.numel())
 
     def _drain_loader(s):
@@ -402,7 +423,7 @@ class LMW:
         if s.saved is not None:
             lm.buf, lm.n = s.saved; s.saved = None
         lm.__dict__.pop("pick", None)
-        s.hb = s.rb = None; s.aux = []; s.flat = None; s.carve = None
+        s.hb = s.rb = None; s.aux = []; s.flat = None; s.carve = None; s.shc = s.wcarve = None
         P.free += list(range(info["a"], info["a"] + info["n"]))
         s.bwi = None; s.bwrid = None; s.n["returns"] += 1
         rt.held = False
@@ -669,9 +690,14 @@ class LMW:
             torch.cuda.synchronize()
         try:
             pipe = os.path.exists(PIPE) and s.carve is not None
-            s.last["pipe"] = pipe
+            wmoe = os.path.exists(WMOE) and s.wcarve is not None
+            s.last["pipe"] = pipe; s.last["wmoe"] = wmoe
             for L in range(nl):
                 nn_ = layers[L + 1].attention_norm if L + 1 < nl else inner.norm
+                if wmoe and L >= 1 and hasattr(layers[L].feed_forward, "gate_kernel") and \
+                        getattr(layers[L].feed_forward, "layer_id", None) in s.EN._SHN:
+                    s.wmoe_layer(L, so, rid, idx, c0, offs, nn_)
+                    continue
                 if pipe and L >= 1 and hasattr(layers[L].feed_forward, "gate_kernel"):
                     s.pipe_layer(L, so, rid, idx, c0, offs, nn_)
                     continue
@@ -716,8 +742,9 @@ class LMW:
         return None
 
     def carver(s, i):
-        """bump allocator over carve set i (None when it does not fit: caller falls back to the allocator)"""
-        reg = s.carve[i]; off = [0]
+        """bump allocator over carve set i (or a region tensor; None when it does not fit: caller falls back to the
+        allocator)"""
+        reg = s.carve[i] if isinstance(i, int) else i; off = [0]
 
         def take(shape, dtype):
             n = 1
@@ -731,6 +758,47 @@ class LMW:
             off[0] = -(-(o + nb) // 256) * 256
             return reg[o:o + nb].view(dtype).view(*shape)
         return take
+
+    def wmoe_layer(s, L, so, rid, idx, c0, offs, nn_):
+        """one MoE layer of a window, window-level MoE: A_k = attention + residual_norm + shared expert (its partial
+        reduce-scattered into shc, async) for every sub-chunk, the FFN input left in hb; one ergo_nq.moe call over all
+        W tokens (each expert group decoded once, all its window rows through the GEMMs, route rows streamed into the
+        reduce-scatters, finalize per sub-chunk into hb); B_k = post-FFN residual_norm (shared folded: shared=None)."""
+        EN = s.EN; blk = s.layers[L]; ff = blk.feed_forward; hb, rb, aux = s.hb, s.rb, s.aux
+        M = sys.modules[type(blk).__module__]; rn = M.residual_norm
+        mkar = getattr(M, "_ERGO_MK_AR", False); ai = s.auxi.get(L); gL = s.layer_groups(L)
+        from vllm.distributed import get_tp_group
+        g = get_tp_group(); tp = g.world_size; pg = g.device_group; H = s.H; Hc = H // tp
+        W = offs[-1][0] + offs[-1][1]; works = []; keep = []
+        for k, (o, nk) in enumerate(offs):
+            P = s.prep(so, rid, idx, c0 + o, nk, groups=gL)
+            with s.fctx(P, nk):
+                if ai is not None:
+                    aux[ai][o:o + nk].copy_(rb[o:o + nk])
+                att = blk.attention(P.pos, hb[o:o + nk])
+                args = (blk.post_attention_norm.weight, blk.post_attention_residual.branch_coefficient,
+                        blk.post_attention_residual.residual_coefficient, blk.ffn_norm.weight)
+                if mkar:
+                    r1, fin = torch.ops.vllm.ergo_mk_arrn(att, rb[o:o + nk], *args, float(blk.post_attention_norm.eps))
+                else:
+                    r1, fin = rn(att, rb[o:o + nk], *args, blk.post_attention_norm.eps)
+                rb[o:o + nk].copy_(r1); hb[o:o + nk].copy_(fin); del r1, att
+                sh = ff._shared_expert(hb[o:o + nk])
+                inp = sh.contiguous().view(nk, tp, Hc).transpose(0, 1).contiguous(); del sh
+                works.append(torch.distributed.reduce_scatter_tensor(s.shc[o:o + nk], inp, group=pg, async_op=True))
+                keep.append(inp)
+        EN._WIN[0] = dict(offs=offs, out=hb[:W], sh_cols=s.shc[:W], sh_works=works, rmax=WMOE_RMAX)
+        EN._CARVE[0] = s.carver(s.wcarve)
+        try:
+            EN.moe(ff.layer_id, hb[:W], ff.gate_kernel, ff.router_bias, ff.experts.routed_experts.expert_output_norm_scale,
+                   hb[:W], ff.top_k, float(ff.routed_scaling_factor), float(ff.eps))
+        finally:
+            EN._WIN[0] = None; EN._CARVE[0] = None
+        del keep
+        for k, (o, nk) in enumerate(offs):
+            r_, h_ = rn(hb[o:o + nk], rb[o:o + nk], blk.post_ffn_norm.weight, blk.post_ffn_residual.branch_coefficient,
+                        blk.post_ffn_residual.residual_coefficient, nn_.weight, blk.post_ffn_norm.eps)
+            rb[o:o + nk].copy_(r_); hb[o:o + nk].copy_(h_)
 
     def pipe_layer(s, L, so, rid, idx, c0, offs, nn_):
         """one MoE layer of a window, pipelined: A_k = attention + residual_norm + shared expert + MoE compute (route

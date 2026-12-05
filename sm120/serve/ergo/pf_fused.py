@@ -269,6 +269,20 @@ def tile_lists(cnt, groups, BM):
     return out
 
 
+def seg_tiles(sgroups, BM):
+    """tile_lists over segment groups: per group (local segment j, row0, row1) within the group's rows"""
+    out = []
+    for grp in sgroups:
+        tj, t0, t1 = [], [], []; u = 0
+        for j, (_, _, m) in enumerate(grp):
+            v = u + m
+            for r in range(u, v, BM):
+                tj.append(j); t0.append(r); t1.append(min(v, r + BM))
+            u = v
+        out.append((tj, t0, t1))
+    return out
+
+
 def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, sc_all, amx, sumax, z_all, lrp, l4f,
               out, ws, H, I, prof=None):
     """one expert group: n route rows (expert-sorted; tok/eg int32 [n]); writes bf16 rows into out[:n] (row stride
@@ -323,15 +337,36 @@ def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, 
             prof.setdefault(k, []).append((evs[a_], evs[b_]))
 
 
-def workspace(R, H, I, dev):
+def workspace(R, H, I, dev, alloc=None):
     f32 = torch.float32
-    return dict(xs=torch.empty(R, H, dtype=torch.float16, device=dev), s1=torch.empty(R, dtype=f32, device=dev),
-                hr=torch.empty(R, I, dtype=f32, device=dev), amb=torch.empty(R, I // 128, dtype=f32, device=dev),
-                zdp=torch.empty(R, I // 128 * 4, dtype=f32, device=dev), a16=torch.empty(R, I, dtype=torch.float16, device=dev),
-                s2=torch.empty(R, dtype=f32, device=dev), zd=torch.empty(R, 4, dtype=f32, device=dev))
+    A = alloc or (lambda shape, dt: torch.empty(shape, dtype=dt, device=dev))
+    return dict(xs=A((R, H), torch.float16), s1=A((R,), f32), hr=A((R, I), f32), amb=A((R, I // 128), f32),
+                zdp=A((R, I // 128 * 4), f32), a16=A((R, I), torch.float16), s2=A((R,), f32), zd=A((R, 4), f32))
 
 
-def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, lrp=None, prof=None):
+def ws_row_bytes(H, I):
+    """workspace + ybuf bytes per group row (window carve sizing)"""
+    return H * 2 + 4 + I * 4 + I // 128 * 4 + I // 128 * 16 + I * 2 + 4 + 16 + H * 2
+
+
+def segment_groups(cnt, G, rmax):
+    """expert-sorted rows -> groups of (expert, row offset within the expert, rows) segments: <= G segments and <=
+    rmax rows per group (an expert with more than rmax rows is split into several segments). Window-scale MoE calls
+    (all K sub-chunks' routes at once) keep the scratch at rmax rows instead of the largest expert group."""
+    groups, cur, n = [], [], 0
+    for e, c in enumerate(cnt):
+        o = 0
+        while o < c:
+            m = min(c - o, rmax)
+            if cur and (len(cur) >= G or n + m > rmax):
+                groups.append(cur); cur, n = [], 0
+            cur.append((e, o, m)); n += m; o += m
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, lrp=None, prof=None, rmax=None):
     """Drop-in for ergo_nq.prefill_rows_gmm (EN = the ergo_nq module): sink(route_idx, bf16 rows [n, H]) per group.
     lrp: device copy of ly.lrpad [NE, 4, 3H+3I] fp16. prof: optional dict name -> list of (start, end) cuda events."""
     import numpy as np
@@ -343,8 +378,12 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     order = torch.argsort(flat, stable=True)
     cnt = torch.bincount(flat, minlength=NE).cpu().tolist()
     start = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64)
-    exl = [e for e in range(NE) if cnt[e]]
-    groups = [exl[i:i + G] for i in range(0, len(exl), G)]
+    if rmax:                                     # window scale: segment groups, scratch bounded by rmax rows
+        sgroups = segment_groups(cnt, G, rmax)
+    else:                                        # (identical to the per-expert groups below)
+        exl = [e for e in range(NE) if cnt[e]]
+        sgroups = [[(e, 0, cnt[e]) for e in exl[i:i + G]] for i in range(0, len(exl), G)]
+    groups = [[e for e, _, _ in g] for g in sgroups]
     lv_t = torch.as_tensor(np.asarray(table_host_lv, np.int64), device=dev)
     is4 = (lv_t == 4)
     sc_all = torch.where(is4[:, None], ly.sc[4], ly.sc[2]).contiguous()          # [NE, 2H+2I] fp16
@@ -353,23 +392,27 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     amx = x.abs().amax(1).float()
     tf0 = torch.backends.cuda.matmul.allow_tf32; torch.backends.cuda.matmul.allow_tf32 = True
     VuT = lrp[:, :, :H].reshape(NE * 4, H).float().t()
-    z_all = torch.empty(T, NE * 4, dtype=torch.float32, device=dev)              # [T, NE*4] = x Vu^T (TF32)
+    z_all = EN._palloc((T, NE * 4), torch.float32, dev)                           # [T, NE*4] = x Vu^T (TF32)
     for r0 in range(0, T, 2048):                                                  # no [T, H] fp32 copy of x
         torch.mm(x[r0:r0 + 2048].float(), VuT, out=z_all[r0:r0 + 2048])
     torch.backends.cuda.matmul.allow_tf32 = tf0
     tok_all = (order // TOPK).to(torch.int32)
     eg_all = flat[order].to(torch.int32)
-    gex = torch.tensor(exl, dtype=torch.int32, device=dev)
+    gex = torch.tensor([e for g in groups for e in g], dtype=torch.int32, device=dev)
+    goff = np.cumsum([0] + [len(g) for g in groups])
     C = Cfg
-    tu, td = tile_lists(cnt, groups, C.UP_BM), tile_lists(cnt, groups, C.DN_BM)
+    tu, td = seg_tiles(sgroups, C.UP_BM), seg_tiles(sgroups, C.DN_BM)
     # all tile lists in one upload: [3, total] + offsets
     ou, od = np.cumsum([0] + [len(t[0]) for t in tu]), np.cumsum([0] + [len(t[0]) for t in td])
     cat = lambda ts: [sum((t[i] for t in ts), []) for i in range(3)]
     tl_all = torch.tensor([a + b for a, b in zip(cat(tu), cat(td))], dtype=torch.int32).pin_memory().to(dev, non_blocking=True)
     nu_tot = int(ou[-1])
-    R = max(int(start[g[-1] + 1] - start[g[0]]) for g in groups)
-    ws = workspace(R, H, I, dev)
-    ybuf = torch.empty(R, H, dtype=torch.bfloat16, device=dev)
+    gr0 = [int(start[g[0][0]] + g[0][1]) for g in sgroups]                       # group row ranges (sorted order)
+    gr1 = [int(start[g[-1][0]] + g[-1][1] + g[-1][2]) for g in sgroups]
+    R = max(b - a for a, b in zip(gr0, gr1))
+    pa = lambda shape, dt: EN._palloc(shape, dt, dev)
+    ws = workspace(R, H, I, dev, alloc=pa)
+    ybuf = pa((R, H), torch.bfloat16)
 
     def ev():
         e = torch.cuda.Event(enable_timing=True); e.record(); return e
@@ -388,7 +431,7 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
             b = gi % 2; grp = groups[gi]
             st.wait_event(free[b]) if gi >= 2 else st.wait_stream(cur)
             with torch.cuda.stream(st):
-                EN.ext().pf_decode(table, gex[gi * G:gi * G + len(grp)], WB[b][0], WB[b][1], H, I, 1)
+                EN.ext().pf_decode(table, gex[goff[gi]:goff[gi + 1]], WB[b][0], WB[b][1], H, I, 1)
                 done[b].record(st)
         dec(0)
     # ERGO_PFF_THROTTLE=n: the host stays at most n groups ahead of the GPU (event sync releases the GIL). Otherwise it
@@ -398,8 +441,7 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     for gi, grp in enumerate(groups):
         if thr > 0 and len(gev) >= thr:
             gev[-thr].synchronize()
-        g0 = gi * G
-        ge = gex[g0:g0 + len(grp)]
+        ge = gex[goff[gi]:goff[gi + 1]]
         e0 = ev() if prof is not None else None
         if ovl:
             if gi + 1 < len(groups):
@@ -408,15 +450,15 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
         else:
             EN.ext().pf_decode(table, ge, Wa, Wd, H, I, 1); Wg, Wdg = Wa, Wd
         e1 = ev() if prof is not None else None
-        a0, a1 = int(start[grp[0]]), int(start[grp[-1] + 1]); n = a1 - a0
+        a0, a1 = gr0[gi], gr1[gi]; n = a1 - a0
         tup = tl_all[:, ou[gi]:ou[gi + 1]]; tdn = tl_all[:, nu_tot + od[gi]:nu_tot + od[gi + 1]]
         if os.environ.get("ERGO_PFF_GEMM", "triton") == "cublas":
             if "u16" not in ws:
                 ws["u16"] = torch.empty(R, I, dtype=torch.float16, device=dev)
                 ws["y16"] = torch.empty(R, H, dtype=torch.float16, device=dev)
             sg, u0 = [], 0
-            for j, e in enumerate(grp):
-                sg.append((j, u0, u0 + cnt[e])); u0 += cnt[e]
+            for j, (e, _, m) in enumerate(sgroups[gi]):
+                sg.append((j, u0, u0 + m)); u0 += m
             ws["segs"] = sg
         run_group(x, x.stride(0), tok_all[a0:a1], eg_all[a0:a1], ge, n, Wg, Wdg, tup, tup.shape[1], tdn, tdn.shape[1],
                   sc_all, amx, sumax, z_all, lrp, l4f, ybuf, ws, H, I, prof=prof)

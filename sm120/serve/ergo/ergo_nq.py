@@ -816,6 +816,7 @@ class NetPredictor:
 
 RT = Runtime()
 _DEF = [None]                                       # list: the prefill branch appends its finalize closure, returns None
+_WIN = [None]                                       # dict: window-level MoE call (ergo_lmpfw wmoe), see moe()
 _CARVE = [None]                                     # callable(shape, dtype) -> tensor | None: per-call transient buffers
 
 
@@ -1039,7 +1040,11 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         # columns before the existing all-gather = the boundary's bf16(branch + bf16(...)); the op then returns
         # shared = 0, which the boundary norm turns into an exact + 0
         FOLD = ASYNC and RS and os.environ.get("ERGO_PF_SHARED_FOLD", "1") == "1" and L in _SHN
-        if FOLD:
+        WIN = _WIN[0]                               # window-level call (ergo_lmpfw): shared cols pre-scattered by the
+        if WIN is not None:                         # caller per sub-chunk, finalize per sub-chunk into WIN['out']
+            assert FOLD, "window MoE needs the shared fold"
+            sh_cols, sh_work = WIN["sh_cols"], None
+        elif FOLD:
             sh_cols = _palloc((T, Hc), shared.dtype, dev)
             sh_work = torch.distributed.reduce_scatter_tensor(
                 sh_cols, shared.contiguous().view(T, tp, Hc).transpose(0, 1).contiguous(), group=pg, async_op=True)
@@ -1138,6 +1143,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         tab, lv, h = lmpf_table(L, ly, ids, lv) if _wt is None else (_wt[0], _wt[1], None)
         _tick("lmpf_table")
         impl = os.environ.get("ERGO_PF_IMPL", "gmm")
+        if WIN is not None:
+            assert impl == "fused", "window MoE needs ERGO_PF_IMPL=fused"
         if impl == "fused":                         # pf_fused.py: Triton GEMMs with fused epilogues (bf16 rows)
             import pf_fused
             lrp = RT.pfx.get("lrpad")
@@ -1148,13 +1155,33 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
             else:
                 lrp.copy_(ly.lrpad, non_blocking=True)
             pf_fused.prefill_rows_fused(sys.modules[__name__], ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink,
-                                        table=tab, lrp=lrp)
+                                        table=tab, lrp=lrp, rmax=WIN["rmax"] if WIN is not None else None)
         elif impl == "gmm":
             prefill_rows_gmm(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
         elif impl == "batched":
             prefill_rows_batched(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
         else:
             prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
+        def _wtail():                               # window call: finalize sub-chunk by sub-chunk (same math per token)
+            drain()
+            for wk in WIN["sh_works"]:
+                wk.wait()
+            sc_, eps_ = _SHN[L]; nr3 = nr.view(T, TOPK, Hc); wt = w.float()
+            for o, nk in WIN["offs"]:
+                acc = torch.zeros(nk, Hc, dtype=torch.float32, device=dev)
+                for k in range(TOPK):
+                    acc += nr3[o:o + nk, k].float() * wt[o:o + nk, k, None]
+                out = acc.to(torch.bfloat16)
+                sf = WIN["sh_cols"][o:o + nk].float(); ss = sf.square().sum(-1)
+                torch.distributed.all_reduce(ss, group=pg)
+                sn = (sf * torch.rsqrt(ss / H + eps_)[:, None] * sc_[c0:c0 + Hc].float()).to(torch.bfloat16)
+                out = (out.float() + sn.float()).to(torch.bfloat16)
+                WIN["out"][o:o + nk].copy_(tensor_model_parallel_all_gather(out, dim=-1))
+            _tick("pf_finalize")
+            return None
+        if WIN is not None:
+            return _wtail()
+
         def _tail():                                # finalize (deferrable: ergo_lmpfw pipelines it behind the next
             # sub-chunk's attention + MoE compute)
             drain()
