@@ -38,7 +38,7 @@ fi
 docker rm -f $NAME >/dev/null 2>&1 || true
 KV=( --kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window )
 [ -n "$KVMEM" ] && KV+=( --kv-cache-memory "$KVMEM" )
-docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g \
+docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-size 16g $DOCKER_OPTS \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -e VLLM_API_KEY="$KEY" \
   -e NQ_HOME=/nq -e ERGO_NQ=/nqart -e ERGO_NQ_CODE=/nq/sm120/serve/ergo \
@@ -56,6 +56,6 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   --quantization online --quantization-config '{"linear":"fp8_per_block"}' \
   "${KV[@]}" \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
-  --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo \
+  --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo ${CUSTOM_AR:---disable-custom-all-reduce} \
   ${EXTRA_ARGS}
 echo "started $NAME (logs: docker logs -f $NAME)"
