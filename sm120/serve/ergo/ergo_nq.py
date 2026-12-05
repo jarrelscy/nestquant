@@ -513,7 +513,7 @@ class Runtime:
                 s.pfx = dict(Wa=None, Wd=None)
                 s.lmpf = None; s.lmpf_min = int(os.environ.get("ERGO_LMPF_MIN", "2048"))
                 if os.environ.get("ERGO_LMPF", "1") == "1":
-                    s.lmpf = LMPF(s, int(os.environ.get("ERGO_LMPF_RING", str(NE - s.nhot))))
+                    s.lmpf = LMPF(s, min(NE - s.nhot, int(os.environ.get("ERGO_LMPF_RING", "96"))))
                     log.info("ergo NQ rank %d: layer-major prefill ring 2 x %d slots (%.1f GiB), >= %d tokens", rank,
                              s.lmpf.n, 2 * s.lmpf.n * SLOT_B / 2**30, s.lmpf_min)
                 log.info("ergo NQ rank %d: %d level-4 slots (%.1f GiB), %d per layer", rank, nslot, nslot * SLOT_B / 2**30, s.nhot)
@@ -559,7 +559,7 @@ class Runtime:
         """After the KV cache is final: turn free GPU memory (minus ERGO_GROW_RESERVE_GB for prefill transients) into
         more level-4 slots per layer. The per-layer increase is the minimum over the TP ranks (same hot set size
         everywhere)."""
-        res = float(os.environ.get("ERGO_GROW_RESERVE_GB", "3.0"))
+        res = float(os.environ.get("ERGO_GROW_RESERVE_GB", "1.0"))
         free = torch.cuda.mem_get_info(s.dev)[0] - int(res * 2**30)
         add = max(0, free // SLOT_B // NL)
         try:
@@ -972,7 +972,10 @@ def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, ro
         # up
         xr = ((xs * su_u[:, None]).view(g, R, H // 128, 128) @ Hm).view(g, R, H)
         s1 = torch.exp2(torch.floor(torch.log2(xr.abs().amax(-1, keepdim=True).clamp_min(1e-30))))
-        u = torch.bmm((xr / s1).half(), Wa[:g].transpose(1, 2), out_dtype=torch.float32) * s1
+        # fp16 x fp16 -> fp16 (fp32 accumulate, tensor cores; out_dtype=fp32 bmm takes a ~50x slower path), inputs scaled
+        # into [-1/8, 1/8) so the fp16 output cannot overflow; the exact power-of-two scale is undone in fp32
+        s1 = s1 * 16
+        u = torch.bmm((xr / s1).half(), Wa[:g].transpose(1, 2)).float() * s1
         del xr
         u = (u.view(g, R, I // 128, 128) @ Hm).view(g, R, I) * sv_u[:, None]
         u = u + torch.bmm(torch.bmm(xs, Vu.transpose(1, 2)), Uu)
@@ -980,7 +983,8 @@ def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, ro
         a = torch.relu(u).square(); del u
         hr = ((a * su_d[:, None]).view(g, R, I // 128, 128) @ Hm).view(g, R, I)
         s2 = torch.exp2(torch.floor(torch.log2(hr.abs().amax(-1, keepdim=True).clamp_min(1e-30))))
-        y = torch.bmm((hr / s2).half(), Wd[:g].transpose(1, 2), out_dtype=torch.float32) * s2
+        s2 = s2 * 16
+        y = torch.bmm((hr / s2).half(), Wd[:g].transpose(1, 2)).float() * s2
         del hr
         y = (y.view(g, R, H // 128, 128) @ Hm).view(g, R, H) * sv_o[:, None]
         y = y + torch.bmm(torch.bmm(a, Vd.transpose(1, 2)), Ud)
