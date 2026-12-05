@@ -21,6 +21,13 @@ OV=${OV:-$BUILD/overlay}
 PK=/usr/local/lib/python3.14/dist-packages/vllm/models/ergo
 KEY="${VLLM_API_KEY:-}"
 [ -z "$KEY" ] && [ -f /home/jarrelscy/homeassistant/.env ] && KEY="$(grep -oP '(?<=^VLLM_API_KEY=).*' /home/jarrelscy/homeassistant/.env | tr -d '"'"'"'"' | tail -1)"
+# scripted (non-interactive) boots do not source ~/.bashrc, where the key is exported: read it there too, and refuse to
+# start an open server (NO_AUTH=1 = explicitly allow no key)
+[ -z "$KEY" ] && [ -f "$HOME/.bashrc" ] && KEY="$(grep -oP '(?<=^export VLLM_API_KEY=).*' "$HOME/.bashrc" | tr -d '"'"'"'"' | tail -1)"
+if [ -z "$KEY" ] && [ "${NO_AUTH:-0}" != 1 ]; then
+  echo "ERROR: no VLLM_API_KEY (env, /home/jarrelscy/homeassistant/.env, ~/.bashrc export); refusing to start an unauthenticated server (NO_AUTH=1 to override)" >&2
+  exit 1
+fi
 mkdir -p "$BUILD" "$OV"
 docker image inspect "$IMG" >/dev/null 2>&1 || docker pull "$IMG"
 # overlay from the image's own model.py (so it always matches the image)
