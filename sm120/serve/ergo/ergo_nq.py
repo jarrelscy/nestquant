@@ -784,12 +784,13 @@ class Runtime:
         if getattr(s, "topup", False) or int(s.hot.sum(1).min()) < s.nhot:   # after grow(): fill up to nhot by score
             s.topup = False
             hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
-        elif s.swap_cap > 0:                        # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
+        elif _knob("swap_cap", s.swap_cap) > 0:     # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
+            cap = _knob("swap_cap", s.swap_cap)     # runtime knob swap_cap (ERGO_SWAP_CAP at boot)
             R = torch.from_numpy(s.hot)
-            ci, cidx = torch.topk(torch.where(R, torch.full_like(sc, -1e30), sc), s.swap_cap, 1)
-            wo, widx = torch.topk(torch.where(R, -sc, torch.full_like(sc, -1e30)), s.swap_cap, 1)
+            ci, cidx = torch.topk(torch.where(R, torch.full_like(sc, -1e30), sc), cap, 1)
+            wo, widx = torch.topk(torch.where(R, -sc, torch.full_like(sc, -1e30)), cap, 1)
             ok = ci > -wo
-            hot = s.hot.copy(); rr = np.arange(NL)[:, None].repeat(s.swap_cap, 1)
+            hot = s.hot.copy(); rr = np.arange(NL)[:, None].repeat(cap, 1)
             hot[rr[ok.numpy()], cidx.numpy()[ok.numpy()]] = True; hot[rr[ok.numpy()], widx.numpy()[ok.numpy()]] = False
         else:
             hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
