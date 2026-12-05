@@ -414,6 +414,7 @@ _WARM = [False]                                     # True while vLLM warms up /
 #     all-gather, like the prefill path:
 #     ~half the PCIe bytes of all-reducing [(8+1)T, H] fp32 (T = 9: 2.65 MB per layer).
 _SPEC = os.environ.get("ERGO_SPEC", "0") == "1"
+_BLK_DIV = float(os.environ.get("ERGO_BLK_DIV", "1"))
 CNT_MAX = int(os.environ.get("ERGO_CNT_MAX", "64")) if _SPEC else 2 * BMAX
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
 SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
@@ -676,7 +677,7 @@ class Runtime:
         if s.X is None:
             return
         if prefill:                                 # forward recorded the prompt tail's routing counts as one block
-            s._end(s.cnt.clone(), dec=False); s.cnt.zero_(); s.tok = 0.0
+            s._end(s.cnt.clone(), dec=False); s.cnt.zero_(); s.tok = 0.0; s.nrows = 0.0
             if s.lmpf is not None and s.lmpf.stats["routes"]:
                 st = s.lmpf.stats
                 log.info("ergo LMPF: %d visits, level-4 share of prefill routes %.3f, %.1f GB read, ring wait %.1fs, %d sync | "
@@ -690,13 +691,18 @@ class Runtime:
         pend = getattr(s, "_pend", None)
         if pend is not None and pend[1].query():   # previous block's counts have landed on the host (no sync)
             s._pend = None; s._end(pend[0].clone())
-        s.tok += ntok / max(nreq, 1)
+        # block length: BLOCK tokens per stream. Spec verify steps carry k+1 rows per stream (mostly rejected drafts), so
+        # counting rows ends a block every ~2 verify steps and the predictor then swaps ~3x more often per second than
+        # plain decode (streamer saturated, resident hot share far below predicted). ERGO_BLK_DIV / knob blk_div divides
+        # the per-step row count (e.g. k+1 = one block per BLOCK verify steps); counts stay normalised per row.
+        s.tok += ntok / max(nreq, 1) / _knob("blk_div", _BLK_DIV)
+        s.nrows = getattr(s, "nrows", 0.0) + ntok
         if s.tok >= BLOCK and getattr(s, "_pend", None) is None:
             # counts go to pinned host memory asynchronously and are consumed at a later step: a blocking .cpu() here
             # stalled vLLM's async scheduling every block (every ~2 verify steps with DSpark)
             if not hasattr(s, "_cpin"):
                 s._cpin = torch.empty(NL, NE, dtype=torch.float32).pin_memory()
-            c = s.cnt * (BLOCK / (s.tok * max(nreq, 1))); s.cnt.zero_(); s.tok = 0.0
+            c = s.cnt * (BLOCK / max(s.nrows, 1.0)); s.cnt.zero_(); s.tok = 0.0; s.nrows = 0.0
             s._cpin.copy_(c, non_blocking=True); ev = torch.cuda.Event(); ev.record()
             s._pend = (s._cpin, ev)
 
