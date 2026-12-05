@@ -962,7 +962,7 @@ def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps, shmod
         logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
     counting = (T <= CNT_MAX) if _SPEC else (T <= 2 * BMAX)
     cnt = RT.cnt[L - L0] if counting else None
-    if _MK_ROUTE:
+    if _MK_ROUTE and (not _MK_TOGGLE or torch.cuda.is_current_stream_capturing() or _knob("mk_route", 1) == 1):
         ids, w, xh = MK.route(logits, router_bias, scale, x.contiguous(), cnt=cnt, pad=_mk_pad(T))
     else:
         from vllm.models.ergo.model import ergo_route
@@ -1004,7 +1004,8 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     mk = _MK and T <= MK_TMAX and _MKC[0] is not None and _wt is None
     if mk and _MK_TOGGLE and not torch.cuda.is_current_stream_capturing():
         mk = _knob("mk", 1) == 1                    # ERGO_MK_TOGGLE=1 (eager gate boots only): knob mk=0 -> NCCL path
-    if _MK_SHOVL and mk:                            # shared expert starts before the router logits
+    shovl = _MK_SHOVL and (not _MK_TOGGLE or torch.cuda.is_current_stream_capturing() or _knob("mk_shovl", 1) == 1)
+    if shovl and mk:                                # shared expert starts before the router logits
         return _mk_moe(L, ly, x, None, router_bias, norm_scale, None, scale, eps, shmod=SHMOD[L], gate_kernel=gate_kernel)
     if _MK_SHOVL:
         shared = SHMOD[L]._shared_expert(x)
