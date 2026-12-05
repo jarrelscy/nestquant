@@ -60,75 +60,75 @@ def _prep_up(X, TOK, EG, SC, AMX, SUMAX, HP, XS, S1, n, sxt, scw, H: tl.constexp
 @triton.jit
 def _up(XS, W, TJ, TM0, TM1, GE, S1, SC, ZA, LRP, L4, HP, HR, AMB, ZDP, TOK,
         scw, lrw, zaw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr,
-        SA=None, SW=None, F8: tl.constexpr = False, NT=0):
+        SA=None, SW=None, F8: tl.constexpr = False):
     NB: tl.constexpr = I // 128
-    for pid in range(tl.program_id(0), NT, tl.num_programs(0)):   # persistent when the grid is capped
-        pm = pid // NB; pn = pid % NB
-        j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
-        rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
-        rn = pn * 128 + tl.arange(0, 128); rk = tl.arange(0, BK)
-        a_p = XS + rml[:, None] * H + rk[None, :]
-        w_p = W + j * (I * H) + rn[None, :].to(tl.int64) * H + rk[:, None]
-        acc = tl.zeros((BM, 128), dtype=tl.float32)
-        for k in range(0, H, BK):
-            a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
-            acc = tl.dot(a, b, acc)
-            a_p += BK; w_p += BK
-        if F8:                                         # fp8 operands: per-row activation scale x per-output-row weight scale
-            acc = acc * tl.load(SA + rm, mask=msk, other=0.0)[:, None] * tl.load(SW + j * I + rn)[None, :]
-        c = tl.arange(0, 128)
-        hp = tl.load(HP + c[:, None] * 128 + c[None, :])
-        acc = acc * tl.load(S1 + rm, mask=msk, other=1.0)[:, None]
-        e = tl.load(GE + j).to(tl.int64)
-        acc = _had(acc, hp) * tl.load(SC + e * scw + H + rn).to(tl.float32)[None, :]
-        tok = tl.load(TOK + rm, mask=msk, other=0).to(tl.int64)
-        l4 = tl.load(L4 + e)
-        lb = LRP + e * 4 * lrw
-        for kk in tl.static_range(4):
-            z = tl.load(ZA + tok * zaw + e * 4 + kk, mask=msk, other=0.)
-            uu = tl.load(lb + kk * lrw + H + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + H + I + rn).to(tl.float32)
-            acc += z[:, None] * uu[None, :]
-        acc = tl.maximum(acc, 0.)
-        acc = acc * acc
-        for kk in tl.static_range(4):
-            vd = tl.load(lb + kk * lrw + H + 2 * I + rn).to(tl.float32)
-            tl.store(ZDP + rml * (NB * 4) + pn * 4 + kk, tl.sum(acc * vd[None, :], 1), mask=msk)
-        hr = _had(acc * tl.load(SC + e * scw + H + I + rn).to(tl.float32)[None, :], hp)
-        tl.store(HR + rml[:, None] * I + rn[None, :], hr, mask=msk[:, None])
-        tl.store(AMB + rml * NB + pn, tl.max(tl.abs(hr), 1), mask=msk)
+    pid = tl.program_id(0)
+    pm = pid // NB; pn = pid % NB
+    j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
+    rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
+    rn = pn * 128 + tl.arange(0, 128); rk = tl.arange(0, BK)
+    a_p = XS + rml[:, None] * H + rk[None, :]
+    w_p = W + j * (I * H) + rn[None, :].to(tl.int64) * H + rk[:, None]
+    acc = tl.zeros((BM, 128), dtype=tl.float32)
+    for k in range(0, H, BK):
+        a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
+        acc = tl.dot(a, b, acc)
+        a_p += BK; w_p += BK
+    if F8:                                         # fp8 operands: per-row activation scale x per-output-row weight scale
+        acc = acc * tl.load(SA + rm, mask=msk, other=0.0)[:, None] * tl.load(SW + j * I + rn)[None, :]
+    c = tl.arange(0, 128)
+    hp = tl.load(HP + c[:, None] * 128 + c[None, :])
+    acc = acc * tl.load(S1 + rm, mask=msk, other=1.0)[:, None]
+    e = tl.load(GE + j).to(tl.int64)
+    acc = _had(acc, hp) * tl.load(SC + e * scw + H + rn).to(tl.float32)[None, :]
+    tok = tl.load(TOK + rm, mask=msk, other=0).to(tl.int64)
+    l4 = tl.load(L4 + e)
+    lb = LRP + e * 4 * lrw
+    for kk in tl.static_range(4):
+        z = tl.load(ZA + tok * zaw + e * 4 + kk, mask=msk, other=0.)
+        uu = tl.load(lb + kk * lrw + H + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + H + I + rn).to(tl.float32)
+        acc += z[:, None] * uu[None, :]
+    acc = tl.maximum(acc, 0.)
+    acc = acc * acc
+    for kk in tl.static_range(4):
+        vd = tl.load(lb + kk * lrw + H + 2 * I + rn).to(tl.float32)
+        tl.store(ZDP + rml * (NB * 4) + pn * 4 + kk, tl.sum(acc * vd[None, :], 1), mask=msk)
+    hr = _had(acc * tl.load(SC + e * scw + H + I + rn).to(tl.float32)[None, :], hp)
+    tl.store(HR + rml[:, None] * I + rn[None, :], hr, mask=msk[:, None])
+    tl.store(AMB + rml * NB + pn, tl.max(tl.abs(hr), 1), mask=msk)
 
 
 @triton.jit
 def _down(A, W, TJ, TM0, TM1, GE, S2, SC, ZD, LRP, L4, HP, OUT, so,
           scw, lrw, H: tl.constexpr, I: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
-          SA=None, SW=None, F8: tl.constexpr = False, NT=0):
+          SA=None, SW=None, F8: tl.constexpr = False):
     NB: tl.constexpr = H // 128
-    for pid in range(tl.program_id(0), NT, tl.num_programs(0)):   # persistent when the grid is capped
-        pm = pid // NB; pn = pid % NB
-        j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
-        rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
-        rn = pn * 128 + tl.arange(0, 128); rk = tl.arange(0, BK)
-        a_p = A + rml[:, None] * I + rk[None, :]
-        w_p = W + j * (H * I) + rn[None, :].to(tl.int64) * I + rk[:, None]
-        acc = tl.zeros((BM, 128), dtype=tl.float32)
-        for k in range(0, I, BK):
-            a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
-            acc = tl.dot(a, b, acc)
-            a_p += BK; w_p += BK
-        if F8:
-            acc = acc * tl.load(SA + rm, mask=msk, other=0.0)[:, None] * tl.load(SW + j * H + rn)[None, :]
-        c = tl.arange(0, 128)
-        hp = tl.load(HP + c[:, None] * 128 + c[None, :])
-        acc = acc * tl.load(S2 + rm, mask=msk, other=1.0)[:, None]
-        e = tl.load(GE + j).to(tl.int64)
-        acc = _had(acc, hp) * tl.load(SC + e * scw + H + 2 * I + rn).to(tl.float32)[None, :]
-        l4 = tl.load(L4 + e)
-        lb = LRP + e * 4 * lrw
-        for kk in tl.static_range(4):
-            z = tl.load(ZD + rml * 4 + kk, mask=msk, other=0.)
-            ud = tl.load(lb + kk * lrw + H + 3 * I + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + 2 * H + 3 * I + rn).to(tl.float32)
-            acc += z[:, None] * ud[None, :]
-        tl.store(OUT + rml[:, None] * so + rn[None, :], acc.to(OUT.dtype.element_ty), mask=msk[:, None])
+    pid = tl.program_id(0)
+    pm = pid // NB; pn = pid % NB
+    j = tl.load(TJ + pm).to(tl.int64); m0 = tl.load(TM0 + pm); m1 = tl.load(TM1 + pm)
+    rm = m0 + tl.arange(0, BM); msk = rm < m1; rml = rm.to(tl.int64)
+    rn = pn * 128 + tl.arange(0, 128); rk = tl.arange(0, BK)
+    a_p = A + rml[:, None] * I + rk[None, :]
+    w_p = W + j * (H * I) + rn[None, :].to(tl.int64) * I + rk[:, None]
+    acc = tl.zeros((BM, 128), dtype=tl.float32)
+    for k in range(0, I, BK):
+        a = tl.load(a_p, mask=msk[:, None], other=0.); b = tl.load(w_p)
+        acc = tl.dot(a, b, acc)
+        a_p += BK; w_p += BK
+    if F8:
+        acc = acc * tl.load(SA + rm, mask=msk, other=0.0)[:, None] * tl.load(SW + j * H + rn)[None, :]
+    c = tl.arange(0, 128)
+    hp = tl.load(HP + c[:, None] * 128 + c[None, :])
+    acc = acc * tl.load(S2 + rm, mask=msk, other=1.0)[:, None]
+    e = tl.load(GE + j).to(tl.int64)
+    acc = _had(acc, hp) * tl.load(SC + e * scw + H + 2 * I + rn).to(tl.float32)[None, :]
+    l4 = tl.load(L4 + e)
+    lb = LRP + e * 4 * lrw
+    for kk in tl.static_range(4):
+        z = tl.load(ZD + rml * 4 + kk, mask=msk, other=0.)
+        ud = tl.load(lb + kk * lrw + H + 3 * I + rn).to(tl.float32) + l4 * tl.load(lb + kk * lrw + 2 * H + 3 * I + rn).to(tl.float32)
+        acc += z[:, None] * ud[None, :]
+    tl.store(OUT + rml[:, None] * so + rn[None, :], acc.to(OUT.dtype.element_ty), mask=msk[:, None])
 
 
 @triton.jit
@@ -313,14 +313,6 @@ def q8_rows(x2d, out=None, sc=None):
     return out, sc
 
 
-_SMS = [0]                                       # knob pff_sms: cap the expert-GEMM grid (persistent loop), 0 = full grid
-
-
-def _cap(nt):
-    """grid size: all tiles, or at most pff_sms programs looping over them (leaves SMs for the overlapped NCCL RS)"""
-    return min(nt, _SMS[0]) if _SMS[0] > 0 else nt
-
-
 _GEMM = ["triton"]                               # expert GEMM backend of the current call (ERGO_PFF_GEMM / knob pff_gemm)
 
 
@@ -372,27 +364,27 @@ def run_group(x, sxt, tok, eg, ge, n, Wa, Wd, tiles_up, nt_up, tiles_dn, nt_dn, 
             ws["a8"] = torch.empty(a16.shape[0], I, dtype=torch.float8_e4m3fn, device=dev); ws["sa"] = torch.empty(a16.shape[0], device=dev)
         q8_rows(Wa.view(-1, H), ws["wa8"], ws["swa"]); q8_rows(Wd.view(-1, I), ws["wd8"], ws["swd"])
         q8_rows(xs[:n], ws["x8"][:n], ws["sx"][:n])
-        _up[(_cap(nt_up * (I // 128)),)](ws["x8"], ws["wa8"], tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f,
+        _up[(nt_up * (I // 128),)](ws["x8"], ws["wa8"], tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f,
                                     HP, hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, BK=max(C.UP_BK, 64),
-                                    GM=1, SA=ws["sx"], SW=ws["swa"], F8=True, NT=nt_up * (I // 128), num_warps=C.UP_W, num_stages=C.UP_S)
+                                    GM=1, SA=ws["sx"], SW=ws["swa"], F8=True, num_warps=C.UP_W, num_stages=C.UP_S)
         mark()
         _mid[(triton.cdiv(n, 32),)](hr, amb, zdp, a16, s2, zd, n, I=I, BM=32, num_warps=4)
         q8_rows(a16[:n], ws["a8"][:n], ws["sa"][:n])
         mark()
-        _down[(_cap(nt_dn * (H // 128)),)](ws["a8"], ws["wd8"], tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
+        _down[(nt_dn * (H // 128),)](ws["a8"], ws["wd8"], tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
                                       out, out.stride(0), scw, lrw, H=H, I=I, BM=C.DN_BM, BK=max(C.DN_BK, 64),
-                                      SA=ws["sa"], SW=ws["swd"], F8=True, NT=nt_dn * (H // 128), num_warps=C.DN_W, num_stages=C.DN_S)
+                                      SA=ws["sa"], SW=ws["swd"], F8=True, num_warps=C.DN_W, num_stages=C.DN_S)
         mark()
     else:
-        _up[(_cap(nt_up * (I // 128)),)](xs, Wa, tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f, HP,
+        _up[(nt_up * (I // 128),)](xs, Wa, tiles_up[0], tiles_up[1], tiles_up[2], ge, s1, sc_all, z_all, lrp, l4f, HP,
                                     hr, amb, zdp, tok, scw, lrw, z_all.stride(0), H=H, I=I, BM=C.UP_BM, BK=C.UP_BK, GM=1,
-                                    NT=nt_up * (I // 128), num_warps=C.UP_W, num_stages=C.UP_S)
+                                    num_warps=C.UP_W, num_stages=C.UP_S)
         mark()
         _mid[(triton.cdiv(n, 32),)](hr, amb, zdp, a16, s2, zd, n, I=I, BM=32, num_warps=4)
         mark()
-        _down[(_cap(nt_dn * (H // 128)),)](a16, Wd, tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
+        _down[(nt_dn * (H // 128),)](a16, Wd, tiles_dn[0], tiles_dn[1], tiles_dn[2], ge, s2, sc_all, zd, lrp, l4f, HP,
                                       out, out.stride(0), scw, lrw, H=H, I=I, BM=C.DN_BM, BK=C.DN_BK,
-                                      NT=nt_dn * (H // 128), num_warps=C.DN_W, num_stages=C.DN_S)
+                                      num_warps=C.DN_W, num_stages=C.DN_S)
         mark()
     if prof is not None:
         for k, a_, b_ in (("k_prep", 0, 1), ("k_up", 1, 2), ("k_mid", 2, 3), ("k_down", 3, 4)):
@@ -435,7 +427,6 @@ def prefill_rows_fused(EN, ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, 
     NE, TOPK, H, I = EN.NE, EN.TOPK, EN.H, EN.I
     import os
     _GEMM[0] = EN._knob("pff_gemm", os.environ.get("ERGO_PFF_GEMM", "triton"))   # runtime knob (idle only)
-    _SMS[0] = EN._knob("pff_sms", int(os.environ.get("ERGO_PFF_SMS", "0")))
     for nm, ev in (("UP", "ERGO_PFF_UP"), ("DN", "ERGO_PFF_DN")):                 # tile knobs pff_up / pff_dn "BM,BK,W,S"
         v = EN._knob("pff_" + nm.lower(), os.environ.get(ev, "64,64,4,3"))
         bm, bk, w_, st_ = (int(t) for t in v.split(","))
