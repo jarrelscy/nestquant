@@ -356,6 +356,7 @@ except Exception:                                   # unit tests without vLLM
     log = logging.getLogger("ergonq")
 
 L0, NL = 1, 63                                      # MoE layers 1..63
+PF_DECODE_MAX = int(os.environ.get("ERGO_PF_DECODE_MAX", "512"))   # prefill chunks up to this many tokens use the decode kernel
 BLOCK = 16                                          # predictor refresh (tokens per stream)
 _WARM = [False]                                     # True while vLLM warms up / captures graphs
 
@@ -719,6 +720,13 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev)
         decode(ly.table, RT.W, x.half(), ids, out=buf[:TOPK * T])
         buf[TOPK * T:].copy_(shared)
+    elif T <= PF_DECODE_MAX and not (RT.lmpf is not None and T >= RT.lmpf_min):
+        # short prefill: the fused decode kernel on 8-token slices (no per-expert python loop, no dense decode)
+        buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev); xh = x.half()
+        for i in range(0, T, BMAX):
+            j = min(T, i + BMAX)
+            decode(ly.table, RT.W, xh[i:j].contiguous(), ids[i:j].contiguous(), out=buf[TOPK * i:TOPK * j])
+        buf[TOPK * T:].copy_(shared)
     else:                                           # prefill: per expert group all-reduce + norm + weighted sum
         if RT.pfx["Wa"] is None:
             G = int(os.environ.get("ERGO_PF_G", "16"))
@@ -755,7 +763,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
                 if fill[0] == RC:
                     flush()
         tab, lv, h = lmpf_table(L, ly, ids, lv)
-        prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
+        if os.environ.get("ERGO_PF_BATCHED", "1") == "1":
+            prefill_rows_batched(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], sink, table=tab)
+        else:
+            prefill_rows(ly, lv, x, ids, RT.pfx["Wa"], RT.pfx["Wd"], G=RT.pfx["Wa"].shape[0], sink=sink, table=tab)
         flush()
         if h is not None:
             RT.lmpf.release(h)
@@ -902,3 +913,75 @@ def hook_worker():
         finally:
             _WARM[0] = False
     W.compile_or_warm_up_model = compile_or_warm_up_model
+
+
+def prefill_rows_batched(ly, table_host_lv, x, ids, Wa, Wd, sink, table=None, rows_budget=None):
+    """Prefill (T > BMAX), batched over expert groups: same math as prefill_rows (per expert: Had128(x * su) with an
+    exact power-of-two row scale -> fp16 GEMM vs the decoded fp16 Q -> Had128 * sv + low rank -> relu^2 -> same for
+    down) but each group of experts runs as padded bmm's with gathered scales / low-rank factors, so a layer is ~20
+    launches per group instead of ~15 per expert. sink(route_idx, rows fp32) per group (valid rows only)."""
+    T = x.shape[0]; dev = x.device; Hm = had128(dev); G = Wa.shape[0]
+    table = ly.table if table is None else table
+    RB = rows_budget or int(os.environ.get("ERGO_PF_ROWS_BUDGET", "8192"))
+    flat = ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    cnt_t = torch.bincount(flat, minlength=NE)
+    cnt = cnt_t.cpu().tolist()
+    start = np.concatenate([[0], np.cumsum(cnt)])
+    exl = [e for e in range(NE) if cnt[e]]
+    lv_t = torch.as_tensor(np.asarray(table_host_lv, np.int64), device=dev)
+    sc2, sc4 = ly.sc[2], ly.sc[4]
+    lr, lr4 = ly.lr, ly.lr4
+    ru_t, rd_t = ly.ru.to(dev), ly.rd.to(dev)
+    o2_t, o4_t = ly.lr_off.to(dev), ly.lr4_off.to(dev)
+    k4 = torch.arange(4, device=dev)
+    xf = x.float()
+    # greedy groups: <= G experts and (n experts) x (max rows) <= RB
+    groups, cur, mx = [], [], 0
+    for e in exl:
+        m = max(mx, cnt[e])
+        if cur and (len(cur) == G or (len(cur) + 1) * m > RB):
+            groups.append(cur); cur, m = [], cnt[e]
+        cur.append(e); mx = m
+    if cur:
+        groups.append(cur)
+
+    def gat(flatbuf, off, n, width, mask):
+        """[g, 4, width] fp32 from flatbuf at off[g] + k * width + j, k < n[g] (else 0)"""
+        ix = off[:, None, None] + k4[None, :, None] * width + torch.arange(width, device=dev)[None, None]
+        v = flatbuf[ix.clamp(max=flatbuf.numel() - 1)].float()
+        return v * mask[:, :, None]
+
+    for grp in groups:
+        g = len(grp); R = max(cnt[e] for e in grp)
+        gt = torch.tensor(grp, device=dev)
+        ext().pf_decode(table, gt.to(torch.int32), Wa, Wd, H, I, 1)
+        ri = torch.full((g, R), -1, dtype=torch.long, device=dev)
+        for j, e in enumerate(grp):
+            ri[j, :cnt[e]] = order[start[e]:start[e + 1]]
+        valid = ri >= 0; ric = ri.clamp(min=0)
+        xs = xf[ric // TOPK]                                            # [g, R, H]
+        lv = lv_t[gt]
+        sc = torch.where((lv == 4)[:, None], sc4[gt], sc2[gt]).float()  # [g, 2H+2I]
+        su_u, sv_u, su_d, sv_o = sc[:, :H], sc[:, H:H + I], sc[:, H + I:H + 2 * I], sc[:, H + 2 * I:]
+        ru, rd = ru_t[gt], rd_t[gt]; o2, o4 = o2_t[gt], o4_t[gt]
+        mu = (k4[None] < ru[:, None]).float(); md = (k4[None] < rd[:, None]).float(); l4 = (lv == 4).float()[:, None, None]
+        Vu = gat(lr, o2, ru, H, mu); Uu = gat(lr, o2 + ru * H, ru, I, mu) + l4 * gat(lr4, o4, ru, I, mu)
+        bd = o2 + ru * (H + I)
+        Vd = gat(lr, bd, rd, I, md); Ud = gat(lr, bd + rd * I, rd, H, md) + l4 * gat(lr4, o4 + ru * I, rd, H, md)
+        # up
+        xr = ((xs * su_u[:, None]).view(g, R, H // 128, 128) @ Hm).view(g, R, H)
+        s1 = torch.exp2(torch.floor(torch.log2(xr.abs().amax(-1, keepdim=True).clamp_min(1e-30))))
+        u = torch.bmm((xr / s1).half(), Wa[:g].transpose(1, 2), out_dtype=torch.float32) * s1
+        del xr
+        u = (u.view(g, R, I // 128, 128) @ Hm).view(g, R, I) * sv_u[:, None]
+        u = u + torch.bmm(torch.bmm(xs, Vu.transpose(1, 2)), Uu)
+        del xs
+        a = torch.relu(u).square(); del u
+        hr = ((a * su_d[:, None]).view(g, R, I // 128, 128) @ Hm).view(g, R, I)
+        s2 = torch.exp2(torch.floor(torch.log2(hr.abs().amax(-1, keepdim=True).clamp_min(1e-30))))
+        y = torch.bmm((hr / s2).half(), Wd[:g].transpose(1, 2), out_dtype=torch.float32) * s2
+        del hr
+        y = (y.view(g, R, H // 128, 128) @ Hm).view(g, R, H) * sv_o[:, None]
+        y = y + torch.bmm(torch.bmm(a, Vd.transpose(1, 2)), Ud)
+        sink(ri[valid], y[valid])
