@@ -197,7 +197,7 @@ def jobs(stage):
                 for a, b in ((0, 128), (128, 256)):
                     d = f"{WORK}/{name}/L{L}/experts"
                     n = sum(not os.path.exists(f"{d}/E{e}.pt") for e in range(a, b))
-                    enc.append(dict(name=f"enc2_{name}_L{L}_{a}", out=None if n else f"{d}/E{b - 1}.pt", L=L,
+                    enc.append(dict(name=f"enc2_{name}_L{L}_{a}", out=None if n else f"{d}/E{b - 1}.pt", L=L, rng=(d, a, b),
                                     after="fisher_merge" if fis else ("vitcheck" if asym else ""),
                                     cmd=[PY, f"{HERE}/b2enc.py", "--arm", name, "--layer", str(L), "--experts", f"{a}:{b}",
                                          "--work", WORK, "--mem-frac", "0.6"], est_s=n * ENC_S, cwd=HERE))
@@ -237,6 +237,9 @@ def jobs(stage):
 
 
 def is_done(j):
+    if j.get("rng"):                                          # encode chunk: every expert file of its range exists
+        d, a0, b0 = j["rng"]
+        return all(os.path.exists(f"{d}/E{e}.pt") for e in range(a0, b0))
     o = j.get("out")
     if not (o and os.path.exists(o) and os.path.getsize(o) > 0):
         return False
