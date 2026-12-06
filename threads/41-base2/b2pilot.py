@@ -189,7 +189,7 @@ def jobs(stage):
                     enc.append(dict(name=f"enc2_{name}_L{L}_{a}", out=None if n else f"{d}/E{b - 1}.pt", L=L,
                                     after="fisher_merge" if fis else ("vitcheck" if asym else ""),
                                     cmd=[PY, f"{HERE}/b2enc.py", "--arm", name, "--layer", str(L), "--experts", f"{a}:{b}",
-                                         "--work", WORK], est_s=n * ENC_S, cwd=HERE))
+                                         "--work", WORK, "--mem-frac", "0.6"], est_s=n * ENC_S, cwd=HERE))
                     J.append(enc[-1])
             if name == arms[min(1, len(arms) - 1)][0] and not placed:     # Fisher pass right after the 2 main arms
                 J += fis_jobs; placed = True
@@ -284,6 +284,8 @@ def run(a):
         for g in gpus:
             if g in running or not J:
                 continue
+            for j in [j for j in J if is_done(j)]:            # finished meanwhile (e.g. by an earlier driver)
+                J.remove(j); finished.add(j["name"])
             ready = [j for j in J if not alive(j["name"]) and all(x in finished or x not in names for x in filter(None, j.get("after", "").split(",")))]
             if not ready:
                 break
