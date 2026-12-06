@@ -1,9 +1,52 @@
 # NestQuant
 
-Dynamic 2–4 bit quantisation for MoE models, in one artifact. A 2-bit trellis base stays resident in
-VRAM; the 3- and 4-bit refinement planes stream from SSD on demand, so only the experts that matter this
-step are held at 4-bit. Memory stays near the 2-bit size. Running on GLM-5.3 (vision), 4× RTX
-PRO 6000 (SM120, 96 GB each), TP4 + DCP4, MTP ns=3.
+**The idea: nested quantisation for MoE experts.** Each routed expert is stored once, as a low-bit base plus a
+refinement residual. Base + residual decodes to the high-bit version of the same weights, so the levels are nested.
+The base for every expert stays in VRAM. Only the residuals of the "hot" experts, the ones the router is about to
+use, are read from NVMe into a pool of 4-bit slots. A model too big for the GPUs at 4 bits runs in close to the
+memory of its low-bit base, while most of the work runs at 4 bits:
+
+- **Decode:** a predictor watches recent routing and keeps the experts most likely to be activated in the 4-bit
+  slots. The rest run at the base level.
+- **Prefill:** runs layer by layer. Every expert of the current layer is loaded at 4 bits while the next layer's
+  residuals stream in, so prefill runs at 4 bits throughout.
+- **Hot experts trade against KV cache.** The 4-bit slot pool and the KV cache share one VRAM budget. More slots
+  give better decode quality; more KV gives longer context.
+
+## Ergo (branch `ergo`, current)
+
+[Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T total, 55B active, 256 experts top-8, 1M context) as
+NestQuant 1.5/4 on 4x RTX PRO 6000 Blackwell (96 GB each, TP4). Weights:
+[jarrelscy/Ergo-NestQuant-1.5-4bit](https://huggingface.co/jarrelscy/Ergo-NestQuant-1.5-4bit). Quick start and SSD
+tuning: [sm120/serve/ergo/README.md](sm120/serve/ergo/README.md).
+
+| | |
+|---|---|
+| Nested levels | 1.5-bit base (1.52 bits/weight, always in VRAM, ~50 GB per GPU) + residual -> 4-bit (4.19 bits/weight) |
+| Hot experts (4-bit slots) | 53 of 256 per layer (20.7%) at the 1M config, a 17.7 GiB pool per GPU |
+| Max KV context | 1,048,576 tokens per request (KV pool 1,057,853 tokens; FP8 KV on the global layers, BF16 on sliding-window layers) |
+| Activated experts served at 4 bits, decode | 56-63% measured live at 53 slots (a per-2K-window oracle reaches ~60%; a static prior 39%) |
+| Activated experts served at 4 bits, prefill | 100% (every prefill chunk of >= 256 new tokens) |
+| Slot vs context trade | one more slot on every layer costs ~342 MiB per GPU, about 40K tokens of KV |
+| Speed | decode 92-97 tok/s on code, 67-81 on prose (DSpark draft); prefill 1,341 tok/s at 8K, 2,201-2,371 at 64K |
+| Quality | KL vs Amazon's MXFP4 release 0.071 (held-out text, 4-bit prefill) |
+
+Estimated 4-bit share of activated experts with more slots (hot-set predictor, offline eval on held-out decode
+routing; the oracle knows the next window's routing):
+
+| 4-bit slots per layer | predictor | oracle |
+|---|---|---|
+| 58 | 72.4% | 75.0% |
+| 72 | 77.9% | 80.9% |
+| 80 | 80.6% | 83.7% |
+
+The offline eval refreshes the hot set every 16 tokens and assumes each swap lands at once. Live serving caps swaps
+per refresh and waits on NVMe reads, so the live share at 53 slots (56-63%) is below these numbers.
+
+## GLM-5.3 (earlier, branch `main`)
+
+Dynamic 2–4 bit version: a 2-bit trellis base stays resident in VRAM; the 3- and 4-bit refinement planes stream from
+SSD on demand. Running on GLM-5.3 (vision), 4× RTX PRO 6000 (SM120, 96 GB each), TP4 + DCP4, MTP ns=3.
 
 ## How it works
 
