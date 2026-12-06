@@ -44,7 +44,7 @@ if [ ! -s "$BUILD/inc/cusparse.h" ]; then
     for f in $(cd $S && find . -maxdepth 1 -name "*.h" -printf "%f\n"); do [ -e /usr/local/cuda/include/$f ] || cp $S/$f /ergobuild/inc/; done'
 fi
 # SSD layout: stripe copy of the 4-bit residuals (stripe_nvme.py). Defaults = the measured box (drives 5,1,3,4).
-STRIPE=${STRIPE:-/nvme{d}/ergonq2}
+[ -z "${STRIPE:-}" ] && STRIPE='/nvme{d}/ergonq2'
 STRIPE_W=${STRIPE_W:-5:13.1,1:6.8,3:6.8,4:6.4}
 STRIPE_IDS=$(echo "$STRIPE_W" | tr ',' '\n' | cut -d: -f1)
 # per-drive read threads: 8 for the fastest drive, the others in proportion to speed (min 2) = 5:8,1:4,3:4,4:4 by default
