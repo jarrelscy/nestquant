@@ -365,7 +365,7 @@ def merge(a):
     """gdiag.r*.o*.f64 -> gdiag.f64 per layer; meta.json (processed windows) for b2lib.FisherRows."""
     meta = dict(windows={})
     for f in sorted(os.listdir(a.out)):
-        if f.startswith("done.r"):
+        if f.startswith("done.r") and f.endswith(".json"):
             meta["windows"][f[5:-5]] = json.load(open(f"{a.out}/{f}"))["windows"]
     for L in range(1, 64):
         d = f"{a.out}/L{L}"
