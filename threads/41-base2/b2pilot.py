@@ -322,6 +322,7 @@ def run(a):
                 print(f"{time.strftime('%H:%M:%S')} hold: MemAvailable {mem_avail_gb():.1f} GB", flush=True); break
             if ergo_container():
                 print(f"{time.strftime('%H:%M:%S')} hold: an ergo-nq container is running", flush=True); break
+            ready.sort(key=lambda j: not j["name"].startswith(("gate2_", "wm_")))   # results first
             j = ready[0]; J.remove(j)
             if mem_avail_gb() < a.min_avail:
                 J.insert(0, j); break
