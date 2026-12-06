@@ -584,7 +584,15 @@ class Streamer:
 class Runtime:
     """ERGO_NQ = serve tree root; ERGO_NHOT = level-4 slots per layer; ERGO_SPARE = extra slots (swap headroom);
     ERGO_HOT = float | static; ERGO_PRED = ema (count EMA, half-life ERGO_EMA_HL blocks, hysteresis ERGO_HM);
-    ERGO_PRIOR = json {L: [256 routing counts]} for the initial / static set."""
+    ERGO_PRIOR = json {L: [256 routing counts]} for the initial / static set.
+    ERGO_FIXED = F (default 0 = off, bit-identical): F experts per layer are a FIXED pool (loaded at boot, never swapped
+    out by the predictor; slot-borrow victims last), the other nhot - F float and the predictor ranks only the non-fixed
+    experts (GLM-5.3-Flash salience fixed pool, threads/40-ergo/pred_fixed.py). ERGO_FIXED_FILE = json
+    {"layers": {L: [expert ids, best first]}} (first F used); default $ERGO_NQ/serving/fixed_sal.json, else the copy
+    next to this file (serving/fixed_sal.json).
+    ERGO_NHOT_FILE = json {"ref": R, "layers": {L: slots}}: per-layer hot-slot counts (unset = uniform, bit-identical).
+    Applied as offsets slots_L - R around the uniform count (boot ERGO_NHOT, then grow()), so the total stays
+    ERGO_NHOT * 63 (clamped to [ERGO_NHOT_MIN (8), 256] per layer); the slot pool is one shared pool, sized to the sum."""
 
     def __init__(s):
         s.lay = {}; s.dev = None; s.pool = None; s.X = None; s.started = False
@@ -596,7 +604,8 @@ class Runtime:
         with torch.device("cpu"):
             if not s.lay:
                 stack_limit(); s.dev = torch.device(dev); s.rank = rank
-                nslot = s.nhot * NL + int(os.environ.get("ERGO_SPARE", "64"))
+                s.load_nh()
+                nslot = (s.nhot * NL if s.nh is None else int(s.nh.sum())) + int(os.environ.get("ERGO_SPARE", "64"))
                 s.pool = SlotPool(nslot, s.dev)
                 s.cnt = torch.zeros(NL, NE, dtype=torch.float32, device=s.dev)
                 s.W = Work(s.dev)
@@ -606,7 +615,7 @@ class Runtime:
                     # ERGO_LMPFW: no per-chunk ring (n = 0, no device buffer); the object is only the loader (native
                     # O_DIRECT reads + RAM tier) that ergo_lmpfw rebases onto its borrowed slots
                     s.lmpf = (__import__("lmpf_fast").make(sys.modules[__name__]) if (os.environ.get("ERGO_LMPF_IMPL", "fast") == "fast" or _LMPFW)
-                              else LMPF)(s, 0 if _LMPFW else min(NE - s.nhot, int(os.environ.get("ERGO_LMPF_RING", "96"))))
+                              else LMPF)(s, 0 if _LMPFW else min(NE - s.nhot_max(), int(os.environ.get("ERGO_LMPF_RING", "96"))))
                     log.info("ergo NQ rank %d: layer-major prefill ring 2 x %d slots (%.1f GiB), >= %d tokens", rank,
                              s.lmpf.n, 2 * s.lmpf.n * SLOT_B / 2**30, s.lmpf_min)
                 log.info("ergo NQ rank %d: %d level-4 slots (%.1f GiB), %d per layer", rank, nslot, nslot * SLOT_B / 2**30, s.nhot)
@@ -630,8 +639,7 @@ class Runtime:
 
     def start(s):
         pr = s.prior(); s.pr = torch.tensor(pr / pr.sum(1, keepdims=True), dtype=torch.float32)
-        top = np.argsort(-pr, 1)[:, :s.nhot]
-        s.hot = np.zeros((NL, NE), bool); s.hot[np.arange(NL)[:, None], top] = True
+        s.init_hot(pr)
         s.ema = torch.zeros(NL, NE)
         s.swap_cap = int(os.environ.get("ERGO_SWAP_CAP", "3"))
         s.net = None
@@ -647,6 +655,60 @@ class Runtime:
         torch.cuda.synchronize(s.dev)
         log.info("ergo NQ rank %d: initial hot set (%s, %d/layer) at level 4 in %.1fs (%.1f GB read)", s.rank, s.mode,
                  s.nhot, time.time() - t, s.X.stats["bytes"] / 1e9)
+
+    def load_nh(s):
+        """ERGO_NHOT_FILE -> s.nh [NL] int (per-layer hot slots) or None (uniform s.nhot)"""
+        s.nh = None; p = os.environ.get("ERGO_NHOT_FILE", "")
+        if not p:
+            return
+        d = json.load(open(p)); lay = d.get("layers", d)
+        sl = np.array([int(lay[str(L)]) for L in range(L0, L0 + NL)], np.int64)
+        ref = int(d.get("ref", round(sl.mean())))
+        lo = int(os.environ.get("ERGO_NHOT_MIN", "8"))
+        s.nh_off = sl - ref
+        s.nh = np.clip(s.nhot + s.nh_off, lo, NE)
+        log.info("ergo NQ: per-layer hot slots from %s (ref %d): %d..%d per layer, total %d (uniform %d)", p, ref,
+                 int(s.nh.min()), int(s.nh.max()), int(s.nh.sum()), s.nhot * NL)
+
+    def nhot_max(s):
+        return s.nhot if getattr(s, "nh", None) is None else int(s.nh.max())
+
+    def nh_vec(s):
+        return np.full(NL, s.nhot, np.int64) if getattr(s, "nh", None) is None else s.nh
+
+    def load_fixed(s):
+        """ERGO_FIXED / ERGO_FIXED_FILE -> s.nfix, s.fixed [NL, NE] bool (all False when off)"""
+        s.nfix = int(os.environ.get("ERGO_FIXED", "0")); s.fixed = np.zeros((NL, NE), bool)
+        if s.nfix <= 0:
+            s.nfix = 0; return
+        p = os.environ.get("ERGO_FIXED_FILE", "")
+        cands = [p] if p else [os.environ.get("ERGO_NQ", "/nqart") + "/serving/fixed_sal.json",
+                               os.path.join(os.path.dirname(os.path.abspath(__file__)), "serving", "fixed_sal.json")]
+        q = next((c for c in cands if os.path.exists(c)), None)
+        if q is None:
+            raise FileNotFoundError(f"ERGO_FIXED={s.nfix}: no fixed-ID file in {cands}")
+        d = json.load(open(q)); d = d.get("layers", d)
+        if s.nfix >= int(s.nh_vec().min()):
+            raise ValueError(f"ERGO_FIXED={s.nfix} must be < hot slots per layer ({int(s.nh_vec().min())})")
+        for l in range(NL):
+            ids = [int(e) for e in d[str(L0 + l)]][:s.nfix]
+            if len(ids) < s.nfix or len(set(ids)) != s.nfix or not all(0 <= e < NE for e in ids):
+                raise ValueError(f"{q}: layer {L0 + l} has no {s.nfix} distinct expert ids")
+            s.fixed[l, ids] = True
+        log.info("ergo NQ: fixed hot pool %d/layer from %s (%d floating)", s.nfix, q, s.nhot - s.nfix)
+
+    def init_hot(s, pr):
+        """initial hot set: fixed pool + the top (nhot - F) non-fixed experts by routing prior (F = 0: top nhot)"""
+        if not hasattr(s, "nh"):
+            s.load_nh()
+        s.load_fixed()
+        if s.nfix or s.nh is not None:
+            order = np.argsort(-np.where(s.fixed, -np.inf, pr), 1, kind="stable")
+            s.hot = s.fixed.copy()
+            s.hot[_rank_mask(order, s.nh_vec() - s.nfix)] = True
+        else:
+            top = np.argsort(-pr, 1)[:, :s.nhot]
+            s.hot = np.zeros((NL, NE), bool); s.hot[np.arange(NL)[:, None], top] = True
 
     def grow(s):
         """After the KV cache is final: turn free GPU memory (minus ERGO_GROW_RESERVE_GB for prefill transients) into
@@ -676,6 +738,8 @@ class Runtime:
         add = min(add, int(os.environ.get("ERGO_NHOT_MAX", "200")) - s.nhot)
         if add > 0:
             s.pool.grow(add * NL); s.nhot += add; s.topup = True
+            if getattr(s, "nh", None) is not None:
+                s.nh = np.clip(s.nhot + s.nh_off, int(os.environ.get("ERGO_NHOT_MIN", "8")), NE)
         s.mem_base = torch.cuda.memory_allocated(s.dev); torch.cuda.reset_peak_memory_stats(s.dev)
         log.info("ergo NQ rank %d: slot pool grown by %d/layer -> %d hot slots/layer (%.1f GiB pool, %.1f GiB free left)",
                  s.rank, max(add, 0), s.nhot, s.pool.n * SLOT_B / 2**30, torch.cuda.mem_get_info(s.dev)[0] / 2**30)
@@ -779,6 +843,8 @@ class Runtime:
         s._select(S)
 
     def _select(s, S):
+        if getattr(s, "nfix", 0) or getattr(s, "nh", None) is not None:
+            return s._select_fixed(S)
         sc = S * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
         s.score = sc                                # slot-borrow victims (ergo_lmpfw): lowest-score residents
         if getattr(s, "topup", False) or int(s.hot.sum(1).min()) < s.nhot:   # after grow(): fill up to nhot by score
@@ -800,8 +866,42 @@ class Runtime:
         if (ups or downs) and not getattr(s, "held", False):   # held = slot borrow: resynced on return
             s.X.submit(ups, downs); s.swaps += len(ups)
 
+    def _select_fixed(s, S):
+        """_select with ERGO_FIXED and/or ERGO_NHOT_FILE: the fixed pool stays resident, the floating nh_L - F are chosen
+        among the non-fixed experts only (same top-up / swap-cap / top-k rules as _select, pred_fixed.replay)"""
+        fx = torch.from_numpy(s.fixed); hotT = torch.from_numpy(s.hot)
+        S = torch.where(fx, torch.full_like(S, -1.0), S)          # scores are > 0: fixed never rank as floating
+        sc = S * torch.where(hotT, 1.0 + s.hm, 1.0)
+        s.score = torch.where(fx, torch.full_like(sc, 1e30), sc)  # slot-borrow victims: fixed experts last
+        nh = s.nh_vec(); nfl = nh - s.nfix
+        if getattr(s, "topup", False) or bool((s.hot.sum(1) != nh).any()):
+            s.topup = False
+            hot = s.fixed.copy(); hot[_rank_mask(torch.sort(sc, dim=1, descending=True, stable=True).indices.numpy(), nfl)] = True
+        elif _knob("swap_cap", s.swap_cap) > 0:
+            cap = _knob("swap_cap", s.swap_cap)
+            R = hotT & ~fx                                        # floating residents
+            ci, cidx = torch.topk(torch.where(hotT, torch.full_like(sc, -1e30), sc), cap, 1)
+            wo, widx = torch.topk(torch.where(R, -sc, torch.full_like(sc, -1e30)), cap, 1)
+            ok = (ci > -wo).numpy()
+            hot = s.hot.copy(); rr = np.arange(NL)[:, None].repeat(cap, 1)
+            hot[rr[ok], cidx.numpy()[ok]] = True; hot[rr[ok], widx.numpy()[ok]] = False
+        else:
+            hot = s.fixed.copy(); hot[_rank_mask(torch.sort(sc, dim=1, descending=True, stable=True).indices.numpy(), nfl)] = True
+        hot |= s.fixed
+        ups = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(hot & ~s.hot))]
+        downs = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(~hot & s.hot))]
+        s.hot = hot
+        if (ups or downs) and not getattr(s, "held", False):
+            s.X.submit(ups, downs); s.swaps += len(ups)
+
     def stats(s):
         return dict(hit=s.hit.tolist(), swaps=s.swaps, nblk=s.nblk, io=dict(s.X.stats) if s.X else None)
+
+
+def _rank_mask(order, k):
+    """order [NL, NE] expert ids best first, k [NL] -> (rows, cols) index of the first k[l] ids of each row"""
+    k = np.asarray(k); m = np.arange(order.shape[1])[None, :] < k[:, None]
+    return np.nonzero(m)[0], order[m]
 
 
 class NetPredictor:
