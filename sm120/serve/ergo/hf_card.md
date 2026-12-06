@@ -34,7 +34,7 @@ curl -s localhost:8001/v1/chat/completions -H "Authorization: Bearer $VLLM_API_K
 ```
 
 The server speaks the OpenAI API and Anthropic `/v1/messages` on port 8001 (model names `ergo-nq` and `local`), with
-1M context and DSpark speculative decoding.
+the full 1,048,576-token context (KV pool 1,057,853 tokens) and DSpark speculative decoding.
 
 ## Tune for your SSDs
 
@@ -92,6 +92,8 @@ Measured on 4x RTX PRO 6000 Blackwell Max-Q (96 GB), 250 W power cap, PCIe (no N
 
 | | |
 |---|---|
+| max context / KV cache | 1,048,576 tokens per request (KV pool 1,057,853 tokens; FP8 KV on the 16 global layers, BF16 on the sliding-window layers) |
+| 4-bit (hot) experts | 53 of 256 per layer at the 1M config (17.7 GiB slot pool per GPU) |
 | prefill (layer-major, every routed expert at 4 bits) | 8K 1,341 tok/s · 32K ~2,150 · 64K 2,201-2,371 · 128K ~2,016 |
 | decode, code | 92-97 tok/s (DSpark draft, FP8, k=3; mean accepted length ~2.7) |
 | decode, prose | 67-81 tok/s (accepted length 1.9-2.3) |
