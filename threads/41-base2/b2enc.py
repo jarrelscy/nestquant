@@ -33,8 +33,8 @@ def main():
     ap.add_argument("--mem-frac", type=float, default=0.24)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    cfg = B.arm_cfg(a.arm)
     L = a.layer
+    cfg = B.layer_cfg(B.arm_cfg(a.arm), L)
     Es = parse_experts(a)
     ed = f"{a.work}/{a.arm}/L{L}/experts"
     todo = [E for E in Es if not os.path.exists(f"{ed}/E{E}.pt")]
@@ -51,6 +51,7 @@ def main():
     import torch
     import nqe                                       # sets the SM120 build env + installs the nq15 pattern base
     NE = nqe.NE
+    B.install_patterns(nqe.D)
     import ergo_src as S
     import ergo_stats as ST
     from enc_layer import gout_of

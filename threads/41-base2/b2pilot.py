@@ -24,7 +24,7 @@ import b2lib as B
 
 PY = "/data/Jarrel/nqenv/bin/python"
 T40 = os.path.join(os.path.dirname(HERE), "40-ergo")
-FTP_MAIN = "/data/Jarrel/ergo-nq/nq/threads/40-ergo/ftp_eval.py"   # KL-isolation agent's --fp32/--wins version (uncommitted 12-06)
+FTP_MAIN = "/data/Jarrel/ergo-nq/nq-kliso/threads/40-ergo/ftp_eval.py"   # kliso efe80a9 (--fp32/--wins/--extra) == sha c4db332f
 FTP = os.path.join(HERE, "ftp_eval_b2.py")                         # = FTP_MAIN (sha c4db332f) + --extra proj:<arm>:<lv>:<up|down>
 FTP_ENV = {"PYTHONPATH": os.path.dirname(FTP_MAIN)}                 # its ergo_model (fp32 PARTS) / nqe / ergo_src
 ROOT = "/data/Jarrel/ergo-nq/base2"                             # logs, evals, gates (small)
@@ -42,7 +42,7 @@ SCALE_EXTRA = "scale:base:2:0.84,scale:base:2:1.19"
 PROJ_EXTRA = "proj:base:2:up,proj:base:2:down,proj:base:4:up,proj:base:4:down"
 PROJ_LAYERS = (3, 9, 33, 50)
 SENS2_LAYERS = (1, 14, 20, 27, 40, 47, 60)                  # trimmed sweep (~1.9 GPU-h); 3/9/33/50 come from "proj"
-P2_ARMS = os.environ.get("B2_ARMS", "P,PF")                   # pilot2 arms; "X@33+50" = arm X only at those layers   # emulated base 1.75 / 1.25 (iid RD: rel-MSE 0.097 / 0.194 vs 0.137)
+P2_ARMS = os.environ.get("B2_ARMS", "AS@3+9+33,ASP@3+9,P@9+33,PF@9+33")                   # pilot2 arms; "X@33+50" = arm X only at those layers   # emulated base 1.75 / 1.25 (iid RD: rel-MSE 0.097 / 0.194 vs 0.137)
 N_SCREEN = 16
 ENC_S = 38.7                             # s/expert/GPU, campaign median (timing/enc.json, 504 chunks, 1 worker/GPU)
 FTP_S = 0.227                            # s per arm x window x downstream layer, fp32 all (12-06 N3 lane, shared GPU)
@@ -160,33 +160,41 @@ def jobs(stage):
                                "--fp32", "all", "--moe-windows", "16", "--extra", PROJ_EXTRA + "," + SCALE_EXTRA,
                                "--out", f"{ROOT}/proj/ftp_L{L}.json"],
                           est_s=9 * 16 * (63 - L) * FTP_S + 8 * DEC_S + 60))
+        # windows i % 8 == 0 of each rank = i % 16 in {0, 8}: 4 jobs (2 per rank), batch 8 (smoke: 28.4 GiB at batch 2,
+        # ~5 GiB per window on top of ~18 GiB head + layer); 540 s for 2 windows -> ~15 min fixed per batch (3 x 64 layer loads)
+        fis_jobs, fj = [], []
         for r in (0, 1):
-            J.append(dict(name=f"fisher_r{r}", out=f"{WORK}/fisher/done.r{r}.o0.full", after="fsmoke",
-                          cmd=[PY, f"{HERE}/fisher_cap.py", "--rank", str(r), "--stride", "8", "--offset", "0",
-                               "--batch", "16", "--lmin", "1", "--out", f"{WORK}/fisher"],
-                          est_s=112 * 0.054 * 64 * 8 + 7 * 64 * 9, cwd=HERE, touch_when_done=True))
-        J.append(dict(name="fisher_merge", out=f"{WORK}/fisher/meta.json", after="fisher_r0,fisher_r1", cpu=True,
-                      cmd=[PY, f"{HERE}/fisher_cap.py", "--merge", "--out", f"{WORK}/fisher"], est_s=60, cwd=HERE))
+            for off in (0, 8):
+                fj.append(f"fisher_r{r}o{off}")
+                fis_jobs.append(dict(name=fj[-1], out=f"{WORK}/fisher/done.r{r}.o{off}.full", after="fsmoke",
+                                     cmd=[PY, f"{HERE}/fisher_cap.py", "--rank", str(r), "--stride", "16", "--offset", str(off),
+                                          "--batch", "8", "--lmin", "1", "--out", f"{WORK}/fisher"],
+                                     est_s=7 * (900 + 8 * 35), cwd=HERE, touch_when_done=True))
+        fis_jobs.append(dict(name="fisher_merge", out=f"{WORK}/fisher/meta.json", after=",".join(fj), cpu=True,
+                             cmd=[PY, f"{HERE}/fisher_cap.py", "--merge", "--out", f"{WORK}/fisher"], est_s=60, cwd=HERE))
         arms = []
         for spec in P2_ARMS.split(","):
             name, _, ls = spec.partition("@")
             arms.append((name, [int(x) for x in ls.split("+")] if ls else list(LAYERS)))
-        enc = []
+        enc, placed = [], False
         for name, Ls in arms:
             fis = B.arm_cfg(name)["stats"] == "fisher"
+            if fis and not placed:
+                J += fis_jobs; placed = True
             for L in Ls:
+                asym = B.layer_cfg(B.arm_cfg(name), L)["base_K_up"] is not None
                 for a, b in ((0, 128), (128, 256)):
                     d = f"{WORK}/{name}/L{L}/experts"
                     n = sum(not os.path.exists(f"{d}/E{e}.pt") for e in range(a, b))
                     enc.append(dict(name=f"enc2_{name}_L{L}_{a}", out=None if n else f"{d}/E{b - 1}.pt", L=L,
-                                    after="fisher_merge" if fis else ("vitcheck" if B.arm_cfg(name)["base_K_up"] else ""),
+                                    after="fisher_merge" if fis else ("vitcheck" if asym else ""),
                                     cmd=[PY, f"{HERE}/b2enc.py", "--arm", name, "--layer", str(L), "--experts", f"{a}:{b}",
                                          "--work", WORK], est_s=n * ENC_S, cwd=HERE))
-        J += sorted(enc, key=lambda j: ("Fisher" in j["after"] or "fisher" in j["after"], j["L"] != 33))
-        for L in LAYERS:
+                    J.append(enc[-1])
+            if name == arms[min(1, len(arms) - 1)][0] and not placed:     # Fisher pass right after the 2 main arms
+                J += fis_jobs; placed = True
+        for L in sorted({L for _, Ls in arms for L in Ls}):
             al = [n for n, Ls in arms if L in Ls]
-            if not al:
-                continue
             na = 1 + 2 * (1 + len(al))
             J.append(dict(name=f"gate2_L{L}", out=f"{ROOT}/gates/ftp2_L{L}.json", cwd=HERE, env=FTP_ENV,
                           after=",".join(j["name"] for j in enc if j["L"] == L),
@@ -283,11 +291,11 @@ def run(a):
                 continue
             if mem_avail_gb() < a.min_avail:
                 print(f"{time.strftime('%H:%M:%S')} hold: MemAvailable {mem_avail_gb():.1f} GB", flush=True); break
+            if ergo_container():
+                print(f"{time.strftime('%H:%M:%S')} hold: an ergo-nq container is running", flush=True); break
             j = ready[0]; J.remove(j)
             if mem_avail_gb() < a.min_avail:
                 J.insert(0, j); break
-            if ergo_container():
-                print(f"{time.strftime('%H:%M:%S')} hold: an ergo-nq container is running", flush=True); break
             env = dict(os.environ, CUDA_VISIBLE_DEVICES="" if j.get("cpu") else str(g), **j.get("env", {}))
             log = open(f"{ROOT}/logs/{j['name']}.log", "a")
             out = open(j["stdout"], "w") if j.get("stdout") else log

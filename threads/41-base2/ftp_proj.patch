@@ -6,13 +6,15 @@
 > Run with PYTHONPATH=/data/Jarrel/ergo-nq/nq/threads/40-ergo so ergo_model (fp32 PARTS) etc. come from that worktree.]
 > 
 > T40 full-depth single-layer gate (T35 nq35_ftp style): native layers before L (exact: the capture's val-row MLP input
-88c92,94
+19a24
+> nqe.D.PATTERNS.setdefault(1.0, (1, 0x0000))   # T41: base 1.0 (AS/ASP early layers) for the decoder widths
+88c93,95
 <             if k[0] == "scale":                   # scale:<arm>:<lv>:<f>  W = W_nat + f * (W_lv - W_nat)
 ---
 >             if k[0] == "proj":                    # proj:<arm>:<lv>:<up|down>  that projection at lv, the other native (T41)
 >                 arms[f"x_proj{k[3]}.L{k[2]}"] = ("proj", dd, int(k[2]), k[3])
 >             elif k[0] == "scale":                 # scale:<arm>:<lv>:<f>  W = W_nat + f * (W_lv - W_nat)
-112a119,126
+112a120,127
 >         elif spec[0] == "proj":                   # T41: one projection quantized, the other native
 >             _, d, lv, pj = spec
 >             pi = ("up", "down").index(pj)

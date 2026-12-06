@@ -9,7 +9,7 @@ import nq15
 old = nqe._ext_old()
 new = nqe._ext_c()
 torch.manual_seed(0)
-pats = sorted({1.25, 1.75, 2.25})   # T41: asymmetric-base patterns (1.25 not in the T40 check)
+pats = sorted({1.25, 1.75, 2.25, 2.3125, 2.5625, 2.8125})   # T41: asymmetric-base patterns (1.25 not in the T40 check)
 ok = True
 for K in pats:
     KA, MASK = D.PATTERNS[float(K)]

@@ -81,8 +81,10 @@ def t3_ocol_plane():
 
 
 def t4_arms():
+    B.install_patterns(D)
     for a in B.ARMS:
-        c = B.arm_cfg(a)
+      for L in (3, 33):
+        c = B.layer_cfg(B.arm_cfg(a), L)
         assert c["rmax"] <= 4 and c["cfg"] == "b15" and c["base_K"] == 1.5, (a, c)
         if c["base_K_up"]:                                   # asymmetric: same L2 average (equal-size projections)
             assert c["base_K_up"] + c["base_K_dn"] == 3.0, c
@@ -95,7 +97,18 @@ def t4_arms():
     with B.ProjBaseHook(NE, B.arm_cfg("AU")):
         NE.prep(torch.zeros(4096, 8192)); NE.prep(torch.zeros(8192, 4096))
     assert seen == [((4096, 8192), 1.25), ((8192, 4096), 1.75)] and NE.BASE_K == 1.5, (seen, NE.BASE_K)
+    seen.clear()
+    with B.ProjBaseHook(NE, B.layer_cfg(B.arm_cfg("AS"), 3)):
+        NE.prep(torch.zeros(4096, 8192)); NE.prep(torch.zeros(8192, 4096))
+    assert seen == [((4096, 8192), 1.0), ((8192, 4096), 2.0)], seen
     NE.prep = prep0
+    # ASP: ocol plane on down only, campaign lr plane on up
+    lr0 = NE.lr_detect
+    with B.PlaneHook(NE, B.arm_cfg("ASP")) as ph:
+        NE.lr_detect(spiked_H(n=8192 // 16, seed=1).repeat(16, 16)[:8192, :8192] + torch.eye(8192), tau=0.05, rmax=4)
+        NE.lr_detect(spiked_H(n=4096 // 8, chans=((3, 9.0),), seed=2).repeat(8, 8) + torch.eye(4096), tau=0.05, rmax=4)
+    assert [d["kind"] for d in ph.log] == ["lr", "ocol"] and [d["proj"] for d in ph.log] == ["up", "down"], ph.log
+    assert NE.lr_detect is lr0
     print(f"t4 ok: arms {sorted(B.ARMS)}")
 
 

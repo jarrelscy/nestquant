@@ -31,7 +31,8 @@ import numpy as np
 import torch
 
 BASE = dict(lam=0.3, plane="lr", lr_tau=0.05, rmax=4, oc_tau=0.01, oc_max=4, stats="full", base_var="sign", inner=0,
-            base_K=1.5, cfg="b15", recipe="full", base_K_up=None, base_K_dn=None, res_up=None, res_dn=None)
+            base_K=1.5, cfg="b15", recipe="full", base_K_up=None, base_K_dn=None, res_up=None, res_dn=None,
+            plane_proj="both", asym=None)
 ARMS = {
     "base": dict(),                                                  # == the campaign (reference; not re-encoded)
     # pilot stage B (2x2 over {lam, fisher} on top of the Flash plane)
@@ -53,7 +54,28 @@ ARMS = {
     "AU": dict(base_K_up=1.25, res_up=2.8125, base_K_dn=1.75, res_dn=2.5625),
     "AD": dict(base_K_up=1.75, res_up=2.25, base_K_dn=1.25, res_dn=2.8125),
     "PAU": dict(plane="ocol", lr_tau=0.02, base_K_up=1.25, res_up=2.8125, base_K_dn=1.75, res_dn=2.5625),
+    # MAIN asymmetric arms (user-approved 12-06): layer rule ASYM_RULES[asym] picks (up base, up res, down base, down res)
+    "AS": dict(asym="early12"),
+    "ASP": dict(asym="early12", plane="ocol", lr_tau=0.02, plane_proj="down"),
 }
+# early layers (L <= 12): down dominates the L2 output error 3-10x (proj_eval: rel_out up/down L1 .010/.114, L3 .026/.124,
+# L9 .048/.135) -> up 1.0 + res 3.0 (L4 4.0) / down 2.0 + res 2.3125 (L4 4.33, the GLM production down pattern);
+# later layers (up ~ down: L33 .153/.169, L50 .183/.203) -> mild tilt 1.25 + 2.8125 / 1.75 + 2.5625 (the L33 control)
+ASYM_RULES = {"early12": lambda L: (1.0, 3.0, 2.0, 2.3125) if L <= 12 else (1.25, 2.8125, 1.75, 2.5625)}
+
+
+def install_patterns(D):
+    """Base 1.0 = (1, 0x0000) for the pattern tables (exllamav3 integer K=1 Viterbi; decoder widths need the entry).
+    Call in every process that encodes or DECODES an AS/ASP artifact (b2enc, ftp_eval_b2, proj_eval)."""
+    D.PATTERNS.setdefault(1.0, (1, 0x0000))
+
+
+def layer_cfg(cfg, L):
+    """Resolve a layer rule (asym) into base_K_up/res_up/base_K_dn/res_dn for layer L."""
+    c = dict(cfg)
+    if c.get("asym"):
+        c["base_K_up"], c["res_up"], c["base_K_dn"], c["res_dn"] = ASYM_RULES[c["asym"]](L)
+    return c
 
 
 def servable(cfg):
@@ -159,7 +181,10 @@ class PlaneHook:
         self._orig = self.NE.lr_detect
 
         def det(H, **kw):
-            V, info = plane_V(H, self.cfg)
+            pj = "up" if H.shape[0] == 8192 else "down"                 # up input = hidden 8192, down input = 4096
+            c = self.cfg if self.cfg["plane_proj"] in ("both", pj) else dict(BASE, rmax=self.cfg["rmax"])
+            V, info = plane_V(H, c)
+            info["proj"] = pj
             self.log.append(info)
             return V.to(H.device)
         self.NE.lr_detect = det
