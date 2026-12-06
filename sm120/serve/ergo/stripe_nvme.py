@@ -16,6 +16,8 @@ Existing shards are only read.
 
   python stripe_nvme.py [--serve /pool/jarrelscy/models/Ergo-NQ-serve] [--layers 1-63] [--jobs 4] [--w 5:13.1,1:6.8,3:6.8,4:6.4]
   python stripe_nvme.py --verify [--layers ...]     (re-reads every record and compares the payload with the source)
+  Other SSD setups: --out "/mnt/ssd{d}/ergo" --w 0:7.0,1:7.0,2:3.5 (drive id : measured GiB/s), then serve with the same
+  STRIPE / STRIPE_W (serve_ergo.sh).
 """
 import argparse, hashlib, json, os, struct, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -84,7 +86,7 @@ def job(serve, out, L, r, w, verify):
     T = time.time()
     try:
         if verify:
-            idx = json.load(open(f"{dirs[5]}/{idxn}")); bad = 0
+            idx = json.load(open(f"{dirs[next(iter(w))]}/{idxn}")); bad = 0
             sf = {d: os.open(f"{dirs[d]}/tp{r}.stripe", os.O_RDONLY) for d in w}
             for e in range(NE):
                 d, s_ = idx["map"][str(e)]

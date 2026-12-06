@@ -3,12 +3,61 @@
 Weights: https://huggingface.co/jarrelscy/Ergo-NestQuant-1.5-4bit (community quantization of
 [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo), not an Amazon release; Amazon Ergo Open-Weights License).
 
-## Serve (4x RTX PRO 6000 Blackwell, 96 GB each)
+## Quick start (4x RTX PRO 6000 Blackwell, 96 GB)
+
+You need 4x RTX PRO 6000 Blackwell (96 GB each), Docker with the NVIDIA container toolkit, about 256 GB of host RAM,
+about 650 GB free on fast NVMe, and the `hf` CLI (`pip install -U "huggingface_hub[cli]"`).
+
+```bash
+git clone -b ergo https://github.com/jarrelscy/nestquant && cd nestquant/sm120/serve/ergo
+export VLLM_API_KEY=choose-a-key
+./start_ergo.sh download /models/ergo     # ~633 GB, includes the DSpark draft
+./start_ergo.sh up /models/ergo           # first start takes 10-20 min (kernel build + weight load)
+curl -s localhost:8001/v1/chat/completions -H "Authorization: Bearer $VLLM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "local", "messages": [{"role": "user", "content": "Hello"}]}'
+./start_ergo.sh down                      # stop
+```
+
+The server speaks the OpenAI API and Anthropic `/v1/messages` on port 8001 (model names `ergo-nq` and `local`), with
+1M context and DSpark speculative decoding.
+
+## Tune for your SSDs
+
+Every long prefill and every hot-set swap reads 4-bit expert residuals from SSD. SSD read bandwidth sets the prefill
+speed. Decode is much less sensitive.
+
+1. **One drive, or one RAID-0 array:** download onto it. There is nothing else to do.
+2. **Several separate NVMe drives:** measure each drive, then make a stripe copy of the residuals (about 360 GB in
+   total). Each drive gets a share in proportion to its speed.
+
+   ```bash
+   # read speed of one drive in GiB/s (repeat for each drive, then delete the test file)
+   fio --name=rd --filename=/mnt/ssd0/fio.tmp --size=16G --direct=1 --rw=read --bs=4M --ioengine=libaio --iodepth=32 \
+       --runtime=20 --time_based
+   # stripe copy: {d} in the pattern is the drive id; the list is id:GiB/s for each drive
+   ./start_ergo.sh stripe /models/ergo "/mnt/ssd{d}/ergo" "0:7.0,1:7.0,2:3.5"
+   STRIPE="/mnt/ssd{d}/ergo" STRIPE_W="0:7.0,1:7.0,2:3.5" ./start_ergo.sh up /models/ergo
+   ```
+
+   Faster drives also get more read threads (8 for the fastest drive, the others in proportion). `DQ_THREADS`
+   (for example `0:8,1:8,2:4`) overrides this.
+3. **Optional:** `./start_ergo.sh shard /models/ergo /mnt/ssd0,/mnt/ssd1,/mnt/ssd2` spreads the per-layer shards over
+   the drives too. Decode reads these for hot-set swaps.
+4. **Host RAM:** `RING_RAM_GB` (default 33 per GPU, 132 GB in total) keeps part of the residuals in pinned RAM, so
+   fewer reads go to SSD. On a host with less than 256 GB, lower it, for example `RING_RAM_GB=16`. Prefill gets
+   slower. Decode does not change.
+5. **Check the log** (`docker logs ergo-nq`): look for `ergo LMPF ring reads from stripes` and `per-drive read queues`.
+   If it says `no stripe copy`, the first drive in `STRIPE_W` has no `layers/L1/tp0.idx.json`.
+
+For reference, the measured box has 4 drives at 13.1, 6.8, 6.8 and 6.4 GiB/s (`STRIPE_W=5:13.1,1:6.8,3:6.8,4:6.4`). It
+prefills 8K tokens at 1,341 tok/s and 64K at 2,201-2,371 tok/s.
+
+## Serve details (4x RTX PRO 6000 Blackwell, 96 GB each)
 
 ```bash
 ./start_ergo.sh download DIR           # hf download of the serve-ready repo (~633 GB, incl. the FP8 DSpark draft in DIR/draft)
 ./start_ergo.sh shard DIR /d1,/d2,...  # optional: spread the expert shards over several NVMe drives (sha256-checked copies)
-python3 stripe_nvme.py --serve DIR     # optional, recommended: speed-proportional stripe copy of the 4-bit residuals
+./start_ergo.sh stripe DIR PATTERN W   # optional, recommended: speed-proportional stripe copy of the 4-bit residuals
 ./start_ergo.sh up DIR                 # vllm/vllm-openai:amazon-fmr-ergo + NestQuant overlay, OpenAI API on :${PORT:-8001}
 ./start_ergo.sh down
 ```
@@ -22,8 +71,8 @@ Requirements:
   has 4 NVMe drives (6.4-13.1 GiB/s O_DIRECT each).
 - **Stripes** (`stripe_nvme.py`, `ERGO_STRIPE`): a second copy of the residuals, ~360 GB total, written to
   `/nvme{d}/ergonq2` with each expert placed by drive speed (`--w drive:GiB/s,...`, default = this box's drives 5,1,3,4).
-  `serve_ergo.sh` turns it on when `/nvme5/ergonq2/layers/L1/tp0.idx.json` exists. Without it, the ring reads the
-  per-layer shards and 8K prefill is slower. Adapt `--w` / `--out` and that check to your drive names.
+  `serve_ergo.sh` turns it on when the first drive of `STRIPE_W` has `layers/L1/tp0.idx.json` under the `STRIPE`
+  pattern. Without it, the ring reads the per-layer shards and 8K prefill is slower. See "Tune for your SSDs" above.
 - An API key: `VLLM_API_KEY` from the environment (or a `.env` / `~/.bashrc` export, read at start, never committed).
   `serve_ergo.sh` refuses to start without one (`NO_AUTH=1` overrides). Both `Authorization: Bearer` and `x-api-key`
   (Anthropic clients) are accepted.

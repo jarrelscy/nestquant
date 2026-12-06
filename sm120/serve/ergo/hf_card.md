@@ -18,6 +18,57 @@ tags:
 
 # Ergo NestQuant 1.5/4
 
+## Quick start (4x RTX PRO 6000 Blackwell, 96 GB)
+
+You need 4x RTX PRO 6000 Blackwell (96 GB each), Docker with the NVIDIA container toolkit, about 256 GB of host RAM,
+about 650 GB free on fast NVMe, and the `hf` CLI (`pip install -U "huggingface_hub[cli]"`).
+
+```bash
+git clone -b ergo https://github.com/jarrelscy/nestquant && cd nestquant/sm120/serve/ergo
+export VLLM_API_KEY=choose-a-key
+./start_ergo.sh download /models/ergo     # ~633 GB, includes the DSpark draft
+./start_ergo.sh up /models/ergo           # first start takes 10-20 min (kernel build + weight load)
+curl -s localhost:8001/v1/chat/completions -H "Authorization: Bearer $VLLM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model": "local", "messages": [{"role": "user", "content": "Hello"}]}'
+./start_ergo.sh down                      # stop
+```
+
+The server speaks the OpenAI API and Anthropic `/v1/messages` on port 8001 (model names `ergo-nq` and `local`), with
+1M context and DSpark speculative decoding.
+
+## Tune for your SSDs
+
+Every long prefill and every hot-set swap reads 4-bit expert residuals from SSD. SSD read bandwidth sets the prefill
+speed. Decode is much less sensitive.
+
+1. **One drive, or one RAID-0 array:** download onto it. There is nothing else to do.
+2. **Several separate NVMe drives:** measure each drive, then make a stripe copy of the residuals (about 360 GB in
+   total). Each drive gets a share in proportion to its speed.
+
+   ```bash
+   # read speed of one drive in GiB/s (repeat for each drive, then delete the test file)
+   fio --name=rd --filename=/mnt/ssd0/fio.tmp --size=16G --direct=1 --rw=read --bs=4M --ioengine=libaio --iodepth=32 \
+       --runtime=20 --time_based
+   # stripe copy: {d} in the pattern is the drive id; the list is id:GiB/s for each drive
+   ./start_ergo.sh stripe /models/ergo "/mnt/ssd{d}/ergo" "0:7.0,1:7.0,2:3.5"
+   STRIPE="/mnt/ssd{d}/ergo" STRIPE_W="0:7.0,1:7.0,2:3.5" ./start_ergo.sh up /models/ergo
+   ```
+
+   Faster drives also get more read threads (8 for the fastest drive, the others in proportion). `DQ_THREADS`
+   (for example `0:8,1:8,2:4`) overrides this.
+3. **Optional:** `./start_ergo.sh shard /models/ergo /mnt/ssd0,/mnt/ssd1,/mnt/ssd2` spreads the per-layer shards over
+   the drives too. Decode reads these for hot-set swaps.
+4. **Host RAM:** `RING_RAM_GB` (default 33 per GPU, 132 GB in total) keeps part of the residuals in pinned RAM, so
+   fewer reads go to SSD. On a host with less than 256 GB, lower it, for example `RING_RAM_GB=16`. Prefill gets
+   slower. Decode does not change.
+5. **Check the log** (`docker logs ergo-nq`): look for `ergo LMPF ring reads from stripes` and `per-drive read queues`.
+   If it says `no stripe copy`, the first drive in `STRIPE_W` has no `layers/L1/tp0.idx.json`.
+
+For reference, the measured box has 4 drives at 13.1, 6.8, 6.8 and 6.4 GiB/s (`STRIPE_W=5:13.1,1:6.8,3:6.8,4:6.4`). It
+prefills 8K tokens at 1,341 tok/s and 64K at 2,201-2,371 tok/s.
+
+## About
+
 [Amazon Ergo](https://huggingface.co/Amazon-FMR/Ergo) (1.1T-parameter MoE, 55B active, 1M context) with its routed
 experts re-quantized by **NestQuant** into a nested 1.5-bit / 4-bit code. It runs on **4x RTX PRO 6000 Blackwell
 (96 GB)** with the full 1M-token context:
@@ -87,7 +138,7 @@ git clone -b ergo https://github.com/jarrelscy/nestquant && cd nestquant/sm120/s
 It runs the official `vllm/vllm-openai:amazon-fmr-ergo` image (Ergo chat template, reasoning and tool parsers, strict
 thinking) with a bind-mounted overlay that swaps in the NestQuant expert kernels, and DSpark speculative decoding with
 the FP8 draft in `draft/`. An optional speed-proportional stripe copy of the residuals (`stripe_nvme.py`, ~360 GB)
-speeds up short prefills; its drive layout is box-specific (see the README). Knobs (env): `NHOT` (4-bit slots per layer), `MAXLEN`, `MNBT` (prefill chunk),
+speeds up short prefills; see "Tune for your SSDs" above. Knobs (env): `NHOT` (4-bit slots per layer), `MAXLEN`, `MNBT` (prefill chunk),
 `LMPFW_MIN` (smallest chunk that runs at 4 bits), `SPEC_K` (draft tokens; empty = no draft), `RING_RAM_GB`, `PORT`; see
 `serve_ergo.sh` and the [README](https://github.com/jarrelscy/nestquant/tree/ergo/sm120/serve/ergo) (final config, open
 items).

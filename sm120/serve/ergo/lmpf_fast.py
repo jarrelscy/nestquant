@@ -580,7 +580,7 @@ def make(EN):
             ix = s.sidx.get(L)
             if ix is None:
                 import json
-                d0 = sorted(int(k) for k in s.sw)[0] if s.sw else 5
+                d0 = sorted(int(k) for k in s.sw)[0] if s.sw else int(os.environ.get("ERGO_STRIPE_D0", "5"))
                 ix = json.load(open(s.stripe.format(d=d0) + f"/layers/L{L}/tp{s.rt.rank}.idx.json"))
                 assert ix["row"] == ROW and ix["ups"] == UPS, ("ERGO_STRIPE row geometry", L, ix["row"], ROW)
                 s.sidx[L] = ix; s.sw = ix["w"]

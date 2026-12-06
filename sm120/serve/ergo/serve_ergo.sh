@@ -10,6 +10,9 @@
 #      LMPF (1/0), LMPF_MIN, LMPFW (1: windowed layer-major prefill), HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ..."),
 #      SPEC (speculative-config JSON; adds --draft-kv-pool) or SPEC_K (DSpark draft tokens; DRAFT, DRAFT_SAMPLE, REJECT,
 #      DRAFT_POOL_FRAC), CG (compilation-config JSON)
+#      SSD layout: STRIPE (stripe dir pattern, {d} = drive id; stripe_nvme.py --out), STRIPE_W (drive:GiB/s list;
+#      stripe_nvme.py --w, also sizes the per-drive read threads unless DQ_THREADS is set), RING_RAM_GB (pinned RAM tier
+#      per rank for the prefill ring)
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NQ=${NQ:-$(cd "$HERE/../../.." && pwd)}
@@ -40,9 +43,18 @@ if [ ! -s "$BUILD/inc/cusparse.h" ]; then
   docker run --rm --entrypoint bash -v "$BUILD":/ergobuild "$IMG" -c 'mkdir -p /ergobuild/inc; S=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include
     for f in $(cd $S && find . -maxdepth 1 -name "*.h" -printf "%f\n"); do [ -e /usr/local/cuda/include/$f ] || cp $S/$f /ergobuild/inc/; done'
 fi
+# SSD layout: stripe copy of the 4-bit residuals (stripe_nvme.py). Defaults = the measured box (drives 5,1,3,4).
+STRIPE=${STRIPE:-/nvme{d}/ergonq2}
+STRIPE_W=${STRIPE_W:-5:13.1,1:6.8,3:6.8,4:6.4}
+STRIPE_IDS=$(echo "$STRIPE_W" | tr ',' '\n' | cut -d: -f1)
+# per-drive read threads: 8 for the fastest drive, the others in proportion to speed (min 2) = 5:8,1:4,3:4,4:4 by default
+DQ_THREADS=${DQ_THREADS:-$(echo "$STRIPE_W" | awk -F'[:,]' '{m=0; for(i=2;i<=NF;i+=2) if($i>m) m=$i; s="";
+  for(i=1;i<=NF;i+=2){t=int(8*$(i+1)/m+0.5); if(t<2) t=2; s=s (s==""?"":",") $i ":" t} print s}')}
 if [ -z "${MOUNTS+x}" ]; then
   MOUNTS=""
   for d in /nvme1 /nvme3 /nvme4 /nvme5 /pool/jarrelscy/models; do [ -d $d ] && MOUNTS="$MOUNTS -v $d:$d:ro"; done
+  for i in $STRIPE_IDS; do sd="${STRIPE//\{d\}/$i}"; top="/$(echo "$sd" | cut -d/ -f2)"
+    case " $MOUNTS " in *" -v $top:$top:ro "*) ;; *) [ -d "$sd" ] && MOUNTS="$MOUNTS -v $sd:$sd:ro";; esac; done
 fi
 docker rm -f $NAME >/dev/null 2>&1 || true
 KV=( --kv-cache-dtype fp8 --kv-cache-dtype-skip-layers sliding_window )
@@ -110,10 +122,11 @@ if [ "${PF_PROD:-1}" = 1 ]; then
   # (next-turn divergence just before the prompt end: Anthropic <total_tokens> line). ergo_lmpf_engine.py, CPU test
   # test_pcache_hold_cpu.py.
   PFD="$PFD -e ERGO_LMPFW_HOLD=${LMPFW_HOLD:-1} -e ERGO_LMPFW_HOLD_MAX_S=${LMPFW_HOLD_MAX_S:-120} -e ERGO_PC_LOOKBACK=${PC_LOOKBACK:-256}"
-  if ls /nvme5/ergonq2/layers/L1/tp0.idx.json >/dev/null 2>&1; then
-    PFD="$PFD -e ERGO_STRIPE=/nvme{d}/ergonq2 -e ERGO_LMPF_DQ=1"
+  s0="${STRIPE//\{d\}/$(echo "$STRIPE_IDS" | head -1)}"
+  if ls "$s0/layers/L1/tp0.idx.json" >/dev/null 2>&1; then
+    PFD="$PFD -e ERGO_STRIPE=$STRIPE -e ERGO_STRIPE_D0=$(echo "$STRIPE_IDS" | head -1) -e ERGO_LMPF_DQ=1 -e ERGO_LMPF_DQ_THREADS=$DQ_THREADS"
   else
-    echo "note: no stripe copy (/nvme{d}/ergonq2, stripe_nvme.py): ring reads from the per-layer shards, slower 8K prefill"
+    echo "note: no stripe copy ($STRIPE, stripe_nvme.py): ring reads from the per-layer shards, slower 8K prefill"
   fi
   EXTRA_ENV="$PFD $EXTRA_ENV"
 fi
