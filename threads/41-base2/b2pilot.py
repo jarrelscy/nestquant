@@ -228,7 +228,7 @@ def jobs(stage):
         for which in ("arm", "ctl"):
             for st in ("b", "b2"):
                 wm.append(f"wm_{which}_{st}")
-                J.append(dict(name=wm[-1], out=f"{ROOT}/wm/{which}_{st}/session_0.json", after="wm_pick", cwd=HERE,
+                J.append(dict(name=wm[-1], out=f"{ROOT}/wm/{which}_{st}/session_0.json", after="wm_pick" if which == "arm" else "", cwd=HERE,
                               cmd=[PY, f"{HERE}/b2wm.py", "run", which, st], est_s=5000))
         J.append(dict(name="wm_report", out=f"{ROOT}/wm/kl.txt", after=",".join(wm), cpu=True, est_s=120, cwd=HERE,
                       cmd=[PY, f"{HERE}/b2wm.py", "report"]))

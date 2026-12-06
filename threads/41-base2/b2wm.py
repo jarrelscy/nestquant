@@ -21,6 +21,7 @@ ROOT = "/data/Jarrel/ergo-nq/base2"
 WORK = "/pool/jarrelscy/ergo-nq-base2"
 CAMPAIGN = "/pool/jarrelscy/ergo-nq-work"
 KLISO = "/data/Jarrel/ergo-nq/decode/kliso"
+PILOT_LAYERS = (3, 9, 33)
 
 
 def pick():
@@ -68,13 +69,15 @@ def pick():
 
 
 def run(which, st):
-    w = json.load(open(f"{ROOT}/wm/winner.json"))
-    sw = {int(L): arm for L, arm in w["swap"].items()}
-    if not sw:
-        print("no layer improved in the gates: nothing to swap"); sys.exit(0)
-    d = ";".join(f"{L}={WORK}/{arm}" if which == "arm" else f"{L}={CAMPAIGN}" for L, arm in sorted(sw.items()))
+    # ctl: every pilot layer from the campaign through the dense path (independent of the winner -> can run early);
+    # arm: the winner per layer, the campaign (dense) on the other pilot layers -> arm - ctl exactly paired
+    sw = {}
+    if which == "arm":
+        w = json.load(open(f"{ROOT}/wm/winner.json"))
+        sw = {int(L): arm for L, arm in w["swap"].items()}
+    d = ";".join(f"{L}={WORK}/{sw[L]}" if L in sw else f"{L}={CAMPAIGN}" for L in PILOT_LAYERS)
     cmd = [PY, f"{HERE}/tf_b2.py", "--gen-cap", "768", "--streams", st, "--swap-dir", d,
-           "--swap-layers", ",".join(map(str, sorted(sw))), "--out", f"{ROOT}/wm/{which}"]
+           "--swap-layers", ",".join(map(str, PILOT_LAYERS)), "--out", f"{ROOT}/wm/{which}"]
     print(" ".join(cmd), flush=True)
     sys.exit(subprocess.call(cmd))
 
