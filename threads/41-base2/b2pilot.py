@@ -41,12 +41,12 @@ B_ARMS = ("P", "PL0", "PF", "PFL0")
 SCALE_EXTRA = "scale:base:2:0.84,scale:base:2:1.19"
 PROJ_EXTRA = "proj:base:2:up,proj:base:2:down,proj:base:4:up,proj:base:4:down"
 PROJ_LAYERS = (3, 9, 33, 50)
-SENS2_LAYERS = (1, 14, 20, 27, 40, 47, 60)                  # trimmed sweep (~1.9 GPU-h); 3/9/33/50 come from "proj"
+SENS2_LAYERS = (1, 20, 47)                                  # trimmed to ~2 GPU-h at the measured fp32 ftp speed
 P2_ARMS = os.environ.get("B2_ARMS", "AS@3+9+33,ASP@3+9,P@9+33,PF@9+33")                   # pilot2 arms; "X@33+50" = arm X only at those layers   # emulated base 1.75 / 1.25 (iid RD: rel-MSE 0.097 / 0.194 vs 0.137)
 N_SCREEN = 16
 ENC_S = 38.7                             # s/expert/GPU, campaign median (timing/enc.json, 504 chunks, 1 worker/GPU)
-FTP_S = 0.227                            # s per arm x window x downstream layer, fp32 all (12-06 N3 lane, shared GPU)
-DEC_S = 90.0                             # s per decoded arm-level per layer (256 experts, load + decode)
+FTP_S = 0.55                             # s per arm x window x downstream layer, fp32 all (measured 12-06 proj_L*: 9 arms, 16 win)
+DEC_S = 137.0                            # s per decoded arm-level per layer (measured proj_L50: 8 arms 1098 s)
 
 
 def mem_avail_gb():
