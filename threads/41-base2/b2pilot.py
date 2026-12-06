@@ -1,0 +1,243 @@
+"""T41 base2 pilot driver: stages, GPU queue (1 worker per GPU), resume from files, cost estimates.
+
+    PY=/data/Jarrel/nqenv/bin/python
+    $PY b2pilot.py plan                                   # CPU: every job of every stage + GPU-hour estimate, input checks
+    $PY b2pilot.py run --stage sens   --gpus 0,1,2,3      # fp32 single-layer sensitivity sweep, existing artifacts only
+    $PY b2pilot.py run --stage A      --gpus 0,1,2,3      # screen: 16 experts/layer x screen arms, local held-out metrics
+    $PY b2pilot.py run --stage fisher --gpus 0,1,2,3      # downstream Fisher rows (needed by F / PF / PFL0)
+    $PY b2pilot.py run --stage A2     --gpus 0,1,2,3      # screen of the Fisher arms
+    $PY b2pilot.py run --stage B      --gpus 0,1,2,3      # 256-expert re-encode of the stage-B arms at the pilot layers
+    $PY b2pilot.py run --stage gate   --gpus 0,1,2,3      # ftp_eval --fp32 all per layer: base + B arms at L2 and L4
+    $PY b2pilot.py status                                 # progress per stage
+    touch /data/Jarrel/ergo-nq/base2/STOP                 # drain: no new launches
+
+Guards: a GPU is used only if nvidia-smi shows < --max-used GiB used on it (another agent's job = skip it); no launch
+below --min-avail GB host MemAvailable (box rule 45 GB + margin).  Everything is idempotent: encode workers skip
+existing experts, evals/gates skip existing outputs.
+"""
+import argparse, glob, hashlib, json, os, subprocess, sys, time
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import b2lib as B
+
+PY = "/data/Jarrel/nqenv/bin/python"
+T40 = os.path.join(os.path.dirname(HERE), "40-ergo")
+FTP = "/data/Jarrel/ergo-nq/nq/threads/40-ergo/ftp_eval.py"   # main worktree copy: has --fp32/--wins (uncommitted, 12-06)
+ROOT = "/data/Jarrel/ergo-nq/base2"                             # logs, evals, gates (small)
+WORK = "/pool/jarrelscy/ergo-nq-base2"                           # arm experts + fisher rows (big)
+CAMPAIGN = "/pool/jarrelscy/ergo-nq-work"
+CAP = "/pool/jarrelscy/ergo-nq-cap"
+
+LAYERS = (9, 33, 50)                     # early (sliding, not global: L11 is), the PV/ftp reference layer, late
+SENS_LAYERS = (1, 3, 6, 9, 14, 20, 27, 33, 40, 47, 54, 60)
+WINS = "51,56,3,57,1,0,2,4,8,12,16,20,24,30,40,62"   # = the 12-06 fp32 N3 set (6 hard + 10 spread; 32,735 tokens)
+SCREEN_ARMS = ("P", "PL0", "PL15", "O", "R2", "L0", "L15")
+SCREEN_ARMS_F = ("F", "PF")
+B_ARMS = ("P", "PL0", "PF", "PFL0")
+SCALE_EXTRA = "scale:base:2:0.84,scale:base:2:1.19"   # emulated base 1.75 / 1.25 (iid RD: rel-MSE 0.097 / 0.194 vs 0.137)
+N_SCREEN = 16
+ENC_S = 38.7                             # s/expert/GPU, campaign median (timing/enc.json, 504 chunks, 1 worker/GPU)
+FTP_S = 0.227                            # s per arm x window x downstream layer, fp32 all (12-06 N3 lane, shared GPU)
+DEC_S = 90.0                             # s per decoded arm-level per layer (256 experts, load + decode)
+
+
+def mem_avail_gb():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) / 2**20
+    return 0.0
+
+
+def gpu_used_gib():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout
+        return {int(a): float(b) / 1024 for a, b in (l.split(",") for l in out.strip().splitlines())}
+    except Exception:
+        return {}
+
+
+def screen_experts(L, n=N_SCREEN):
+    """n experts spread over the routing-load quantiles of layer L (capture loads, both ranks)."""
+    ld = sum(np.array(json.load(open(f"{CAP}/L{L}/r{r}.done.json"))["load"]) for r in (0, 1))
+    o = np.argsort(ld)
+    return sorted(int(o[int(round(q))]) for q in np.linspace(0, 255, n))
+
+
+def fisher_ready():
+    return os.path.exists(f"{WORK}/fisher/meta.json")
+
+
+# ------------------------------------------------------------------------------------------------ jobs
+def jobs(stage):
+    """-> list of dict(name, cmd, out (exists = done), est_s)."""
+    J = []
+    if stage in ("A", "A2"):
+        arms = SCREEN_ARMS if stage == "A" else SCREEN_ARMS_F
+        for L in LAYERS:
+            el = ",".join(map(str, screen_experts(L)))
+            for arm in arms:
+                d = f"{WORK}/{arm}/L{L}/experts"
+                todo = [e for e in el.split(",") if not os.path.exists(f"{d}/E{e}.pt")]
+                J.append(dict(name=f"encA_{arm}_L{L}", out=None if todo else f"{d}/E{el.split(',')[-1]}.pt",
+                              cmd=[PY, f"{HERE}/b2enc.py", "--arm", arm, "--layer", str(L), "--expert-list", el,
+                                   "--work", WORK], est_s=len(todo) * ENC_S, cwd=HERE))
+            for arm in ("base",) + arms:
+                w = CAMPAIGN if arm == "base" else f"{WORK}/{arm}"
+                J.append(dict(name=f"evalA_{arm}_L{L}", out=f"{ROOT}/screen/{arm}_L{L}.json", after=f"encA_{arm}_L{L}",
+                              cmd=[PY, f"{T40}/pilot_eval.py", "--work", w, "--layer", str(L), "--experts", el,
+                                   "--tag", arm], stdout=f"{ROOT}/screen/{arm}_L{L}.json", est_s=N_SCREEN * 6, cwd=T40))
+    elif stage == "fisher":
+        for r in (0, 1):
+            J.append(dict(name=f"fisher_r{r}", out=f"{WORK}/fisher/done.r{r}.o0.full",
+                          cmd=[PY, f"{HERE}/fisher_cap.py", "--rank", str(r), "--stride", "8", "--offset", "0",
+                               "--batch", "16", "--lmin", "1", "--out", f"{WORK}/fisher"],
+                          est_s=112 * 0.054 * 64 * 8 + 7 * 64 * 9, cwd=HERE, touch_when_done=True))
+        J.append(dict(name="fisher_merge", out=f"{WORK}/fisher/meta.json", after="fisher_r0,fisher_r1", cpu=True,
+                      cmd=[PY, f"{HERE}/fisher_cap.py", "--merge", "--out", f"{WORK}/fisher"], est_s=60, cwd=HERE))
+    elif stage == "B":
+        for arm in B_ARMS:
+            for L in LAYERS:
+                for a, b in ((0, 128), (128, 256)):                    # 2 chunks per layer: 4 GPUs stay busy
+                    d = f"{WORK}/{arm}/L{L}/experts"
+                    n = sum(not os.path.exists(f"{d}/E{e}.pt") for e in range(a, b))
+                    J.append(dict(name=f"encB_{arm}_L{L}_{a}", out=None if n else f"{d}/E{b - 1}.pt",
+                                  cmd=[PY, f"{HERE}/b2enc.py", "--arm", arm, "--layer", str(L), "--experts", f"{a}:{b}",
+                                       "--work", WORK], est_s=n * ENC_S, cwd=HERE))
+    elif stage == "gate":
+        arms = ",".join([f"base={CAMPAIGN}"] + [f"{a}={WORK}/{a}" for a in B_ARMS])
+        for L in LAYERS:
+            n_arms = 1 + 2 * (1 + len(B_ARMS)) + 2
+            J.append(dict(name=f"gate_L{L}", out=f"{ROOT}/gates/ftp_L{L}.json", cwd=os.path.dirname(FTP),
+                          cmd=[PY, FTP, "--layer", str(L), "--arms", arms, "--levels", "2,4", "--wins", WINS,
+                               "--fp32", "all", "--moe-windows", "16", "--extra", SCALE_EXTRA,
+                               "--out", f"{ROOT}/gates/ftp_L{L}.json"],
+                          est_s=n_arms * 16 * (63 - L) * FTP_S + (n_arms - 1) * DEC_S + 60))
+    elif stage == "sens":
+        for L in SENS_LAYERS:
+            J.append(dict(name=f"sens_L{L}", out=f"{ROOT}/sens/ftp_L{L}.json", cwd=os.path.dirname(FTP),
+                          cmd=[PY, FTP, "--layer", str(L), "--arms", f"base={CAMPAIGN}", "--levels", "2,4",
+                               "--wins", WINS, "--fp32", "all", "--moe-windows", "16", "--extra", SCALE_EXTRA,
+                               "--out", f"{ROOT}/sens/ftp_L{L}.json"],
+                          est_s=5 * 16 * (63 - L) * FTP_S + 4 * DEC_S + 60))
+    else:
+        raise SystemExit(f"unknown stage {stage}")
+    return J
+
+
+def is_done(j):
+    o = j.get("out")
+    if not (o and os.path.exists(o) and os.path.getsize(o) > 0):
+        return False
+    try:
+        if j["name"].startswith("evalA"):                    # pilot_eval: one JSON line per expert
+            return sum(l.startswith("{") for l in open(o)) >= N_SCREEN
+        if j["name"].startswith(("gate", "sens")):
+            json.load(open(o))
+    except Exception:
+        return False
+    return True
+
+
+def plan(a):
+    tot = {}
+    print(f"ftp_eval: {FTP} sha256 {hashlib.sha256(open(FTP, 'rb').read()).hexdigest()[:16]}  (needs --fp32/--wins)")
+    for st in ("sens", "A", "fisher", "A2", "B", "gate"):
+        try:
+            J = jobs(st)
+        except FileNotFoundError as e:
+            print(f"[{st}] missing input: {e}"); continue
+        s = sum(j["est_s"] for j in J if not is_done(j))
+        tot[st] = s / 3600
+        print(f"\n[{st}] {len(J)} jobs, {sum(is_done(j) for j in J)} done, est {s / 3600:.1f} GPU-h left")
+        for j in J[:a.show]:
+            print(f"   {'DONE ' if is_done(j) else '     '}{j['name']:22s} {j['est_s'] / 60:6.1f} min  {' '.join(j['cmd'][1:])[:220]}")
+        if len(J) > a.show:
+            print(f"   ... {len(J) - a.show} more")
+    full = 16128 * ENC_S / 3600
+    print(f"\nPILOT total est {sum(tot.values()):.1f} GPU-h ({sum(tot.values()) / 4:.1f} h wall on 4 GPUs): "
+          + ", ".join(f"{k} {v:.1f}" for k, v in tot.items()))
+    print(f"FULL re-encode (16,128 experts, 1 worker/GPU @ {ENC_S} s): {full:.0f} GPU-h = {full / 4:.0f} h on 4 GPUs, "
+          f"{full / 2:.0f} h on 2; + fisher stride 4 both ranks ~{2 * 3.96:.0f} GPU-h; + fin_layer ~1 min/layer")
+    print(f"host MemAvailable {mem_avail_gb():.1f} GB; GPU used GiB {gpu_used_gib()}")
+
+
+def run(a):
+    os.makedirs(f"{ROOT}/logs", exist_ok=True)
+    for d in ("screen", "gates", "sens"):
+        os.makedirs(f"{ROOT}/{d}", exist_ok=True)
+    if a.stage in ("A2", "B") and any(x in ("F", "PF", "PFL0") for x in (SCREEN_ARMS_F if a.stage == "A2" else B_ARMS)) \
+            and not fisher_ready():
+        sys.exit("fisher arms need the Fisher rows first: run --stage fisher")
+    J_all = jobs(a.stage)
+    names = {j["name"] for j in J_all}
+    J = [j for j in J_all if not is_done(j)]
+    gpus = [int(g) for g in a.gpus.split(",")]
+    running = {}                                                    # gpu -> (job, Popen)
+    finished = set(j["name"] for j in J_all if is_done(j))
+    print(f"{time.strftime('%H:%M:%S')} stage {a.stage}: {len(J)} jobs on GPUs {gpus}", flush=True)
+    while J or running:
+        for g, (j, p) in list(running.items()):
+            if p.poll() is not None:
+                rc = p.returncode
+                print(f"{time.strftime('%H:%M:%S')} {j['name']} gpu{g} rc {rc}", flush=True)
+                if rc == 0:
+                    finished.add(j["name"])
+                    if j.get("touch_when_done"):
+                        open(j["out"], "w").write("ok\n")
+                del running[g]
+        if os.path.exists(f"{ROOT}/STOP"):
+            if not running:
+                print("STOP: drained"); return
+            time.sleep(10); continue
+        used = gpu_used_gib()
+        for g in gpus:
+            if g in running or not J:
+                continue
+            ready = [j for j in J if all(x in finished or x not in names for x in filter(None, j.get("after", "").split(",")))]
+            if not ready:
+                break
+            if used.get(g, 0) > a.max_used:
+                continue
+            if mem_avail_gb() < a.min_avail:
+                print(f"{time.strftime('%H:%M:%S')} hold: MemAvailable {mem_avail_gb():.1f} GB", flush=True); break
+            j = ready[0]; J.remove(j)
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="" if j.get("cpu") else str(g))
+            log = open(f"{ROOT}/logs/{j['name']}.log", "a")
+            out = open(j["stdout"], "w") if j.get("stdout") else log
+            p = subprocess.Popen(j["cmd"], cwd=j["cwd"], env=env, stdout=out, stderr=log)
+            running[g] = (j, p)
+            print(f"{time.strftime('%H:%M:%S')} launch {j['name']} gpu{g} pid {p.pid} (est {j['est_s'] / 60:.0f} min)", flush=True)
+        time.sleep(15)
+    print(f"{time.strftime('%H:%M:%S')} stage {a.stage} DONE", flush=True)
+
+
+def status(a):
+    for st in ("sens", "A", "fisher", "A2", "B", "gate"):
+        try:
+            J = jobs(st)
+        except FileNotFoundError:
+            continue
+        print(f"[{st}] {sum(is_done(j) for j in J)}/{len(J)} done")
+    for arm in sorted(set(SCREEN_ARMS + SCREEN_ARMS_F + B_ARMS)):
+        n = {L: len(glob.glob(f"{WORK}/{arm}/L{L}/experts/E*.pt")) for L in LAYERS}
+        if any(n.values()):
+            print(f"   {arm:5s} experts {n}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["plan", "run", "status"])
+    ap.add_argument("--stage", default="A")
+    ap.add_argument("--gpus", default="0,1,2,3")
+    ap.add_argument("--max-used", type=float, default=8.0, help="skip a GPU with more GiB already in use")
+    ap.add_argument("--min-avail", type=float, default=50.0)
+    ap.add_argument("--show", type=int, default=6)
+    a = ap.parse_args()
+    {"plan": plan, "run": run, "status": status}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
