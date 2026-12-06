@@ -204,17 +204,24 @@ def jobs(stage):
                     J.append(enc[-1])
             if name == arms[min(1, len(arms) - 1)][0] and not placed:     # Fisher pass right after the 2 main arms
                 J += fis_jobs; placed = True
+        # gates per layer and arm group (asymmetric-base group first, so its results land without waiting for P / PF);
+        # L3 keeps its original name (already running / done as gate2_L3 with AS + ASP)
+        groups = [("", [n for n, _ in arms if B.arm_cfg(n).get("asym")]), ("b", [n for n, _ in arms if not B.arm_cfg(n).get("asym")])]
         for L in sorted({L for _, Ls in arms for L in Ls}):
-            al = [n for n, Ls in arms if L in Ls]
-            na = 1 + 2 * (1 + len(al))
-            J.append(dict(name=f"gate2_L{L}", out=f"{ROOT}/gates/ftp2_L{L}.json", cwd=HERE, env=FTP_ENV,
-                          after=",".join(j["name"] for j in enc if j["L"] == L),
-                          cmd=[PY, FTP, "--layer", str(L), "--arms", ",".join([f"base={CAMPAIGN}"] + [f"{n}={WORK}/{n}" for n in al]),
-                               "--levels", "2,4", "--wins", WINS, "--fp32", "all", "--moe-windows", "16",
-                               "--out", f"{ROOT}/gates/ftp2_L{L}.json"],
-                          est_s=na * 16 * (63 - L) * FTP_S + (na - 1) * DEC_S + 60))
+            for gname, members in groups:
+                al = [n for n, Ls in arms if L in Ls and n in members]
+                if not al:
+                    continue
+                na = 1 + 2 * (1 + len(al))
+                tag = f"gate2{gname}_L{L}"
+                J.append(dict(name=tag, out=f"{ROOT}/gates/ftp2{gname}_L{L}.json", cwd=HERE, env=FTP_ENV,
+                              after=",".join(j["name"] for j in enc if j["L"] == L and any(f"enc2_{n}_" in j["name"] for n in al)),
+                              cmd=[PY, FTP, "--layer", str(L), "--arms", ",".join([f"base={CAMPAIGN}"] + [f"{n}={WORK}/{n}" for n in al]),
+                                   "--levels", "2,4", "--wins", WINS, "--fp32", "all", "--moe-windows", "16",
+                                   "--out", f"{ROOT}/gates/ftp2{gname}_L{L}.json"],
+                              est_s=na * 16 * (63 - L) * FTP_S + (na - 1) * DEC_S + 60))
         # whole-model KL check (b2wm.py): winner's layers swapped into the offline decode engine, 4 tf runs ~85 min each
-        gates = [j["name"] for j in J if j["name"].startswith("gate2_")]
+        gates = [j["name"] for j in J if j["name"].startswith("gate2")]
         J.append(dict(name="wm_pick", out=f"{ROOT}/wm/winner.json", after=",".join(gates), cpu=True, est_s=10, cwd=HERE,
                       cmd=[PY, f"{HERE}/b2wm.py", "pick"]))
         wm = []
@@ -322,7 +329,7 @@ def run(a):
                 print(f"{time.strftime('%H:%M:%S')} hold: MemAvailable {mem_avail_gb():.1f} GB", flush=True); break
             if ergo_container():
                 print(f"{time.strftime('%H:%M:%S')} hold: an ergo-nq container is running", flush=True); break
-            ready.sort(key=lambda j: not j["name"].startswith(("gate2_", "wm_")))   # results first
+            ready.sort(key=lambda j: not j["name"].startswith(("gate2", "wm_")))   # results first
             j = ready[0]; J.remove(j)
             if mem_avail_gb() < a.min_avail:
                 J.insert(0, j); break

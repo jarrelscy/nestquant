@@ -1,7 +1,7 @@
 """T41 base2 whole-model KL check (protocol of /data/Jarrel/ergo-nq/decode/kliso, PROGRESS "Decode KL isolation"):
 the winning pilot arm's re-encoded layers swapped into the offline decode engine, everything else the current release.
 
-    python b2wm.py pick                    # gates/ftp2_L*.json -> wm/winner.json (adopt rule; best arm even if none passes)
+    python b2wm.py pick                    # gates/ftp2*_L*.json -> wm/winner.json (adopt rule; best arm even if none passes)
     python b2wm.py run <ctl|arm> <b|b2>    # tf_b2.py --gen-cap 768 --streams <st>, swapped layers = winner's layers,
                                            #   from the arm dir (arm) or the campaign WORK (ctl = same dense path, current
                                            #   encode) -> wm/<ctl|arm>_<st>/seq/*.npz
@@ -24,7 +24,7 @@ KLISO = "/data/Jarrel/ergo-nq/decode/kliso"
 def pick():
     import glob, re
     per = {}
-    for f in glob.glob(f"{ROOT}/gates/ftp2_L*.json"):
+    for f in glob.glob(f"{ROOT}/gates/ftp2*_L*.json"):
         d = json.load(open(f)); L = d["layer"]
         pw = {n: np.array(v["per_window"]) for n, v in d["kl"].items()}
         for n in pw:
