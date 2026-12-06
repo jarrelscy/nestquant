@@ -1,0 +1,44 @@
+1c1,7
+< """Decode KL isolation B / B2 (2026-12-06): teacher-force the SAME decoded traces through the offline decode engine's
+---
+> """[T41 base2 copy of /data/Jarrel/ergo-nq/decode/kliso/tf_engine.py (12-06) + --swap-dir/--swap-layers: those layers' routed
+> experts come from an arm work dir (WORK/<arm>/L{L}/experts/E*.pt), decoded densely by the Python reference decoder
+> (nqe.decode_expert, the same decode ftp_eval gates use) at the stream's level per expert (b: all L4; b2: L4 for the
+> decode tier plan's resident experts, else L2), then run through the native-expert dense GEMM path (DenseNative).
+> One stream per run when swapping.  Control = the same layers swapped from the campaign WORK (paired arm - control).]
+> 
+> Decode KL isolation B / B2 (2026-12-06): teacher-force the SAME decoded traces through the offline decode engine's
+30a37
+> ap.add_argument("--swap-dir", default=""); ap.add_argument("--swap-layers", default="")
+31a39,40
+> SWAP = {int(x) for x in a.swap_layers.split(",") if x}
+> assert not SWAP or (a.swap_dir and len(a.streams.split(",")) == 1), "swap: --swap-dir and exactly one stream per run"
+149a159,175
+> class DenseNQ:
+>     """an arm's experts of layer L, Python-reference decoded (bit-exact vs the kernels' decode), bf16, per-expert level."""
+>     def __init__(self, L, levels):
+>         import nqe
+>         nqe.D.PATTERNS.setdefault(1.0, (1, 0x0000))                 # base 1.0 (AS/ASP early layers)
+>         Wu, Wd = [], []
+>         for e in range(256):
+>             art = torch.load(f"{a.swap_dir}/L{L}/experts/E{e}.pt", weights_only=False, map_location="cpu")
+>             u, d = nqe.decode_expert(art, int(levels[e]), device=dev)
+>             Wu.append(u.to(bf16)); Wd.append(d.to(bf16))
+>         self.Wu, self.Wd = torch.stack(Wu), torch.stack(Wd)
+>         self.resident, self.packed = True, None
+> 
+>     def mlp(self, group, xs, packed=None):
+>         return torch.stack([torch.relu(xs[j] @ self.Wu[e].T).square() @ self.Wd[e].T for j, e in enumerate(group)])
+> 
+> 
+162a189,198
+>     if L and L in SWAP:
+>         st = streams[0]
+>         res = {int(x) for x in plan_t[str(L)]}
+>         lv = [4 if (st == "b" or x in res) else 2 for x in range(256)]
+>         E = D.Experts(src, [L], [dev], "native")
+>         E.prov[(L, 0)].packed = None
+>         E.prov[(L, 0)] = DenseNQ(L, lv)
+>         torch.cuda.empty_cache()
+>         D.log(f"L{L}: swapped from {a.swap_dir} (dense, stream {st}, L4 {sum(v == 4 for v in lv)}/256)")
+>         return hm, kv, E, {}

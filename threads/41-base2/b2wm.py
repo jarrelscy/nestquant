@@ -1,0 +1,83 @@
+"""T41 base2 whole-model KL check (protocol of /data/Jarrel/ergo-nq/decode/kliso, PROGRESS "Decode KL isolation"):
+the winning pilot arm's re-encoded layers swapped into the offline decode engine, everything else the current release.
+
+    python b2wm.py pick                    # gates/ftp2_L*.json -> wm/winner.json (adopt rule; best arm even if none passes)
+    python b2wm.py run <ctl|arm> <b|b2>    # tf_b2.py --gen-cap 768 --streams <st>, swapped layers = winner's layers,
+                                           #   from the arm dir (arm) or the campaign WORK (ctl = same dense path, current
+                                           #   encode) -> wm/<ctl|arm>_<st>/seq/*.npz
+    python b2wm.py report                  # klse.py 768 20 (36,701-position holdout, first 768 decoded tokens = 18,666
+                                           #   positions, K 20, BF16 native reference) -> wm/kl.txt
+Report rows: vs D3 (0.0328 floor), the current B (0.0482) / B2 (0.1093) runs of the KL agent, and the exact paired
+arm - ctl per stream (only the swapped layers differ; ctl - B / B2 = the dense-path effect, expected ~0).
+"""
+import json, os, subprocess, sys
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PY = "/data/Jarrel/nqenv/bin/python"
+ROOT = "/data/Jarrel/ergo-nq/base2"
+WORK = "/pool/jarrelscy/ergo-nq-base2"
+CAMPAIGN = "/pool/jarrelscy/ergo-nq-work"
+KLISO = "/data/Jarrel/ergo-nq/decode/kliso"
+
+
+def pick():
+    import glob, re
+    per = {}
+    for f in glob.glob(f"{ROOT}/gates/ftp2_L*.json"):
+        d = json.load(open(f)); L = d["layer"]
+        pw = {n: np.array(v["per_window"]) for n, v in d["kl"].items()}
+        for n in pw:
+            m = re.match(r"(.+)\.L(\d)$", n)
+            if not m or m.group(1) == "base":
+                continue
+            arm, lv = m.group(1), m.group(2)
+            dl = pw[n] - pw[f"base.L{lv}"]
+            se = dl.std(ddof=1) / np.sqrt(len(dl))
+            per.setdefault(arm, {}).setdefault(L, {})[lv] = dict(rel=float(dl.mean() / pw[f"base.L{lv}"].mean()),
+                                                                 z=float(dl.mean() / max(se, 1e-12)))
+    out = {}
+    for arm, Ls in per.items():
+        l2 = [v["2"] for v in Ls.values() if "2" in v]; l4 = [v["4"] for v in Ls.values() if "4" in v]
+        better = sum(x["z"] <= -2 for x in l2); worse = sum(x["z"] > 1 for x in l2)
+        ok = better >= min(2, len(l2)) and worse == 0 and all(x["z"] <= 1 for x in l4)
+        out[arm] = dict(layers=sorted(Ls), passes=bool(ok), mean_rel_L2=float(np.mean([x["rel"] for x in l2])),
+                        per_layer=Ls)
+    if not out:
+        sys.exit("no gate results")
+    cand = sorted(out, key=lambda k: (not out[k]["passes"], out[k]["mean_rel_L2"]))
+    w = dict(arm=cand[0], layers=out[cand[0]]["layers"], passes=out[cand[0]]["passes"], all=out)
+    os.makedirs(f"{ROOT}/wm", exist_ok=True)
+    json.dump(w, open(f"{ROOT}/wm/winner.json", "w"), indent=1)
+    print(json.dumps({k: (v if k != "all" else {a: (x["passes"], round(x["mean_rel_L2"], 4), x["layers"]) for a, x in v.items()})
+                      for k, v in w.items()}))
+
+
+def run(which, st):
+    w = json.load(open(f"{ROOT}/wm/winner.json"))
+    d = f"{WORK}/{w['arm']}" if which == "arm" else CAMPAIGN
+    cmd = [PY, f"{HERE}/tf_b2.py", "--gen-cap", "768", "--streams", st, "--swap-dir", d,
+           "--swap-layers", ",".join(map(str, w["layers"])), "--out", f"{ROOT}/wm/{which}"]
+    print(" ".join(cmd), flush=True)
+    sys.exit(subprocess.call(cmd))
+
+
+def report():
+    w = json.load(open(f"{ROOT}/wm/winner.json"))
+    K = f"{PY} {KLISO}/klse.py 768 20"
+    R = lambda n: f"{ROOT}/wm/{n}"
+    lines = [f"winner {w['arm']} layers {w['layers']} passes_adopt_rule {w['passes']}"]
+    for title, runs in (("vs D3 floor", [f"{KLISO}/D_d3", f"{KLISO}/B_b", f"{KLISO}/B_b2", R("ctl_b"), R("arm_b"), R("ctl_b2"), R("arm_b2")]),
+                        ("arm - ctl, b (100% L4)", [R("ctl_b"), R("arm_b")]),
+                        ("arm - ctl, b2 (84% L4 decode plan)", [R("ctl_b2"), R("arm_b2")]),
+                        ("dense-path check: ctl_b vs B", [f"{KLISO}/B_b", R("ctl_b")]),
+                        ("dense-path check: ctl_b2 vs B2", [f"{KLISO}/B_b2", R("ctl_b2")])):
+        out = subprocess.run(K.split() + runs, capture_output=True, text=True).stdout
+        lines += [f"\n== {title}", out]
+    open(f"{ROOT}/wm/kl.txt", "w").write("\n".join(lines))
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    c = sys.argv[1]
+    {"pick": lambda: pick(), "run": lambda: run(sys.argv[2], sys.argv[3]), "report": lambda: report()}[c]()
