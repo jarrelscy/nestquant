@@ -31,9 +31,10 @@ case "$ROLE" in head) R=0 ;; worker) R=1 ;; *) echo "usage: HEAD_IP=<ip> $0 head
 NAME=nq-spark-$ROLE
 NQ_IMAGE=${NQ_IMAGE:-nestquant-spark:b175}
 NQ_DATA=${NQ_DATA:-$HOME/nq-spark}
-BACKBONE_REPO=${BACKBONE_REPO:-jarrelscy/GLM-5.3-Vision-NVFP4-ARVQ-v2-hybrid}
-NQ_REPACK_REPO=${NQ_REPACK_REPO:-jarrelscy/GLM-5.3-Vision-NestQuant-1.75-4bit}
-PRED_REPO=${PRED_REPO:-jarrelscy/GLM-5.3-Vision-NestQuant-2-4bit}
+NQ_REPACK_REPO=${NQ_REPACK_REPO:-jarrelscy/GLM-5.3-Vision-NestQuant-1.75-4bit}   # everything below comes from this repo
+BACKBONE_REPO=${BACKBONE_REPO:-$NQ_REPACK_REPO}   # spark_backbone/: non-expert weights with BF16 MTP experts
+PRED_REPO=${PRED_REPO:-$NQ_REPACK_REPO}
+BB=backbone/spark_backbone   # backbone path under NQ_DATA
 SERVED=${NQ_SERVED_NAME:-glm-5.3-nq}
 # b1.75/4 kernel build: residual codes 0 and 9 (down 2.5625) + 3 (gate/up 2.25), base codes 0 (K2) and 1 (K1.75)
 NQ_DEFS=${NQ_DEFS:-NQ_RK_CODES=0x209,NQ_RK_GU=0x9,NQ_RK_DN=0x201,NQ_BK_CODES=0x3}
@@ -65,17 +66,16 @@ fetch(){
   mkdir -p "$NQ_DATA"/{backbone,tp4,tp2,pred,build,cache/vllm,cache/triton,cache/flashinfer,cache/torch_extensions,dbg}
   docker image inspect "$NQ_IMAGE" >/dev/null 2>&1 || { echo "image $NQ_IMAGE not found: build it on this node with
   docker build -f $REPO/spark/Dockerfile -t $NQ_IMAGE $REPO/spark"; exit 1; }
-  if [ ! -f "$NQ_DATA/backbone/.done" ]; then
-    echo "== backbone (non-expert weights, ~58 GB): $BACKBONE_REPO"
-    hfdl "$BACKBONE_REPO" backbone --exclude 'arvq-layer-*' --exclude 'hot-layer-*' --exclude 'reproduce/*' \
-      --exclude 'cold_manifests/*' --exclude 'pv_layers/*'
-    touch "$NQ_DATA/backbone/.done"
+  if [ ! -f "$NQ_DATA/backbone/.done_sb" ]; then
+    echo "== backbone (non-expert weights, ~58 GB): $BACKBONE_REPO spark_backbone/"
+    hfdl "$BACKBONE_REPO" backbone --include 'spark_backbone/*'
+    touch "$NQ_DATA/backbone/.done_sb"
   fi
   # MTP layer 78 experts BF16 -> e4m3 128x128 blocks (9 -> 4.5 GiB/node). Runs on every fetch: the index patch must be
   # redone whenever hf download has restored the original index; the conversion itself is skipped once done.
   echo "== MTP experts to fp8 (spark/mtp_fp8.py)"
   docker run --rm -v "$REPO":/nq:ro -v "$NQ_DATA":/nqdata --entrypoint /opt/vllm/.venv/bin/python "$NQ_IMAGE" \
-    /nq/spark/mtp_fp8.py /nqdata/backbone /nqdata/backbone
+    /nq/spark/mtp_fp8.py /nqdata/$BB /nqdata/$BB
   if [ ! -f "$NQ_DATA/pred/.done" ]; then
     echo "== jF predictor: $PRED_REPO serving/predictor"
     hfdl "$PRED_REPO" pred --include 'serving/predictor/joint/*' --include 'serving/predictor/delta_table.json'
@@ -121,7 +121,7 @@ up(){
     -v "$REPO/spark/overlay/nvfp4_arvq_hybrid.py":/opt/vllm/vllm/model_executor/layers/quantization/nvfp4_arvq_hybrid.py:ro \
     -v "$REPO/spark/overlay/deep_gemm/sm121_fp8_mqa_logits.cuh":/opt/vllm/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm121_fp8_mqa_logits.cuh:ro \
     -v "$REPO/spark/overlay/deep_gemm/sm121_fp8_paged_mqa_logits.cuh":/opt/vllm/vllm/third_party/deep_gemm/include/deep_gemm/impls/sm121_fp8_paged_mqa_logits.cuh:ro \
-    -v "$NQ_DATA/backbone":/model:ro -v "$NQ_DATA/tp2":/nqrepack:ro -v "$NQ_DATA/pred/serving/predictor":/nqpred:ro \
+    -v "$NQ_DATA/$BB":/model:ro -v "$NQ_DATA/tp2":/nqrepack:ro -v "$NQ_DATA/pred/serving/predictor":/nqpred:ro \
     -v "$NQ_DATA/build":/nqbuild -v "$NQ_DATA/dbg":/dbg \
     -v "$NQ_DATA/cache/vllm":/root/.cache/vllm -v "$NQ_DATA/cache/triton":/root/.triton \
     -v "$NQ_DATA/cache/flashinfer":/root/.cache/flashinfer -v "$NQ_DATA/cache/torch_extensions":/root/.cache/torch_extensions \
