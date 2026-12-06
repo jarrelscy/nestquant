@@ -24,6 +24,15 @@ WINDOW = 512
 TOPK, SCALE = 8, 8 ** 0.5
 
 
+# test only (opt-in): components computed in fp32 instead of bf16 (env ERGO_FP32 = comma list of attn, router, expert,
+# shared; ftp_eval also reads "head"). Empty (default) = the reference numerics above, bit-identical.
+PARTS = set(filter(None, __import__("os").environ.get("ERGO_FP32", "").split(",")))
+
+
+def _dt(part):
+    return torch.float32 if part in PARTS else torch.bfloat16
+
+
 def is_global(L):
     return (L + 1) % 4 == 0
 
@@ -117,24 +126,25 @@ def attn_mask(seg, glob):
 def attention_block(lay, h, pos, seg):
     """h [B, S, H] fp32 residual -> h after the attention residual gate (fp32)."""
     B, S_, _ = h.shape
-    a = rms_norm(h, lay.attn_norm).to(torch.bfloat16)
-    qkv = (a @ lay.wqkv.T).view(B, S_, NH + 2 * NKV, HD)
+    dt = _dt("attn")
+    a = rms_norm(h, lay.attn_norm).to(dt)
+    qkv = (a @ lay.wqkv.T.to(dt)).view(B, S_, NH + 2 * NKV, HD)
     q, k, v = qkv.split((NH, NKV, NKV), dim=2)
-    q = rms_norm(q, lay.q_norm).to(torch.bfloat16).transpose(1, 2)
-    k = rms_norm(k, lay.k_norm).to(torch.bfloat16).transpose(1, 2)
+    q = rms_norm(q, lay.q_norm).to(dt).transpose(1, 2)
+    k = rms_norm(k, lay.k_norm).to(dt).transpose(1, 2)
     v = v.transpose(1, 2)
     glob = is_global(lay.L)
     if not glob or _VARIANT == "rope_global":
         cos, sin = rope_cos_sin(pos, h.device)                       # [B, S, HD]
         cos, sin = cos[:, None], sin[:, None]
         qf, kf = q.float(), k.float()
-        q = (qf * cos + rotate_half(qf) * sin).to(torch.bfloat16)
-        k = (kf * cos + rotate_half(kf) * sin).to(torch.bfloat16)
+        q = (qf * cos + rotate_half(qf) * sin).to(dt)
+        k = (kf * cos + rotate_half(kf) * sin).to(dt)
     rep = NH // NKV                                                   # repeat_kv: query head h uses kv head h // 8
     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):               # masked GQA has no fused kernel; math = OOM
         o = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1),
                                            attn_mask=attn_mask(seg, glob), scale=HD ** -0.5)
-    o = o.transpose(1, 2).reshape(B, S_, NH * HD) @ lay.wo.T
+    o = o.transpose(1, 2).reshape(B, S_, NH * HD) @ lay.wo.T.to(dt)
     o = rms_norm(o, lay.post_attn_norm)
     return residual_gate(o, h, lay.attn_gate)
 
@@ -148,12 +158,15 @@ def residual_gate(x, res, w):
 @torch.no_grad()
 def route(lay, x):
     """x [N, H] bf16 -> (ids [N, 8] long, p [N, 8] fp32 (bf16-rounded, x routed scale))."""
-    logits = torch.mm(x, lay.router, out_dtype=torch.float32)
+    if "router" in PARTS:
+        logits = torch.mm(x.float(), lay.router.float())
+    else:
+        logits = torch.mm(x.to(torch.bfloat16), lay.router, out_dtype=torch.float32)
     sc = logits.sigmoid()
     ids = (sc + lay.router_bias).topk(TOPK, dim=-1, sorted=False).indices
     w = sc.gather(1, ids)
     w = w / (w.sum(-1, keepdim=True) + 1e-20) * SCALE
-    return ids, w.to(torch.bfloat16).float()
+    return ids, (w if "router" in PARTS else w.to(torch.bfloat16).float())
 
 
 @torch.no_grad()
@@ -176,29 +189,36 @@ def moe(lay, x, ids=None, p=None):
     acc = torch.zeros(N, HID, dtype=torch.float32, device=x.device)
     pf = p.flatten()
     o = 0
+    de, ds = _dt("expert"), _dt("shared")
+    xe = x.to(de)
     for e, c in enumerate(cnt):
         if c == 0:
             continue
         sel = order[o:o + c]; t = tok[o:o + c]; o += c
         Wu, Wd = lay.expert_w(e)
-        y, _ = expert_fwd(Wu, Wd, x[t])
-        yn = (rms_norm(y) * lay.ex_norm[e]).to(torch.bfloat16)
+        y, _ = expert_fwd(Wu.to(de), Wd.to(de), xe[t])
+        yn = (rms_norm(y) * lay.ex_norm[e]).to(de)
         acc.index_add_(0, t, yn.float() * pf[sel, None])
-    routed = acc.to(torch.bfloat16)
-    sh = torch.relu(x @ lay.sh_up).square() @ lay.sh_down
-    sh = rms_norm(sh, lay.sh_norm).to(torch.bfloat16)
+    routed = acc.to(de)
+    xs_ = x.to(ds)
+    sh = torch.relu(xs_ @ lay.sh_up.to(ds)).square() @ lay.sh_down.to(ds)
+    sh = rms_norm(sh, lay.sh_norm).to(ds)
     return routed + sh, ids, p
 
 
 @torch.no_grad()
 def dense_mlp(lay, x):
+    if x.dtype == torch.float32:                 # opt-in fp32 test mode (ERGO_FP32 non-empty keeps x fp32)
+        return torch.relu(x @ lay.up.T.float()).square() @ lay.down.T.float()
     return torch.relu(x @ lay.up.T).square() @ lay.down.T
 
 
 @torch.no_grad()
 def ffn_block(lay, h, ids=None, p=None):
     """h [N, H] fp32 -> (h_out fp32, x bf16 MoE input, ids, p, rho = rms(z) fp32 [N])."""
-    x = rms_norm(h, lay.ffn_norm).to(torch.bfloat16)
+    x = rms_norm(h, lay.ffn_norm)
+    if not PARTS & {"router", "expert", "shared"}:
+        x = x.to(torch.bfloat16)
     if lay.dense:
         z = dense_mlp(lay, x); ids = p = None
     else:
