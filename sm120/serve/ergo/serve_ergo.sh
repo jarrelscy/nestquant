@@ -72,6 +72,13 @@ if [ "${DEC_PROD:-1}" = 1 ]; then
   DECD="$DECD -e ERGO_SWAP_CAP=${SWAP_CAP:-6}"
   EXTRA_ENV="$DECD $EXTRA_ENV"
 fi
+# Hot-set policy (default off = unchanged): FIXED=F salience fixed pool per layer (ERGO_FIXED; ids FIXED_FILE, default
+# $ART/serving/fixed_sal.json else the repo copy serving/fixed_sal.json), NHOT_FILE = per-layer hot-slot counts json
+# (ERGO_NHOT_FILE; container path, e.g. /nq/sm120/serve/ergo/serving/nhot_greedy_cnt_53.json). threads/40-ergo/pred_fixed.py,
+# pred_alloc.py; PROGRESS "Fixed salience pool (2026-12-06)".
+[ -n "${FIXED:-}" ] && EXTRA_ENV="-e ERGO_FIXED=$FIXED $EXTRA_ENV"
+[ -n "${FIXED_FILE:-}" ] && EXTRA_ENV="-e ERGO_FIXED_FILE=$FIXED_FILE $EXTRA_ENV"
+[ -n "${NHOT_FILE:-}" ] && EXTRA_ENV="-e ERGO_NHOT_FILE=$NHOT_FILE $EXTRA_ENV"
 # Memory/layout production defaults (SERVE_PROD=1, default): the values every 2026-12-05 measurement booted with
 # (serve/boot.sh): 44 initial hot slots/layer (grown after KV allocation), util 0.965, KV 9.45e9 B/GPU (1M ctx at MNBT 8192,
 # DSpark's draft pool is added below), BF16 embedding table, prefill expert group G 8. SERVE_PROD=0 = old script defaults.
