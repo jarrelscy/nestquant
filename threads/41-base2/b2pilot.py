@@ -213,6 +213,18 @@ def jobs(stage):
                                "--levels", "2,4", "--wins", WINS, "--fp32", "all", "--moe-windows", "16",
                                "--out", f"{ROOT}/gates/ftp2_L{L}.json"],
                           est_s=na * 16 * (63 - L) * FTP_S + (na - 1) * DEC_S + 60))
+        # whole-model KL check (b2wm.py): winner's layers swapped into the offline decode engine, 4 tf runs ~85 min each
+        gates = [j["name"] for j in J if j["name"].startswith("gate2_")]
+        J.append(dict(name="wm_pick", out=f"{ROOT}/wm/winner.json", after=",".join(gates), cpu=True, est_s=10, cwd=HERE,
+                      cmd=[PY, f"{HERE}/b2wm.py", "pick"]))
+        wm = []
+        for which in ("arm", "ctl"):
+            for st in ("b", "b2"):
+                wm.append(f"wm_{which}_{st}")
+                J.append(dict(name=wm[-1], out=f"{ROOT}/wm/{which}_{st}/session_0.json", after="wm_pick", cwd=HERE,
+                              cmd=[PY, f"{HERE}/b2wm.py", "run", which, st], est_s=5000))
+        J.append(dict(name="wm_report", out=f"{ROOT}/wm/kl.txt", after=",".join(wm), cpu=True, est_s=120, cwd=HERE,
+                      cmd=[PY, f"{HERE}/b2wm.py", "report"]))
         for L in SENS2_LAYERS:
             J.append(dict(name=f"sens_L{L}", out=f"{ROOT}/sens/ftp_L{L}.json", cwd=HERE, env=FTP_ENV,
                           cmd=[PY, FTP, "--layer", str(L), "--arms", f"base={CAMPAIGN}", "--levels", "2,4",
