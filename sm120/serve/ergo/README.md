@@ -19,7 +19,7 @@ curl -s localhost:8001/v1/chat/completions -H "Authorization: Bearer $VLLM_API_K
 ```
 
 The server speaks the OpenAI API and Anthropic `/v1/messages` on port 8001 (model names `ergo-nq` and `local`), with
-1M context and DSpark speculative decoding.
+the full 1,048,576-token context (KV pool 1,057,853 tokens) and DSpark speculative decoding.
 
 ## Tune for your SSDs
 
