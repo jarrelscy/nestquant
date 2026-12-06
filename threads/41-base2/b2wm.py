@@ -47,6 +47,10 @@ def pick():
         sys.exit("no gate results")
     cand = sorted(out, key=lambda k: (not out[k]["passes"], out[k]["mean_rel_L2"]))
     w = dict(arm=cand[0], layers=out[cand[0]]["layers"], passes=out[cand[0]]["passes"], all=out)
+    ov = f"{ROOT}/wm/override.json"                    # {"arm": .., "layers": [..], "why": ..} (decision recorded)
+    if os.path.exists(ov):
+        o = json.load(open(ov))
+        w.update(arm=o["arm"], layers=o["layers"], passes=out.get(o["arm"], {}).get("passes"), override=o.get("why"))
     os.makedirs(f"{ROOT}/wm", exist_ok=True)
     json.dump(w, open(f"{ROOT}/wm/winner.json", "w"), indent=1)
     print(json.dumps({k: (v if k != "all" else {a: (x["passes"], round(x["mean_rel_L2"], 4), x["layers"]) for a, x in v.items()})
