@@ -21,6 +21,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import nqe
+nqe.D.PATTERNS.setdefault(1.0, (1, 0x0000))   # T41: base 1.0 (AS/ASP early layers) for the decoder widths
 import ergo_src as S
 import ergo_model as M
 import ergo_stats as ST
