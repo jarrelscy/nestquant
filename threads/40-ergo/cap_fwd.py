@@ -82,6 +82,7 @@ def main():
     ap.add_argument("--routing-only", action="store_true", help="write ids/p/rho only (no x / hval rows)")
     ap.add_argument("--gen-top", action="store_true", help="after L63: native top-64 log-probs at every position whose "
                     "next token is model-decoded (corpus gen.npy); final/r{r}.gen_top.{row.i64,idx.i32,lp.f32}")
+    ap.add_argument("--wins-file", default="", help="json list of windows (split by rank; all treated as fit, no val final)")
     a = ap.parse_args()
     global SEQ
     SEQ = a.seq
@@ -92,6 +93,8 @@ def main():
     tokens = np.load(f"{a.corpus}/tokens.npy", mmap_mode="r"); seg = np.load(f"{a.corpus}/seg.npy", mmap_mode="r")
     pos = np.load(f"{a.corpus}/pos.npy", mmap_mode="r"); split = np.load(f"{a.corpus}/split.npy")
     wins, nfit, nval = windows_of_rank(split, r, a.nrank)
+    if a.wins_file:
+        wins = np.array_split(np.asarray(json.load(open(a.wins_file)), np.int64), a.nrank)[r]; nfit, nval = len(wins), 0
     if a.limit_windows:
         nv = min(nval, max(1, a.limit_windows // 8)); nf = a.limit_windows - nv
         wins = np.concatenate([wins[:nf], wins[nfit:nfit + nv]]); nfit, nval = nf, nv
@@ -203,8 +206,11 @@ def gen_top(src, H, wins, seg_t, corpus, out, r, topk=64):
         tt = t[ok]
         for c in range(0, len(tt), 512):
             tc = tt[c:c + 512]
-            hn = M.rms_norm(H[i, tc], norm).to(torch.bfloat16)
-            lp = torch.log_softmax(torch.mm(hn, head.T, out_dtype=torch.float32), -1)
+            if os.environ.get("ERGO_FP32_HEAD") == "1":            # opt-in: fp32 final norm output + fp32 head
+                lp = torch.log_softmax(torch.mm(M.rms_norm(H[i, tc], norm), head.T.float()), -1)
+            else:
+                hn = M.rms_norm(H[i, tc], norm).to(torch.bfloat16)
+                lp = torch.log_softmax(torch.mm(hn, head.T, out_dtype=torch.float32), -1)
             v, ix = lp.topk(topk, -1)
             rows.append((int(w) * SEQ + tc).cpu()); idx.append(ix.int().cpu()); lps.append(v.cpu())
     cat = lambda x, dt: (torch.cat(x).numpy() if x else np.zeros((0,) if dt == np.int64 else (0, topk), dt))
