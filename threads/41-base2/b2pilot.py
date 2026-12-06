@@ -65,6 +65,17 @@ def gpu_used_gib():
         return {}
 
 
+def gpus_with_procs():
+    """GPU indices that have ANY compute process (ours from an earlier driver, or anyone else's)."""
+    try:
+        q = lambda a: subprocess.run(["nvidia-smi", f"--query-{a}", "--format=csv,noheader"], capture_output=True,
+                                     text=True, timeout=20).stdout.strip().splitlines()
+        idx = {l.split(",")[1].strip(): int(l.split(",")[0]) for l in q("gpu=index,pci.bus_id")}
+        return {idx[l.split(",")[1].strip()] for l in q("compute-apps=pid,gpu_bus_id") if l.strip()}
+    except Exception:
+        return set()
+
+
 def alive(name):
     """A job launched by another (earlier) driver instance is still running: don't launch it twice."""
     try:
@@ -281,6 +292,7 @@ def run(a):
                 print("STOP: drained"); return
             time.sleep(10); continue
         used = gpu_used_gib()
+        busy = gpus_with_procs()
         for g in gpus:
             if g in running or not J:
                 continue
@@ -289,7 +301,7 @@ def run(a):
             ready = [j for j in J if not alive(j["name"]) and all(x in finished or x not in names for x in filter(None, j.get("after", "").split(",")))]
             if not ready:
                 break
-            if used.get(g, 0) > a.max_used:
+            if used.get(g, 0) > a.max_used or g in busy:
                 continue
             if mem_avail_gb() < a.min_avail:
                 print(f"{time.strftime('%H:%M:%S')} hold: MemAvailable {mem_avail_gb():.1f} GB", flush=True); break
