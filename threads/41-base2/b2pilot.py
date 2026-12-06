@@ -24,7 +24,9 @@ import b2lib as B
 
 PY = "/data/Jarrel/nqenv/bin/python"
 T40 = os.path.join(os.path.dirname(HERE), "40-ergo")
-FTP = "/data/Jarrel/ergo-nq/nq/threads/40-ergo/ftp_eval.py"   # main worktree copy: has --fp32/--wins (uncommitted, 12-06)
+FTP_MAIN = "/data/Jarrel/ergo-nq/nq/threads/40-ergo/ftp_eval.py"   # KL-isolation agent's --fp32/--wins version (uncommitted 12-06)
+FTP = os.path.join(HERE, "ftp_eval_b2.py")                         # = FTP_MAIN (sha c4db332f) + --extra proj:<arm>:<lv>:<up|down>
+FTP_ENV = {"PYTHONPATH": os.path.dirname(FTP_MAIN)}                 # its ergo_model (fp32 PARTS) / nqe / ergo_src
 ROOT = "/data/Jarrel/ergo-nq/base2"                             # logs, evals, gates (small)
 WORK = "/pool/jarrelscy/ergo-nq-base2"                           # arm experts + fisher rows (big)
 CAMPAIGN = "/pool/jarrelscy/ergo-nq-work"
@@ -36,7 +38,11 @@ WINS = "51,56,3,57,1,0,2,4,8,12,16,20,24,30,40,62"   # = the 12-06 fp32 N3 set (
 SCREEN_ARMS = ("P", "PL0", "PL15", "O", "R2", "L0", "L15")
 SCREEN_ARMS_F = ("F", "PF")
 B_ARMS = ("P", "PL0", "PF", "PFL0")
-SCALE_EXTRA = "scale:base:2:0.84,scale:base:2:1.19"   # emulated base 1.75 / 1.25 (iid RD: rel-MSE 0.097 / 0.194 vs 0.137)
+SCALE_EXTRA = "scale:base:2:0.84,scale:base:2:1.19"
+PROJ_EXTRA = "proj:base:2:up,proj:base:2:down,proj:base:4:up,proj:base:4:down"
+PROJ_LAYERS = (3, 9, 33, 50)
+SENS2_LAYERS = (1, 14, 20, 27, 40, 47, 60)                  # trimmed sweep (~1.9 GPU-h); 3/9/33/50 come from "proj"
+P2_ARMS = os.environ.get("B2_ARMS", "P,PF")                   # pilot2 arms; "X@33+50" = arm X only at those layers   # emulated base 1.75 / 1.25 (iid RD: rel-MSE 0.097 / 0.194 vs 0.137)
 N_SCREEN = 16
 ENC_S = 38.7                             # s/expert/GPU, campaign median (timing/enc.json, 504 chunks, 1 worker/GPU)
 FTP_S = 0.227                            # s per arm x window x downstream layer, fp32 all (12-06 N3 lane, shared GPU)
@@ -57,6 +63,26 @@ def gpu_used_gib():
         return {int(a): float(b) / 1024 for a, b in (l.split(",") for l in out.strip().splitlines())}
     except Exception:
         return {}
+
+
+def alive(name):
+    """A job launched by another (earlier) driver instance is still running: don't launch it twice."""
+    try:
+        pid = int(open(f"{ROOT}/run/{name}.pid").read())
+        os.kill(pid, 0)
+        return open(f"/proc/{pid}/cmdline", "rb").read().find(b"41-base2") >= 0
+    except Exception:
+        return False
+
+
+def ergo_container():
+    """True if a docker container named like ergo-nq (the server) is running: never start next to it."""
+    try:
+        out = subprocess.run(["docker", "ps", "--format", "{{.Names}} {{.Image}}"], capture_output=True, text=True,
+                             timeout=20).stdout
+        return any("ergo" in l.lower() for l in out.splitlines())
+    except Exception:
+        return False
 
 
 def screen_experts(L, n=N_SCREEN):
@@ -122,6 +148,58 @@ def jobs(stage):
                                "--wins", WINS, "--fp32", "all", "--moe-windows", "16", "--extra", SCALE_EXTRA,
                                "--out", f"{ROOT}/sens/ftp_L{L}.json"],
                           est_s=5 * 16 * (63 - L) * FTP_S + 4 * DEC_S + 60))
+    elif stage == "pilot2":
+        J += [dict(name="vitcheck", out=f"{ROOT}/logs/vitcheck.ok", cmd=[PY, f"{HERE}/check_vit_b2.py"], est_s=120,
+                   cwd=HERE, touch_when_done=True),
+              dict(name="fsmoke", out=f"{WORK}/fisher_smoke/done.r0.o0.json", est_s=1200, cwd=HERE,
+                   cmd=[PY, f"{HERE}/fisher_cap.py", "--rank", "0", "--stride", "8", "--offset", "0", "--batch", "2",
+                        "--limit", "2", "--lmin", "1", "--out", f"{WORK}/fisher_smoke"])]
+        for L in PROJ_LAYERS:
+            J.append(dict(name=f"proj_L{L}", out=f"{ROOT}/proj/ftp_L{L}.json", cwd=HERE, env=FTP_ENV,
+                          cmd=[PY, FTP, "--layer", str(L), "--arms", f"base={CAMPAIGN}", "--levels", "2,4", "--wins", WINS,
+                               "--fp32", "all", "--moe-windows", "16", "--extra", PROJ_EXTRA + "," + SCALE_EXTRA,
+                               "--out", f"{ROOT}/proj/ftp_L{L}.json"],
+                          est_s=9 * 16 * (63 - L) * FTP_S + 8 * DEC_S + 60))
+        for r in (0, 1):
+            J.append(dict(name=f"fisher_r{r}", out=f"{WORK}/fisher/done.r{r}.o0.full", after="fsmoke",
+                          cmd=[PY, f"{HERE}/fisher_cap.py", "--rank", str(r), "--stride", "8", "--offset", "0",
+                               "--batch", "16", "--lmin", "1", "--out", f"{WORK}/fisher"],
+                          est_s=112 * 0.054 * 64 * 8 + 7 * 64 * 9, cwd=HERE, touch_when_done=True))
+        J.append(dict(name="fisher_merge", out=f"{WORK}/fisher/meta.json", after="fisher_r0,fisher_r1", cpu=True,
+                      cmd=[PY, f"{HERE}/fisher_cap.py", "--merge", "--out", f"{WORK}/fisher"], est_s=60, cwd=HERE))
+        arms = []
+        for spec in P2_ARMS.split(","):
+            name, _, ls = spec.partition("@")
+            arms.append((name, [int(x) for x in ls.split("+")] if ls else list(LAYERS)))
+        enc = []
+        for name, Ls in arms:
+            fis = B.arm_cfg(name)["stats"] == "fisher"
+            for L in Ls:
+                for a, b in ((0, 128), (128, 256)):
+                    d = f"{WORK}/{name}/L{L}/experts"
+                    n = sum(not os.path.exists(f"{d}/E{e}.pt") for e in range(a, b))
+                    enc.append(dict(name=f"enc2_{name}_L{L}_{a}", out=None if n else f"{d}/E{b - 1}.pt", L=L,
+                                    after="fisher_merge" if fis else ("vitcheck" if B.arm_cfg(name)["base_K_up"] else ""),
+                                    cmd=[PY, f"{HERE}/b2enc.py", "--arm", name, "--layer", str(L), "--experts", f"{a}:{b}",
+                                         "--work", WORK], est_s=n * ENC_S, cwd=HERE))
+        J += sorted(enc, key=lambda j: ("Fisher" in j["after"] or "fisher" in j["after"], j["L"] != 33))
+        for L in LAYERS:
+            al = [n for n, Ls in arms if L in Ls]
+            if not al:
+                continue
+            na = 1 + 2 * (1 + len(al))
+            J.append(dict(name=f"gate2_L{L}", out=f"{ROOT}/gates/ftp2_L{L}.json", cwd=HERE, env=FTP_ENV,
+                          after=",".join(j["name"] for j in enc if j["L"] == L),
+                          cmd=[PY, FTP, "--layer", str(L), "--arms", ",".join([f"base={CAMPAIGN}"] + [f"{n}={WORK}/{n}" for n in al]),
+                               "--levels", "2,4", "--wins", WINS, "--fp32", "all", "--moe-windows", "16",
+                               "--out", f"{ROOT}/gates/ftp2_L{L}.json"],
+                          est_s=na * 16 * (63 - L) * FTP_S + (na - 1) * DEC_S + 60))
+        for L in SENS2_LAYERS:
+            J.append(dict(name=f"sens_L{L}", out=f"{ROOT}/sens/ftp_L{L}.json", cwd=HERE, env=FTP_ENV,
+                          cmd=[PY, FTP, "--layer", str(L), "--arms", f"base={CAMPAIGN}", "--levels", "2,4",
+                               "--wins", WINS, "--fp32", "all", "--moe-windows", "16", "--extra", SCALE_EXTRA,
+                               "--out", f"{ROOT}/sens/ftp_L{L}.json"],
+                          est_s=5 * 16 * (63 - L) * FTP_S + 4 * DEC_S + 60))
     else:
         raise SystemExit(f"unknown stage {stage}")
     return J
@@ -134,7 +212,7 @@ def is_done(j):
     try:
         if j["name"].startswith("evalA"):                    # pilot_eval: one JSON line per expert
             return sum(l.startswith("{") for l in open(o)) >= N_SCREEN
-        if j["name"].startswith(("gate", "sens")):
+        if j["name"].startswith(("gate", "sens", "proj_")):
             json.load(open(o))
     except Exception:
         return False
@@ -144,7 +222,7 @@ def is_done(j):
 def plan(a):
     tot = {}
     print(f"ftp_eval: {FTP} sha256 {hashlib.sha256(open(FTP, 'rb').read()).hexdigest()[:16]}  (needs --fp32/--wins)")
-    for st in ("sens", "A", "fisher", "A2", "B", "gate"):
+    for st in ("pilot2",) if a.stage == "pilot2" else ("sens", "A", "fisher", "A2", "B", "gate"):
         try:
             J = jobs(st)
         except FileNotFoundError as e:
@@ -166,9 +244,11 @@ def plan(a):
 
 def run(a):
     os.makedirs(f"{ROOT}/logs", exist_ok=True)
-    for d in ("screen", "gates", "sens"):
+    for d in ("screen", "gates", "sens", "proj", "run"):
         os.makedirs(f"{ROOT}/{d}", exist_ok=True)
-    if a.stage in ("A2", "B") and any(x in ("F", "PF", "PFL0") for x in (SCREEN_ARMS_F if a.stage == "A2" else B_ARMS)) \
+    if a.stage == "pilot2":
+        pass
+    elif a.stage in ("A2", "B") and any(x in ("F", "PF", "PFL0") for x in (SCREEN_ARMS_F if a.stage == "A2" else B_ARMS)) \
             and not fisher_ready():
         sys.exit("fisher arms need the Fisher rows first: run --stage fisher")
     J_all = jobs(a.stage)
@@ -196,7 +276,7 @@ def run(a):
         for g in gpus:
             if g in running or not J:
                 continue
-            ready = [j for j in J if all(x in finished or x not in names for x in filter(None, j.get("after", "").split(",")))]
+            ready = [j for j in J if not alive(j["name"]) and all(x in finished or x not in names for x in filter(None, j.get("after", "").split(",")))]
             if not ready:
                 break
             if used.get(g, 0) > a.max_used:
@@ -204,11 +284,16 @@ def run(a):
             if mem_avail_gb() < a.min_avail:
                 print(f"{time.strftime('%H:%M:%S')} hold: MemAvailable {mem_avail_gb():.1f} GB", flush=True); break
             j = ready[0]; J.remove(j)
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES="" if j.get("cpu") else str(g))
+            if mem_avail_gb() < a.min_avail:
+                J.insert(0, j); break
+            if ergo_container():
+                print(f"{time.strftime('%H:%M:%S')} hold: an ergo-nq container is running", flush=True); break
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="" if j.get("cpu") else str(g), **j.get("env", {}))
             log = open(f"{ROOT}/logs/{j['name']}.log", "a")
             out = open(j["stdout"], "w") if j.get("stdout") else log
             p = subprocess.Popen(j["cmd"], cwd=j["cwd"], env=env, stdout=out, stderr=log)
             running[g] = (j, p)
+            open(f"{ROOT}/run/{j['name']}.pid", "w").write(str(p.pid))
             print(f"{time.strftime('%H:%M:%S')} launch {j['name']} gpu{g} pid {p.pid} (est {j['est_s'] / 60:.0f} min)", flush=True)
         time.sleep(15)
     print(f"{time.strftime('%H:%M:%S')} stage {a.stage} DONE", flush=True)

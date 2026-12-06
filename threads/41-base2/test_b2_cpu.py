@@ -84,6 +84,18 @@ def t4_arms():
     for a in B.ARMS:
         c = B.arm_cfg(a)
         assert c["rmax"] <= 4 and c["cfg"] == "b15" and c["base_K"] == 1.5, (a, c)
+        if c["base_K_up"]:                                   # asymmetric: same L2 average (equal-size projections)
+            assert c["base_K_up"] + c["base_K_dn"] == 3.0, c
+            for K in (c["base_K_up"], c["base_K_dn"], c["res_up"], c["res_dn"]):
+                assert float(K) in D.PATTERNS, K
+    # ProjBaseHook sets NE.BASE_K per projection inside prep and restores it
+    seen = []
+    prep0 = NE.prep
+    NE.prep = lambda W, *a, **k: seen.append((tuple(W.shape), NE.BASE_K))
+    with B.ProjBaseHook(NE, B.arm_cfg("AU")):
+        NE.prep(torch.zeros(4096, 8192)); NE.prep(torch.zeros(8192, 4096))
+    assert seen == [((4096, 8192), 1.25), ((8192, 4096), 1.75)] and NE.BASE_K == 1.5, (seen, NE.BASE_K)
+    NE.prep = prep0
     print(f"t4 ok: arms {sorted(B.ARMS)}")
 
 

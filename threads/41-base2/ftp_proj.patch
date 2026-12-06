@@ -1,0 +1,23 @@
+1c1,5
+< """T40 full-depth single-layer gate (T35 nq35_ftp style): native layers before L (exact: the capture's val-row MLP input
+---
+> """[T41 base2 copy of the main-worktree threads/40-ergo/ftp_eval.py (12-06 sha256 c4db332f..., incl. the uncommitted
+> --fp32/--wins/--extra work of the KL-isolation agent) + one new --extra form: proj:<arm>:<lv>:<up|down>.
+> Run with PYTHONPATH=/data/Jarrel/ergo-nq/nq/threads/40-ergo so ergo_model (fp32 PARTS) etc. come from that worktree.]
+> 
+> T40 full-depth single-layer gate (T35 nq35_ftp style): native layers before L (exact: the capture's val-row MLP input
+88c92,94
+<             if k[0] == "scale":                   # scale:<arm>:<lv>:<f>  W = W_nat + f * (W_lv - W_nat)
+---
+>             if k[0] == "proj":                    # proj:<arm>:<lv>:<up|down>  that projection at lv, the other native (T41)
+>                 arms[f"x_proj{k[3]}.L{k[2]}"] = ("proj", dd, int(k[2]), k[3])
+>             elif k[0] == "scale":                 # scale:<arm>:<lv>:<f>  W = W_nat + f * (W_lv - W_nat)
+112a119,126
+>         elif spec[0] == "proj":                   # T41: one projection quantized, the other native
+>             _, d, lv, pj = spec
+>             pi = ("up", "down").index(pj)
+> 
+>             def ov(e, d=d, lv=lv, pi=pi):
+>                 wn = nat(e); wq = qdec(d, lv, e)
+>                 return tuple((wq[i].to(wn[i].device, torch.float32) if i == pi else wn[i]).to(torch.bfloat16) for i in range(2))
+>             lay.override = ov
