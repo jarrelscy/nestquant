@@ -37,6 +37,9 @@ ap.add_argument("--chunk", type=int, default=512); ap.add_argument("--budget", t
 ap.add_argument("--swap-dir", default=""); ap.add_argument("--swap-layers", default="")
 a = ap.parse_args()
 SWAP = {int(x) for x in a.swap_layers.split(",") if x}
+# --swap-dir DIR (every swapped layer) or "L=DIR;L=DIR" (per layer: e.g. the best arm per layer)
+SWAPD = ({int(k): v for k, v in (x.split("=", 1) for x in a.swap_dir.split(";"))} if "=" in a.swap_dir
+         else {L: a.swap_dir for L in SWAP})
 assert not SWAP or (a.swap_dir and len(a.streams.split(",")) == 1), "swap: --swap-dir and exactly one stream per run"
 si, sn = map(int, a.shard.split("/"))
 streams = a.streams.split(",")
@@ -163,7 +166,7 @@ class DenseNQ:
         nqe.D.PATTERNS.setdefault(1.0, (1, 0x0000))                 # base 1.0 (AS/ASP early layers)
         Wu, Wd = [], []
         for e in range(256):
-            art = torch.load(f"{a.swap_dir}/L{L}/experts/E{e}.pt", weights_only=False, map_location="cpu")
+            art = torch.load(f"{SWAPD[L]}/L{L}/experts/E{e}.pt", weights_only=False, map_location="cpu")
             u, d = nqe.decode_expert(art, int(levels[e]), device=dev)
             Wu.append(u.to(bf16)); Wd.append(d.to(bf16))
         self.Wu, self.Wd = torch.stack(Wu), torch.stack(Wd)
@@ -194,7 +197,7 @@ def load(L):
         E.prov[(L, 0)].packed = None
         E.prov[(L, 0)] = DenseNQ(L, lv)
         torch.cuda.empty_cache()
-        D.log(f"L{L}: swapped from {a.swap_dir} (dense, stream {st}, L4 {sum(v == 4 for v in lv)}/256)")
+        D.log(f"L{L}: swapped from {SWAPD[L]} (dense, stream {st}, L4 {sum(v == 4 for v in lv)}/256)")
         return hm, kv, E, {}
     if L:
         if a.experts == "native":

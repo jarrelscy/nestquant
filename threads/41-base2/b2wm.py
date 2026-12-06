@@ -7,6 +7,8 @@ the winning pilot arm's re-encoded layers swapped into the offline decode engine
                                            #   encode) -> wm/<ctl|arm>_<st>/seq/*.npz
     python b2wm.py report                  # klse.py 768 20 (36,701-position holdout, first 768 decoded tokens = 18,666
                                            #   positions, K 20, BF16 native reference) -> wm/kl.txt
+Swapped set = the best arm PER LAYER by paired L2 KL in the gates (layers where no arm improved keep the campaign
+encode); wm/override.json {"swap": {"L": arm}} pins it instead.
 Report rows: vs D3 (0.0328 floor), the current B (0.0482) / B2 (0.1093) runs of the KL agent, and the exact paired
 arm - ctl per stream (only the swapped layers differ; ctl - B / B2 = the dense-path effect, expected ~0).
 """
@@ -46,11 +48,19 @@ def pick():
     if not out:
         sys.exit("no gate results")
     cand = sorted(out, key=lambda k: (not out[k]["passes"], out[k]["mean_rel_L2"]))
-    w = dict(arm=cand[0], layers=out[cand[0]]["layers"], passes=out[cand[0]]["passes"], all=out)
-    ov = f"{ROOT}/wm/override.json"                    # {"arm": .., "layers": [..], "why": ..} (decision recorded)
+    # swapped set = best arm PER LAYER by paired L2 KL change (only where < 0; else that layer keeps the campaign encode)
+    best = {}
+    for arm, x in out.items():
+        for L, v in x["per_layer"].items():
+            if "2" in v and v["2"]["rel"] < 0 and (L not in best or v["2"]["rel"] < best[L][1]):
+                best[L] = (arm, v["2"]["rel"])
+    w = dict(best_single_arm=cand[0], best_single_passes=out[cand[0]]["passes"],
+             swap={str(L): a_ for L, (a_, _) in sorted(best.items())},
+             swap_rel_L2={str(L): round(r, 4) for L, (_, r) in sorted(best.items())}, all=out)
+    ov = f"{ROOT}/wm/override.json"                    # {"swap": {"L": arm}, "why": ..} (decision recorded)
     if os.path.exists(ov):
         o = json.load(open(ov))
-        w.update(arm=o["arm"], layers=o["layers"], passes=out.get(o["arm"], {}).get("passes"), override=o.get("why"))
+        w.update(swap=o["swap"], override=o.get("why"))
     os.makedirs(f"{ROOT}/wm", exist_ok=True)
     json.dump(w, open(f"{ROOT}/wm/winner.json", "w"), indent=1)
     print(json.dumps({k: (v if k != "all" else {a: (x["passes"], round(x["mean_rel_L2"], 4), x["layers"]) for a, x in v.items()})
@@ -59,9 +69,12 @@ def pick():
 
 def run(which, st):
     w = json.load(open(f"{ROOT}/wm/winner.json"))
-    d = f"{WORK}/{w['arm']}" if which == "arm" else CAMPAIGN
+    sw = {int(L): arm for L, arm in w["swap"].items()}
+    if not sw:
+        print("no layer improved in the gates: nothing to swap"); sys.exit(0)
+    d = ";".join(f"{L}={WORK}/{arm}" if which == "arm" else f"{L}={CAMPAIGN}" for L, arm in sorted(sw.items()))
     cmd = [PY, f"{HERE}/tf_b2.py", "--gen-cap", "768", "--streams", st, "--swap-dir", d,
-           "--swap-layers", ",".join(map(str, w["layers"])), "--out", f"{ROOT}/wm/{which}"]
+           "--swap-layers", ",".join(map(str, sorted(sw))), "--out", f"{ROOT}/wm/{which}"]
     print(" ".join(cmd), flush=True)
     sys.exit(subprocess.call(cmd))
 
@@ -70,7 +83,8 @@ def report():
     w = json.load(open(f"{ROOT}/wm/winner.json"))
     K = f"{PY} {KLISO}/klse.py 768 20"
     R = lambda n: f"{ROOT}/wm/{n}"
-    lines = [f"winner {w['arm']} layers {w['layers']} passes_adopt_rule {w['passes']}"]
+    lines = [f"swapped (best arm per layer by paired L2 KL): {w['swap']} rel {w['swap_rel_L2']}; "
+             f"best single arm {w['best_single_arm']} (passes adopt rule: {w['best_single_passes']})"]
     for title, runs in (("vs D3 floor", [f"{KLISO}/D_d3", f"{KLISO}/B_b", f"{KLISO}/B_b2", R("ctl_b"), R("arm_b"), R("ctl_b2"), R("arm_b2")]),
                         ("arm - ctl, b (100% L4)", [R("ctl_b"), R("arm_b")]),
                         ("arm - ctl, b2 (84% L4 decode plan)", [R("ctl_b2"), R("arm_b2")]),
