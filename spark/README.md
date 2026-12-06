@@ -20,7 +20,7 @@ HEAD_IP=192.168.100.10 spark/start_spark.sh head        # node 0, OpenAI API on 
 HEAD_IP=192.168.100.10 spark/start_spark.sh head smoke
 ```
 
-Each node's first `up` downloads ~255 GB into `NQ_DATA` (default `~/nq-spark`): the backbone's non-expert files (58 GB), the jF predictor, and the node's two TP4 rank files (196 GB). It then converts the MTP layer's experts to fp8 (`spark/mtp_fp8.py`, +12 GB), merges the two TP4 ranks into one TP2 rank with `streaming/tp4to2.py` (~10 min) and builds the NestQuant kernels. Peak disk use is ~460 GB, or ~270 GB with `NQ_DROP_TP4=1`. `start_spark.sh <role> fetch` does the download, merge and kernel build without serving.
+Each node's first `up` downloads ~255 GB into `NQ_DATA` (default `~/nq-spark`): the backbone's non-expert files (58 GB, `spark_backbone/`), the jF predictor, and the node's two TP4 rank files (196 GB), all from the 1.75 repo. It then converts the MTP layer's experts to fp8 (`spark/mtp_fp8.py`, +12 GB), merges the two TP4 ranks into one TP2 rank with `streaming/tp4to2.py` (~10 min) and builds the NestQuant kernels. Peak disk use is ~460 GB, or ~270 GB with `NQ_DROP_TP4=1`. `start_spark.sh <role> fetch` does the download, merge and kernel build without serving.
 
 Check the CX-7 names with `ibdev2netdev` and set `NCCL_SOCKET_IFNAME` / `NCCL_IB_HCA` if they differ from the defaults (`enp1s0f1np1`, `rocep1s0f1,roceP2p1s0f1`).
 
@@ -83,7 +83,7 @@ More memory and speed, not done here (both need a KLD gate):
 - **Unified memory** (`NQ_UNIFIED`, auto-on for an integrated GPU): io_uring O_DIRECT reads land straight in host-mapped slot memory, with no bounce buffer and no H2D copy. The RAM tier and prefill-borrow are off (`NQ_PREFILL_BORROW=0`).
 - **Layer-major prefill** (`NQ_LMPF=1`, default on, from main): prompts with >= 1K new tokens get more experts at 4 bit during prefill. Its read ring (64 records) and 16K-token window are borrowed from idle decode slots for the duration of the prefill (`NQ_LMPF_BORROW=all`, refilled after), so the presets keep their full slot / floating counts and `NQ_UTIL` 0.95. Untested on Spark: if the ring does not fit under `NQ_LMPF_CAP_GB` (114), prefill runs as before.
 - **One drive per node** (`NQ_REPACK_ALT=none`). `NQ_JF_NFLOAT` sets the jF floating count (77 on SM120).
-- **fp8 backbone linears and fp8 MTP experts** (above). The quant-config overlay is `spark/overlay/nvfp4_arvq_hybrid.py`, based on the fork's `serving/arvq-v4-v5` file (the ARVQ-v2 backbone's format `rvq256_256x8_expert_fp16block` needs it; `sm120/serve/overlay` predates it) plus the NestQuant hook and the `NQ_MTP_FP8` path.
+- **fp8 backbone linears and fp8 MTP experts** (above). The quant-config overlay is `spark/overlay/nvfp4_arvq_hybrid.py`, based on the fork's `serving/arvq-v4-v5` file (the backbone's quant config declares format `rvq256_256x8_expert_fp16block`, which needs it; `sm120/serve/overlay` predates it). The ARVQ names are vLLM plumbing only: NestQuant serves every routed expert, and the fork's ARVQ kernels are built only because the module imports them at load plus the NestQuant hook and the `NQ_MTP_FP8` path.
 - **SM120 step 2** (origin/main 67a0d5d), on by default in `start_spark.sh`: decode-wait mode 3 (`NQ_DEC_ASYNC=3`, `csrc/nq_decwait.cu`, `nq_pfblock.py`; the first 64 tokens wait for landed planes, then 0.04 ms), prefill block (`NQ_PF_BLOCK=1`), hit carry (`NQ_HIT_CARRY=1`), predictor inputs 3, tap `NQ_TAP_QREAL=1` / `NQ_TAP_TODO_FIX=2`, `NQ_DBG_NO_BF16_RED=1`. Each is overridable by env. `start_spark.sh` deletes the `/dev/shm` knob files left by an earlier boot (the container runs with `--ipc host`).
 - **pfblock markers over the dist channel**: on SM120 the follower reads rank 0's `{iokey}_pfblk.bin` / `_decblk.bin` from `/dev/shm`. With `NQ_OPLOG=dist` rank 0 sends each marker in-band on the op-log TCP stream (`put_mark`), and rank 1 stores it with its byte position in the stream. A follower is ready once it has replayed past that position, the same test as the file path.
 - **Dropped flags**: PCIe/b12x all-reduce, DCP, LMCache, the AQLM path, `NCCL_P2P_LEVEL`.
@@ -99,7 +99,7 @@ More memory and speed, not done here (both need a KLD gate):
 - `csrc/nq_decwait.cu` compiles with `-arch=sm_121a`.
 - `streaming/smoke_unified.py`: the direct-to-slot path is byte-exact against the bounce path (A100, mapped memory over PCIe).
 - The fork's ARVQ CUDA kernels compile for sm_121a with CUDA 13.
-- Backbone: all 49 non-expert files of ARVQ-v2-hybrid match the sha256s recorded at build time, and v2 was seeded from a full v1 copy. v1 is what SM120 serves.
+- Backbone: `spark_backbone/` in the 1.75 repo is a byte-identical copy (sha256 checked) of the files this serve used to download from the old ARVQ-v2-hybrid repo at commit cb95231. Its non-expert weights match `base/` (what SM120 serves); it differs in keeping the MTP layer's routed experts in BF16, which `spark/mtp_fp8.py` converts to fp8.
 
 ## Hardware TODO
 
