@@ -31,7 +31,7 @@ import numpy as np
 import torch
 
 BASE = dict(lam=0.3, plane="lr", lr_tau=0.05, rmax=4, oc_tau=0.01, oc_max=4, stats="full", base_var="sign", inner=0,
-            base_K=1.5, cfg="b15", recipe="full")
+            base_K=1.5, cfg="b15", recipe="full", base_K_up=None, base_K_dn=None, res_up=None, res_dn=None)
 ARMS = {
     "base": dict(),                                                  # == the campaign (reference; not re-encoded)
     # pilot stage B (2x2 over {lam, fisher} on top of the Flash plane)
@@ -46,7 +46,45 @@ ARMS = {
     "L15": dict(lam=0.15),
     "PL15": dict(plane="ocol", lr_tau=0.02, lam=0.15),
     "F": dict(stats="fisher"),
+    # asymmetric base at the same average (up and down have equal size): L2 = 1.5 avg, L4 kept ~4.06 / 4.31
+    #   AU: up 1.25 + res 2.8125 (4.06), down 1.75 + res 2.5625 (4.31)   -> more base bits on down
+    #   AD: up 1.75 + res 2.25 (4.00),   down 1.25 + res 2.8125 (4.06)   -> more base bits on up
+    # Encoder: all four patterns exist (nq15 PATTERNS + ergo_fracvit instances); serving needs kernel work (README).
+    "AU": dict(base_K_up=1.25, res_up=2.8125, base_K_dn=1.75, res_dn=2.5625),
+    "AD": dict(base_K_up=1.75, res_up=2.25, base_K_dn=1.25, res_dn=2.8125),
+    "PAU": dict(plane="ocol", lr_tau=0.02, base_K_up=1.25, res_up=2.8125, base_K_dn=1.75, res_dn=2.5625),
 }
+
+
+def servable(cfg):
+    """True if the shipped sm120 Ergo kernels decode this arm as is (base 1.5 both, residual 2.5 / 2.8125, r <= 4)."""
+    return cfg["base_K_up"] is None and cfg["base_K_dn"] is None and cfg["base_K"] == 1.5 and cfg["rmax"] <= 4
+
+
+class ProjBaseHook:
+    """Per-projection base K: NE.BASE_K is a module global read by nq15.prep / base_quant / pack during ONE projection's
+    encode_projection, so setting it in a prep wrapper (projection told apart by shape: up [4096, 8192], down
+    [8192, 4096]) gives each projection its own base pattern; the planes record meta.base_K per projection and the
+    reference decoder (nq15.ring_levels) reads it from there."""
+
+    def __init__(self, NE, cfg):
+        self.NE, self.cfg = NE, cfg
+
+    def __enter__(self):
+        NE, c = self.NE, self.cfg
+        self._prep, self._K = NE.prep, NE.BASE_K
+        if c["base_K_up"] is None and c["base_K_dn"] is None:
+            return self
+        prep0 = NE.prep
+
+        def prep(W, *a, **k):
+            NE.BASE_K = c["base_K_up"] if W.shape[0] < W.shape[1] else c["base_K_dn"]
+            return prep0(W, *a, **k)
+        NE.prep = prep
+        return self
+
+    def __exit__(self, *exc):
+        self.NE.prep, self.NE.BASE_K = self._prep, self._K
 
 
 def arm_cfg(name):

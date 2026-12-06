@@ -74,11 +74,12 @@ def main():
         Wu, Wd = src.expert(L, E)
         HG = st.HG(L, E, Wu, Wd, G[E], recipe=cfg["recipe"])
         t1 = time.time()
-        with B.PlaneHook(NE, cfg) as ph:
-            art, _ = NE.encode_expert([Wu, Wd], HG, res_K=res_K, lr=lr, lam=cfg["lam"], base_var=cfg["base_var"],
+        rk = dict(res_K, **({"up": cfg["res_up"]} if cfg["res_up"] else {}), **({"down": cfg["res_dn"]} if cfg["res_dn"] else {}))
+        with B.PlaneHook(NE, cfg) as ph, B.ProjBaseHook(NE, cfg):
+            art, _ = NE.encode_expert([Wu, Wd], HG, res_K=rk, lr=lr, lam=cfg["lam"], base_var=cfg["base_var"],
                                       inner=cfg["inner"])
         t2 = time.time()
-        art["meta"].update(layer=L, expert=E, cfg=cfg["cfg"], base_K=NE.BASE_K, recipe=cfg["recipe"], nsh=nqe.NSH,
+        art["meta"].update(layer=L, expert=E, cfg=cfg["cfg"], base_K={p: art[p]["meta"]["base_K"] for p in nqe.PROJ}, recipe=cfg["recipe"], nsh=nqe.NSH,
                            hg_meta=HG["meta"], t_stats=round(t1 - t0, 2), t_encode=round(t2 - t1, 2),
                            source="Amazon-FMR/Ergo MXFP4 (dequantised)", stats=a.cap,
                            base2=dict(arm=cfg, plane=ph.log, fisher=a.fisher if cfg["stats"] == "fisher" else None))
