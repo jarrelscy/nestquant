@@ -256,6 +256,60 @@ def main():
             assert any(k.endswith(".stripe") and f is not None for k, f in lm.fds.items())
             print(f"6 [{nn}] stripe records {env}: slots byte-identical  OK")
         lm.stripe = ""
+        # 9. ERGO_DEC_PIPE (merged multi-layer O_DIRECT batch on a reader thread, next group prefetched) and ERGO_SWAP_SYNC
+        calls = []
+        orig = lm.read_rows_multi
+
+        def counted(items, orig=orig):
+            calls.append(sorted({it[1] for it in items})); return orig(items)
+        lm.read_rows_multi = counted
+        EN._DEC_PIPE = True
+        try:
+            for env in ({"ERGO_DEC_RAMTIER": "0", "ERGO_DEC_DIO": "1", "ERGO_DEC_SETS": "2"},
+                        {"ERGO_DEC_RAMTIER": "1", "ERGO_DEC_DIO": "1", "ERGO_DEC_SETS": "2"},
+                        {"ERGO_DEC_RAMTIER": "0", "ERGO_DEC_DIO": "1", "ERGO_DEC_SETS": "3"}):
+                calls.clear(); reset(rt); X = run_streamer(rt, ups, env)
+                assert all(torch.equal(slots_of(rt)[k], base[k]) for k in base), ("pipe slots", env)
+                assert calls and any(len(c) > 1 for c in calls), ("no multi-layer batch", calls)
+                print(f"9 [{nn}] ERGO_DEC_PIPE {env}: slots byte-identical, {len(calls)} merged batches "
+                      f"(layers per batch {[len(c) for c in calls]})  OK")
+            # SYNC: superseded promotions (no longer planned) are skipped; order = score desc
+            EN._SWAP_SYNC = True
+            rt.hot = np.zeros((EN.NL, EN.NE), bool); rt.score = torch.zeros(EN.NL, EN.NE)
+            keep = [(L, e) for L, e in ups if (L + e) % 2 == 0]
+            for L, e in keep:
+                rt.hot[L - EN.L0, e] = True; rt.score[L - EN.L0, e] = float(10 * L + e)
+            reset(rt); X = run_streamer(rt, ups, {"ERGO_DEC_RAMTIER": "1", "ERGO_DEC_DIO": "1", "ERGO_DEC_SETS": "2"})
+            got = {(L, e) for L, ly in rt.lay.items() for e in ly.slot}
+            assert got == set(keep) and X.stats.get("skipped", 0) == len(ups) - len(keep), (got, X.stats)
+            assert all(torch.equal(slots_of(rt)[k], base[k]) for k in keep)
+            for L, e in keep[:3]:                       # sync_lists: demote unplanned residents, promote planned by score
+                rt.hot[L - EN.L0, e] = False
+            u, dn = X.sync_lists()
+            assert sorted(dn) == sorted(keep[:3]) and u == []
+            rt.hot[keep[0][0] - EN.L0, keep[0][1]] = True; rt.lay[keep[0][0]].slot.pop(keep[0][1])
+            X2 = types.SimpleNamespace(rt=rt); u, dn = EN.Streamer.sync_lists(X2)
+            assert u == [keep[0]], u
+            rt.held = True; assert EN.Streamer.sync_lists(X2) == ([], []); rt.held = False
+            print(f"9 [{nn}] ERGO_SWAP_SYNC: {len(ups) - len(keep)} superseded promotions skipped, sync_lists demotes / "
+                  f"promotes by plan, held -> no-op  OK")
+            EN._SWAP_SYNC = False; EN._SWAP_SKIP = True
+            for pipe in (False, True):              # SKIP: FIFO order, superseded ups and re-planned downs skipped
+                EN._DEC_PIPE = pipe
+                rt.hot = np.zeros((EN.NL, EN.NE), bool)
+                for L, e in keep:
+                    rt.hot[L - EN.L0, e] = True
+                reset(rt); X = run_streamer(rt, ups, {"ERGO_DEC_RAMTIER": "1", "ERGO_DEC_DIO": "1", "ERGO_DEC_SETS": "2"})
+                got = {(L, e) for L, ly in rt.lay.items() for e in ly.slot}
+                assert got == set(keep) and all(torch.equal(slots_of(rt)[k], base[k]) for k in keep), (pipe, got)
+                X.run([], keep[:2])                 # demotions of experts that are still planned: skipped
+                assert {(L, e) for L, ly in rt.lay.items() for e in ly.slot} == set(keep)
+            print(f"9 [{nn}] ERGO_SWAP_SKIP (run and run_pipe): superseded promotions + re-planned demotions skipped  OK")
+        finally:
+            EN._DEC_PIPE = False; EN._SWAP_SYNC = False; EN._SWAP_SKIP = False; lm.read_rows_multi = orig
+            for a_ in ("hot", "score"):
+                if hasattr(rt, a_):
+                    delattr(rt, a_)
         rt.lmpf = None
 
     # flag on but no loader (ERGO_LMPF=0): plain fallback
@@ -341,6 +395,18 @@ def test_fill(d, lay, ref, nio):
     lm.prefill_tier(2, floor_gb=0.0, mbps=1e6); lm.tpre.join(); undo()
     assert sorted(lm.tmap) == [(1, 2), (1, 3), (2, 2), (2, 3)], sorted(lm.tmap)
     print("8 ERGO_TIER_FILL=decode: ranking order, slots from the tier byte-identical; malformed -> prior  OK")
+    # 8c. ERGO_TIER_QUOTA=decode: per-layer rows from "_quota", same total, largest remainder, capped at NE
+    fq = f"{d}/tier_q.json"; json.dump({"_quota": {str(L): (L % 5) + 1 for L in range(1, 64)}}, open(fq, "w"))
+    q = LF.decode_quota(EN, 63, 48 * 63, fq)
+    assert sum(q.values()) == 48 * 63 and set(q) == set(range(1, 64)) and max(q.values()) <= EN.NE
+    assert q[4] > q[5] and abs(q[4] / q[5] - 5.0) < 0.1, q
+    json.dump({"1": list(range(256))}, open(fq, "w"))
+    try:
+        LF.decode_quota(EN, 63, 100, fq); bad = False
+    except KeyError:
+        bad = True
+    assert bad
+    print("8 ERGO_TIER_QUOTA=decode: per-layer rows proportional to _quota, total kept; no _quota -> error (uniform)  OK")
 
 
 if __name__ == "__main__":

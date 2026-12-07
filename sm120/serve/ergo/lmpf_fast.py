@@ -337,6 +337,19 @@ def _cudart():
     return _CRT[0]
 
 
+def decode_quota(EN, nl, total, path):
+    """ERGO_TIER_QUOTA=decode: {L: rows} for layers L0..L0+nl-1 from the "_quota" of a tier_decode ranking file, rescaled
+    (largest remainder) to `total` rows, each <= NE; None if the file has no usable quota"""
+    import json
+    qd = {int(k): int(v) for k, v in json.load(open(path))["_quota"].items()}
+    raw = np.array([max(qd.get(L, 0), 0) for L in range(EN.L0, EN.L0 + nl)], np.float64)
+    if raw.sum() <= 0:
+        return None
+    qf = raw / raw.sum() * total; qi = np.floor(qf).astype(int)
+    qi[np.argsort(-(qf - qi))[:total - qi.sum()]] += 1
+    return {EN.L0 + i: int(min(v, EN.NE)) for i, v in enumerate(qi)}
+
+
 def _pinned_rows(n, row):
     """n page-aligned pinned rows of `row` bytes (row % AL == 0) -> (owner tensor, [row views]). Pinned with
     cudaHostRegister on an exact-size host tensor: tensor.pin_memory() goes through torch's caching host allocator,
@@ -455,6 +468,19 @@ def make(EN):
                                     nt, nt * rb / 1e9, min(q.values()), max(q.values()))
                 except Exception:
                     EN.log.exception("ergo LMPF RAM tier skew failed, uniform quota")
+            if s.tquota and s.tql is None and os.environ.get("ERGO_TIER_QUOTA", "") == "decode":
+                # ERGO_TIER_QUOTA=decode (default off = uniform): per-layer rows from the "_quota" of the ERGO_TIER_DECODE
+                # ranking (threads/41-jt2/tiersim2.py: proportional to the layer's decode promotions), rescaled to the same
+                # total, so the tier holds the experts the decode streamer actually promotes (same pinned bytes)
+                try:
+                    pq = os.environ.get("ERGO_TIER_DECODE", os.environ.get("ERGO_NQ", "") + "/serving/tier_decode.json")
+                    q = decode_quota(EN, nl, s.tquota * nl, pq)
+                    if q is not None:
+                        s.tql = q; nt = sum(q.values())
+                        EN.log.info("ergo LMPF RAM tier quota: decode ranking %s, per layer %d..%d (%d rows)", pq,
+                                    min(q.values()), max(q.values()), nt)
+                except Exception:
+                    EN.log.exception("ergo LMPF RAM tier quota: decode quota unusable, uniform")
             if s.tquota:
                 s._town, s.tier = _pinned_rows(nt if s.tql is not None else s.tquota * nl, rb)
                 s.tnext = 0
@@ -732,6 +758,25 @@ def make(EN):
                 return
             bad = s.nio.pread_batch(J[0], J[1], J[2], J[3], int(os.environ.get("ERGO_DEC_IOTH", "16")))
             assert bad == 0, ("decode O_DIRECT read failed", ly.f.path, bad)
+
+        def read_rows_multi(s, items):
+            """ERGO_DEC_PIPE: read_rows over [(layer, L, e, padded pinned row)] of several layers in ONE native batch"""
+            if not items:
+                return
+            if s.nio is None:
+                for ly, L, e, row in items:
+                    s._read(ly, e, row)
+                return
+            J = [[], [], [], []]
+            for ly, L, e, row in items:
+                for k_, a, m_, base in s._spans(ly, L, e):
+                    J[0].append(s._fdp(k_)); J[1].append(a); J[2].append(m_); J[3].append(row.data_ptr() + base)
+            if any(f is None for f in J[0]):
+                for ly, L, e, row in items:
+                    s._read(ly, e, row)
+                return
+            bad = s.nio.pread_batch(J[0], J[1], J[2], J[3], int(os.environ.get("ERGO_DEC_IOTH", "16")))
+            assert bad == 0, ("decode O_DIRECT read failed (multi)", bad)
 
         def _quota(s, L):
             return s.tquota if s.tql is None else s.tql.get(L, 0)

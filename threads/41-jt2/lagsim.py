@@ -22,6 +22,7 @@ ap.add_argument("--cap", type=int, default=12); ap.add_argument("--grace", type=
 ap.add_argument("--toks", type=float, default=88.0); ap.add_argument("--step_ms", type=float, default=27.0)
 ap.add_argument("--hit", type=float, default=0.25); ap.add_argument("--miss", type=float, default=1.2); ap.add_argument("--p", type=float, default=0.23)
 ap.add_argument("--down", type=float, default=0.05); ap.add_argument("--group", type=int, default=16)
+ap.add_argument("--coal_order", default="score", help="score | layer (coal mode promotion order)")
 a = ap.parse_args()
 NL, NE = 63, 256
 
@@ -48,22 +49,24 @@ def run_chain(R, S, sal, mode, rng):
     for b in range(1, nb):
         t0 = b * dt                                 # plan for block b known at t0 (end of block b-1)
         diff_up = R[b] & ~R[b - 1]; diff_dn = R[b - 1] & ~R[b]
-        if mode == "fifo":
+        if mode in ("fifo", "fifoskip"):
             ups = list(zip(*np.nonzero(diff_up))); dns = list(zip(*np.nonzero(diff_dn)))
             queue.append((t0, dns, ups))
         cur_plan = R[b]
         t1 = t0 + dt                                # block b is served during [t0, t1)
         # advance the streamer until t1, recording landings
         events = []                                 # (time, l, e, +1 promote / -1 demote)
-        if mode == "fifo":
+        if mode in ("fifo", "fifoskip"):
             while queue and max(t_free, queue[0][0]) < t1:
                 ta, dns, ups = queue.pop(0); t = max(t_free, ta)
                 for l, e in dns:
+                    if mode == "fifoskip" and cur_plan[l, e]:
+                        continue                    # planned again since: keep
                     if res[l, e]:
                         t += a.down; res[l, e] = False; demoted_at[l, e] = t; events.append((t, l, e, -1))
                 for l, e in ups:
-                    if res[l, e]:
-                        continue
+                    if res[l, e] or (mode == "fifoskip" and not cur_plan[l, e]):
+                        continue                    # superseded: not planned any more
                     t = max(t, demoted_at[l, e] + a.step_ms)
                     t += a.hit if rng.random() < a.p else a.miss
                     res[l, e] = True; land[l, e] = t; events.append((t, l, e, 1))
@@ -78,7 +81,7 @@ def run_chain(R, S, sal, mode, rng):
                     t += a.down; res[l, e] = False; demoted_at[l, e] = t; events.append((t, l, e, -1))
                 li, ei = np.nonzero(up)
                 if len(li):
-                    o = np.argsort(-S[b - 1][li, ei].astype(np.float32))[:a.group]
+                    o = (np.argsort(-S[b - 1][li, ei].astype(np.float32)) if a.coal_order == "score" else np.arange(len(li)))[:a.group]
                     for j in o:
                         l, e = li[j], ei[j]
                         t = max(t, demoted_at[l, e] + a.step_ms)
