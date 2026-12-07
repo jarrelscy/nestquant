@@ -34,12 +34,18 @@ TAB_FULL = "/data/Jarrel/ergo-nq/pred/delta_full.json"
 TAB_ABS = "/data/Jarrel/ergo-nq/pred/delta_abs.json"
 
 
-def replay(S, chain, pos, prior, H, hm, cap):
-    """= pred_fixed.replay with no fixed pool (= pred_train.replay_sets with SWAP_CAP = cap); cap 0 = top-H per block."""
+def replay(S, chain, pos, prior, H, hm, cap, cnt=None, grace=0):
+    """= pred_fixed.replay with no fixed pool (= pred_train.replay_sets with SWAP_CAP = cap); cap 0 = top-H per block.
+    cnt [nb, 256] actual hits of each block (native labels) -> wasted-swap stats; grace > 0 (needs cap): an expert promoted
+    by a swap is not demoted until it has been routed at least once since promotion, or for at most `grace` refreshes
+    (evictions then go to the lowest-score unprotected residents). Returns R, mean swaps/refresh, (wasted, promotions):
+    wasted = promoted experts evicted with zero hits since promotion."""
     nb = S.shape[0]
     static = torch.zeros(P.NE, dtype=torch.bool); static[torch.topk(prior, H).indices] = True
     R = torch.zeros(nb, P.NE, dtype=torch.bool); R[pos == 0] = static
-    swaps = nref = 0
+    prom = torch.zeros(nb, P.NE, dtype=torch.bool); used = torch.zeros_like(prom)       # state at the START of each block
+    age = torch.zeros(nb, P.NE, dtype=torch.int16)
+    swaps = nref = wasted = proms = 0
     for p in range(int(pos.max())):
         ix = torch.nonzero(pos == p)[:, 0]
         nxt = ix + 1
@@ -49,18 +55,26 @@ def replay(S, chain, pos, prior, H, hm, cap):
             continue
         sc = S[ix] * torch.where(R[ix], 1.0 + hm, 1.0)
         Ri = R[ix]
+        ui = used[ix] | ((cnt[ix] > 0) & Ri) if cnt is not None else used[ix]          # hits during block ix
+        ai = age[ix] + 1
         if cap:
+            prot = (Ri & prom[ix] & ~ui & (ai <= grace)) if grace else torch.zeros_like(Ri)
             ci, cidx = torch.topk(torch.where(Ri, torch.full_like(sc, -1e30), sc), cap, dim=1)
-            wo, widx = torch.topk(torch.where(Ri, -sc, torch.full_like(sc, -1e30)), cap, dim=1)
-            ok_ = ci > -wo
+            wo, widx = torch.topk(torch.where(Ri & ~prot, -sc, torch.full_like(sc, -1e30)), cap, dim=1)
+            ok_ = (ci > -wo) & (wo > -1e29)
             newR = Ri.clone()
             rr = torch.arange(len(ix))[:, None].expand_as(cidx)
             newR[rr[ok_], cidx[ok_]] = True; newR[rr[ok_], widx[ok_]] = False
         else:
             newR = torch.zeros_like(Ri); newR.scatter_(1, torch.topk(sc, H, dim=1).indices, True)
-        swaps += int((newR & ~Ri).sum()); nref += len(ix)
+        up = newR & ~Ri; down = Ri & ~newR
+        wasted += int((down & prom[ix] & ~ui).sum()); proms += int(up.sum())
+        swaps += int(up.sum()); nref += len(ix)
         R[nxt] = newR
-    return R, swaps / max(nref, 1)
+        prom[nxt] = (prom[ix] & newR & ~up) | up
+        used[nxt] = ui & newR & ~up
+        age[nxt] = torch.where(up, torch.zeros_like(ai), ai)
+    return R, swaps / max(nref, 1), (wasted, proms)
 
 
 def net_scores(path, X, L):
@@ -97,6 +111,7 @@ def run_layer(args):
     for arm in a.arms:
         parts = arm.split(":"); kind, ns = parts[0], int(parts[1]); H = ns - a.reserve
         cap = int(parts[2]) if len(parts) > 2 else a.reserve          # optional swap cap per refresh (default = reserve)
+        grace = int(parts[3][1:]) if len(parts) > 3 else 0           # optional ":gN" = protect promoted-unused for N refreshes
         J, dec, ohm = 1, 1.0, 0.0                       # oracle options: orc_cnt@J/dec/hm
         if "@" in kind:
             kind, o = kind.split("@"); J, dec, ohm = int(o.split("/")[0]), float(o.split("/")[1]), float(o.split("/")[2])
@@ -105,13 +120,13 @@ def run_layer(args):
             d = P.load_layer(L, "cpu", json.load(open(table)) if table else None, target)
             sub = {k: d[k][idx] for k in ("cnt", "sal", "chain", "pos", "win")}; sub["prior"] = d["prior"]
             X, _, _ = P.features(sub)
-            R, sw = replay(net_scores(path, X, L), chain, pos, prior, H, a.hm, cap)
+            R, sw, ws = replay(net_scores(path, X, L), chain, pos, prior, H, a.hm, cap, cnt, grace)
         elif kind == "orc_cnt":
-            R, sw = replay(ahead(cnt, J, dec) + pe, chain, pos, prior, H, ohm, cap)
+            R, sw, ws = replay(ahead(cnt, J, dec) + pe, chain, pos, prior, H, ohm, cap, cnt, grace)
         elif kind == "orc_sal":
-            R, sw = replay(ahead(salf / salf.sum(1).mean() * 16, J, dec) + pe, chain, pos, prior, H, ohm, cap)
+            R, sw, ws = replay(ahead(salf / salf.sum(1).mean() * 16, J, dec) + pe, chain, pos, prior, H, ohm, cap, cnt, grace)
         elif kind == "orc_cnt_nocap":
-            R, sw = replay(ahead(cnt, 1, 1.0) + pe, chain, pos, prior, H, 0.0, 0)
+            R, sw, ws = replay(ahead(cnt, 1, 1.0) + pe, chain, pos, prior, H, 0.0, 0, cnt)
         else:
             raise ValueError(kind)
         r = {}
@@ -119,7 +134,7 @@ def run_layer(args):
             c_, f_, s_, R_ = cnt[m], salf[m], sala[m], R[m]
             r[tag] = dict(cnt=float((c_ * R_).sum() / c_.sum()), sal=float((f_ * R_).sum() / f_.sum()),
                           hot_abs=float((s_ * R_).sum()), tot_abs=float(s_.sum()))
-        r["swaps"] = sw
+        r["swaps"] = sw; r["wasted"] = ws[0]; r["proms"] = ws[1]
         out[arm] = r
         plans[arm] = (chain[keep].numpy(), pos[keep].numpy(), R[keep].numpy())
     return L, out, plans
@@ -155,10 +170,11 @@ def main():
                           sal=float(np.mean([o[arm][tag]["sal"] for _, o, _ in res])),
                           psal=float(sum(o[arm][tag]["hot_abs"] for _, o, _ in res) / sum(o[arm][tag]["tot_abs"] for _, o, _ in res)))
         s["swaps"] = float(np.mean([o[arm]["swaps"] for _, o, _ in res]))
+        s["wasted_frac"] = float(sum(o[arm]["wasted"] for _, o, _ in res) / max(1, sum(o[arm]["proms"] for _, o, _ in res)))
         summ[arm] = s
         print(f"{arm:18s} whole chains: cnt {100 * s['all']['cnt']:.2f} sal {100 * s['all']['sal']:.2f} psal {100 * s['all']['psal']:.2f}"
               f" | first {a.nblk} blk: cnt {100 * s['first']['cnt']:.2f} sal {100 * s['first']['sal']:.2f} psal {100 * s['first']['psal']:.2f}"
-              f" | sw {s['swaps']:.2f}", flush=True)
+              f" | sw {s['swaps']:.2f} wasted {100 * s['wasted_frac']:.1f}%", flush=True)
     json.dump(dict(setup=vars(a), summary=summ, per_layer={str(L): o for L, o, _ in res}), open(f"{a.out}/coverage.json", "w"), indent=1)
     print(f"done {time.time() - t0:.0f}s")
 

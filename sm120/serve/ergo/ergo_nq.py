@@ -423,6 +423,10 @@ _PRED_ASYNC = os.environ.get("ERGO_PRED_ASYNC", "0") == "1"   # predictor net on
 # alongside the routing counts, same rows / weights / block scaling, for a salience-feature net (threads/40-ergo/
 # salpred_train.py, checkpoint feat "p2": sal feature = p2 * c_e / mL). Off: no extra tensor, no extra op.
 _SALP = os.environ.get("ERGO_SALP", "0") == "1"
+# ERGO_PROTECT (unset = off, unchanged): N > 0 = an expert promoted by a swap is not demoted by the capped refresh until it
+# has been routed at least once since promotion, or for at most N refreshes (evictions go to the lowest-score unprotected
+# residents); 0 = only track + log "wasted" swaps (promoted experts evicted with zero hits since promotion).
+_PROTECT = int(os.environ["ERGO_PROTECT"]) if os.environ.get("ERGO_PROTECT", "") != "" else None
 CNT_MAX = int(os.environ.get("ERGO_CNT_MAX", "64")) if _SPEC else 2 * BMAX
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
 SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
@@ -644,6 +648,9 @@ class Runtime:
         top = np.argsort(-pr, 1)[:, :s.nhot]
         s.hot = np.zeros((NL, NE), bool); s.hot[np.arange(NL)[:, None], top] = True
         s.ema = torch.zeros(NL, NE)
+        if _PROTECT is not None:                    # promoted-by-swap / hit-since-promotion / refreshes-since-promotion
+            s.pprom = np.zeros((NL, NE), bool); s.pused = np.zeros((NL, NE), bool); s.page = np.zeros((NL, NE), np.int64)
+            s.pwasted = 0; s.pproms = 0
         s.swap_cap = int(os.environ.get("ERGO_SWAP_CAP", "3"))
         s.net = None
         npath = os.environ.get("ERGO_NET", os.environ["ERGO_NQ"] + "/serving/predictor/net_cnt.pt")
@@ -756,6 +763,8 @@ class Runtime:
                     s._rl = open(f"{rl}.r0.bin", "ab")
                 s._rl.write(cn.astype(np.float16).tobytes()); s._rl.write(np.packbits(applied, axis=1).tobytes()); s._rl.flush()
             s.hit += [cn.sum(), (cn * applied).sum(), (cn * s.hot).sum()]
+            if _PROTECT is not None:
+                s._prot_block(cn)
             s.nblk += 1
             if s.nblk % 50 == 0 and s.hit[0]:
                 st = s.X.stats
@@ -798,6 +807,20 @@ class Runtime:
             S = s.ema + 1e-4 * s.pr
         s._select(S)
 
+    def _prot_block(s, cn):
+        """ERGO_PROTECT: a decode block served by s.hot finished with counts cn [NL, NE]."""
+        s.pused |= (cn > 0) & s.hot
+        s.page += 1
+        if s.nblk % 50 == 49 and s.pproms:
+            log.info("ergo protect(%d): %d promotions, %d evicted with zero hits since promotion (%.1f%%)", _PROTECT,
+                     s.pproms, s.pwasted, 100 * s.pwasted / s.pproms)
+
+    def _protected(s):
+        """[NL, NE] bool: residents that the capped refresh must not demote (ERGO_PROTECT = N > 0)."""
+        if not _PROTECT:
+            return np.zeros((NL, NE), bool)
+        return s.hot & s.pprom & ~s.pused & (s.page <= _PROTECT)
+
     def _net_done(s):
         use_net, ev = s._npend; s._npend = None
         S = s._spin.clone() if use_net else s.ema + 1e-4 * s.pr
@@ -813,12 +836,20 @@ class Runtime:
             cap = _knob("swap_cap", s.swap_cap)     # runtime knob swap_cap (ERGO_SWAP_CAP at boot)
             R = torch.from_numpy(s.hot)
             ci, cidx = torch.topk(torch.where(R, torch.full_like(sc, -1e30), sc), cap, 1)
-            wo, widx = torch.topk(torch.where(R, -sc, torch.full_like(sc, -1e30)), cap, 1)
+            if _PROTECT:                            # protected residents are never eviction candidates
+                Rv = R & ~torch.from_numpy(s._protected())
+                wo, widx = torch.topk(torch.where(Rv, -sc, torch.full_like(sc, -1e30)), cap, 1)
+            else:
+                wo, widx = torch.topk(torch.where(R, -sc, torch.full_like(sc, -1e30)), cap, 1)
             ok = ci > -wo
             hot = s.hot.copy(); rr = np.arange(NL)[:, None].repeat(cap, 1)
             hot[rr[ok.numpy()], cidx.numpy()[ok.numpy()]] = True; hot[rr[ok.numpy()], widx.numpy()[ok.numpy()]] = False
         else:
             hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
+        if _PROTECT is not None:
+            up, down = hot & ~s.hot, s.hot & ~hot
+            s.pwasted += int((down & s.pprom & ~s.pused).sum()); s.pproms += int(up.sum())
+            s.pprom = (s.pprom & hot & ~up) | up; s.pused = s.pused & hot & ~up; s.page = np.where(up, 0, s.page)
         ups = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(hot & ~s.hot))]
         downs = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(~hot & s.hot))]
         s.hot = hot
