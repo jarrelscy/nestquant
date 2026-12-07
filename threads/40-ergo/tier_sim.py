@@ -1,0 +1,115 @@
+"""Decode RAM-tier hit-rate estimate: replay the net_cnt hot-set predictor (pred_train.replay_sets semantics, H = slots -
+reserve, swap cap) on the held-out decode blocks, record which experts get PROMOTED, and score tier fill rules.
+CPU only.  python tier_sim.py [--layers 1-63] [--H 50] [--caps 3,6] [--rows 100]"""
+import argparse, json, sys, time
+import numpy as np, torch
+sys.path.insert(0, "/data/Jarrel/ergo-nq/nq/threads/40-ergo")
+import pred_train as P
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--layers", default="1-63"); ap.add_argument("--H", type=int, default=50)
+ap.add_argument("--caps", default="3,6"); ap.add_argument("--rows", default="50,100,150,200")
+ap.add_argument("--hm", type=float, default=0.5); ap.add_argument("--out", default="tier_sim.json")
+a = ap.parse_args()
+torch.set_num_threads(12)
+P.BLK = "/data/Jarrel/ergo-nq/pred/decode_v1/blk"
+ck = torch.load("/data/Jarrel/ergo-nq/pred/decode_v1/net_cnt.pt", map_location="cpu")
+net = P.Net(ck["args"]["d"], ck["args"]["nl"]).eval(); net.load_state_dict(ck["state"])
+prior_dec = json.load(open("/pool/jarrelscy/models/Ergo-NQ-serve/serving/prior_decode.json"))
+NE = 256; lo, hi = map(int, a.layers.split("-"))
+caps = [int(c) for c in a.caps.split(",")]; rows = [int(r) for r in a.rows.split(",")]
+res = {}
+
+
+def replay(S, chain, pos, prior, H, hm, cap):
+    """= pred_train.replay_sets with SWAP_CAP=cap; also returns promotions per expert and residency per expert"""
+    nb = S.shape[0]
+    static = torch.zeros(NE, dtype=torch.bool); static[torch.topk(prior, H).indices] = True
+    R = torch.zeros(nb, NE, dtype=torch.bool); R[pos == 0] = static
+    promo = torch.zeros(NE); nref = 0
+    for p in range(int(pos.max())):
+        ix = torch.nonzero(pos == p)[:, 0]; nxt = ix + 1; ok = nxt < nb; ix, nxt = ix[ok], nxt[ok]
+        ok = chain[nxt] == chain[ix]; ix, nxt = ix[ok], nxt[ok]
+        if not len(ix):
+            continue
+        sc = S[ix] * torch.where(R[ix], 1.0 + hm, 1.0); Ri = R[ix]
+        ci, cidx = torch.topk(torch.where(Ri, torch.full_like(sc, -1e30), sc), cap, dim=1)
+        wo, widx = torch.topk(torch.where(Ri, -sc, torch.full_like(sc, -1e30)), cap, dim=1)
+        ok_ = ci > -wo
+        newR = Ri.clone(); rr = torch.arange(len(ix))[:, None].expand_as(cidx)
+        newR[rr[ok_], cidx[ok_]] = True; newR[rr[ok_], widx[ok_]] = False
+        promo += (newR & ~Ri).sum(0).float(); nref += len(ix)
+        R[nxt] = newR
+    return R, promo, nref
+
+
+t0 = time.time()
+for L in range(lo, hi + 1):
+    d = P.load_layer(L, "cpu", None, "cnt")
+    X, _, _ = P.features(d)
+    pd = np.array(prior_dec[str(L)], np.float64); prank = np.argsort(-pd)
+    out = {}
+    for sp in (1, 2):
+        idx = torch.nonzero(d["split"] == sp)[:, 0]
+        with torch.no_grad():
+            S = torch.cat([net(X[idx[i:i + 512]], torch.full((len(idx[i:i + 512]),), L, dtype=torch.long)).float().exp()
+                           for i in range(0, len(idx), 512)])
+        for cap in caps:
+            R, promo, nref = replay(S, d["chain"][idx], d["pos"][idx], d["prior"], a.H, a.hm, cap)
+            c = d["cnt"][idx]
+            out[f"{sp}/{cap}"] = dict(promo=promo.tolist(), nref=nref, res=R.float().mean(0).tolist(),
+                                      cov=float((c * R).sum() / c.sum()))
+    res[L] = dict(out=out, prank=prank.tolist())
+    print(f"L{L} {time.time() - t0:.0f}s " + " ".join(f"{k}: sw/ref {sum(v['promo']) / max(v['nref'], 1):.2f} cov {v['cov']:.3f}"
+                                                    for k, v in out.items()), flush=True)
+
+json.dump(res, open(a.out, "w"))
+
+
+# ---------- tier policies ----------
+def evalp(cap, nrow):
+    """per policy: decode hit (promotions served from tier) and prefill value (share of non-resident experts in tier),
+    decode-aware rules fit on one split, scored on the other"""
+    acc = {}
+    for L, r in res.items():
+        pr = r["prank"]
+        for sp, ot in ((1, 2), (2, 1)):
+            ev = r["out"][f"{sp}/{cap}"]; fit = r["out"][f"{ot}/{cap}"]
+            pm = np.array(ev["promo"]); nonres = 1 - np.array(ev["res"])
+            pf = np.array(fit["promo"]); rf = np.array(fit["res"])
+            id_order = [e for e in range(NE) if e not in set(pr[:8])]
+            pol = {
+                "prior[8:8+n] (prod prefill_tier, boot nhot 8)": pr[8:8 + nrow],
+                "prior[50:50+n] (prefill_tier at grown nhot)": pr[50:50 + nrow],
+                "prodlike 48 lazy(id order)+prior[8:]": None,
+                "decode-aware: top promo (other split)": list(np.argsort(-(pf + 1e-6 * (NE - np.argsort(pr)))))[:nrow],
+                "split: top promo half + least-resident half": None,
+            }
+            lz = id_order[:min(48, nrow)]; rest = [e for e in pr[8:] if e not in set(lz)]
+            pol["prodlike 48 lazy(id order)+prior[8:]"] = (lz + rest)[:nrow]
+            hp = [int(e) for e in np.argsort(-pf)[:nrow // 2]]
+            lr_ = [int(e) for e in np.argsort(rf) if e not in set(hp)]   # least resident = best prefill value
+            pol["split: top promo half + least-resident half"] = (hp + lr_)[:nrow]
+            for off in range(30, 80, 10):
+                pol[f"prior[{off}:{off}+n]"] = pr[off:off + nrow]
+            orc = list(np.argsort(-pm))[:nrow]
+            pol["oracle (same split promo)"] = orc
+            for k, t in pol.items():
+                t = list(t)
+                h = pm[t].sum() / max(pm.sum(), 1e-9); v = nonres[t].sum() / nonres.sum()
+                a_ = acc.setdefault(k, [0.0, 0.0, 0.0, 0])
+                a_[0] += pm[t].sum(); a_[1] += pm.sum(); a_[2] += v; a_[3] += 1
+    return {k: (v[0] / v[1], v[2] / v[3]) for k, v in acc.items()}
+
+
+summ = {}
+for cap in caps:
+    sw = np.mean([sum(r["out"][f"{s}/{cap}"]["promo"]) / r["out"][f"{s}/{cap}"]["nref"] for r in res.values() for s in (1, 2)])
+    cv = np.mean([r["out"][f"{s}/{cap}"]["cov"] for r in res.values() for s in (1, 2)])
+    print(f"\n=== H {a.H} cap {cap}: {sw:.2f} promotions/layer/refresh, resident coverage {100 * cv:.1f}%")
+    for nrow in rows:
+        e = evalp(cap, nrow); summ[f"{cap}/{nrow}"] = e
+        print(f"  tier rows/layer {nrow} ({nrow * 63 * 5578752 / 1e9:.1f} GB/rank):")
+        for k, (h, v) in e.items():
+            print(f"    {k:52s} decode hit {100 * h:5.1f}%   prefill ring share {100 * v:5.1f}%")
+json.dump(summ, open(a.out.replace(".json", "_summary.json"), "w"), indent=1)
