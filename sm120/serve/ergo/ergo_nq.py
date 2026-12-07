@@ -825,6 +825,15 @@ class Runtime:
             s.hit += [cn.sum(), (cn * applied).sum(), (cn * s.hot).sum()]
             if _PROTECT is not None:
                 s._prot_block(cn)
+            if _SALP and p2 is not None:            # salience-weighted 4-bit coverage: sum p^2 * c_e (c_e of a salp net, else 1)
+                q = p2.cpu().numpy().astype(np.float64)
+                ce = getattr(s.net, "ce", None) if s.net is not None else None
+                if ce is not None:
+                    q = q * ce.cpu().numpy()
+                s.hitq = getattr(s, "hitq", np.zeros(3)) + [q.sum(), (q * applied).sum(), (q * s.hot).sum()]
+                if s.nblk % 50 == 49 and s.hitq[0] > 0:
+                    log.info("ergo hot %% of salience (decode, sum p^2 * c_e): resident %.1f predicted %.1f",
+                             100 * s.hitq[1] / s.hitq[0], 100 * s.hitq[2] / s.hitq[0])
             s.nblk += 1
             if s.nblk % 50 == 0 and s.hit[0]:
                 st = s.X.stats
