@@ -655,7 +655,7 @@ class Runtime:
         s.net = None
         npath = os.environ.get("ERGO_NET", os.environ["ERGO_NQ"] + "/serving/predictor/net_cnt.pt")
         if os.environ.get("ERGO_PRED", "net") == "net" and os.path.exists(npath):
-            s.net = NetPredictor(npath, pr, getattr(s, "mL", None), s.dev)
+            s.net = make_predictor(npath, pr, getattr(s, "mL", None), s.dev)
             if s.net.salp and not _SALP:
                 raise RuntimeError(f"ergo NQ: predictor {npath} needs sum p^2 block stats: set ERGO_SALP=1")
             log.info("ergo NQ rank %d: hot-set predictor = net %s (fallback EMA: ERGO_PRED=ema)", s.rank, npath)
@@ -921,6 +921,65 @@ class NetPredictor:
                         torch.full_like(cn, float(np.log1p(s.pos))), s.prior], -1).half()
         s.pos += 1
         return s.net(X, s.L).float().exp()
+
+
+def make_predictor(path, prior_counts, mL, dev):
+    """ERGO_NET checkpoint -> NetPredictor (pred_train / salpred_train nets) or JTPredictor (jt_ergo.py: has "win")."""
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    if "win" in ck:
+        return JTPredictor(ck, dev)
+    return NetPredictor(path, prior_counts, mL, dev)
+
+
+class JTPredictor:
+    """jT (threads/36-tfpred TFPred, ported to Ergo by threads/40-ergo/jt_ergo.py) run online. Per refresh: the block's
+    salience sum p^2 * c_e / sc_in (ERGO_SALP stats) is appended to a per-request history; inputs = the last F = 32 blocks
+    and C = 32 chunks of 8 blocks before them (chunk phase = request-relative, as offline where it is arbitrary), the
+    request's prefill routing fraction pf (the prefill seed block / 16), ans = 0, rpos = blocks since request start.
+    Scores = predicted salience in the next 64 tokens (windows [0,16) + [16,64)), like jt_ergo.py score."""
+    salp = True
+    HMAX = 32 + 32 * 8 + 8
+
+    def __init__(s, ck, dev):
+        sys.path.insert(0, os.path.join(NQ_HOME, "threads", "36-tfpred"))
+        import model as JM
+        JM.NL = ck.get("NL", NL); assert JM.NL == NL
+        cfg = {k: v for k, v in ck["cfg"].items() if k in ("d", "nh", "nblk", "W", "content", "P")}
+        s.net = JM.TFPred(**cfg).float().to(dev).eval(); s.net.load_state_dict(ck["state"]); s.dev = dev
+        s.F, s.C, s.CK = 32, 32, 8
+        s.ce = torch.tensor([ck["ce"][str(L)] for L in range(L0, L0 + NL)], dtype=torch.float32, device=dev)
+        s.sc = torch.tensor(ck["sc_in"], dtype=torch.float32, device=dev)[:, None]
+        wl = np.diff(ck["win"]).astype(np.float32); s.w0, s.w1 = float(wl[0]), float(wl[1])
+        s.hist = torch.zeros(s.HMAX, NL, NE, device=dev)               # ring of block salience, newest at (n-1) % HMAX
+        s.pf = torch.zeros(NL, NE, device=dev)
+        s.reset()
+
+    def reset(s):
+        s.n = 0; s.want_pf = True; s.hist.zero_(); s.pf.zero_()
+
+    @torch.no_grad()
+    def step(s, cnt, p2=None):
+        return s.step_dev(cnt, p2).cpu()
+
+    @torch.no_grad()
+    def step_dev(s, cnt, p2=None):
+        c = cnt.to(s.dev, non_blocking=True).float()
+        if s.want_pf:                                   # first call after reset() = the prefill seed block (dec=False)
+            s.want_pf = False; s.pf = c / 16.0
+        else:
+            s.hist[s.n % s.HMAX] = p2.to(s.dev, non_blocking=True).float() * s.ce / s.sc; s.n += 1
+        r = s.n - 1                                     # request-relative index of the newest block (-1: none yet)
+        idx = torch.arange(r - s.F + 1, r + 1, device=s.dev)
+        fine = torch.where((idx >= 0)[:, None, None], s.hist[idx % s.HMAX], torch.zeros((), device=s.dev))
+        c_end = (r - s.F + 1) // s.CK
+        coarse = torch.zeros(s.C, NL, NE, device=s.dev)
+        for j, ci in enumerate(range(c_end - s.C, c_end)):
+            if ci >= 0:
+                b = torch.arange(ci * s.CK, ci * s.CK + s.CK, device=s.dev)
+                coarse[j] = s.hist[b % s.HMAX].sum(0)
+        lr = s.net(fine[None], coarse[None], s.pf[None], torch.zeros(1, s.F, device=s.dev),
+                   torch.tensor([float(max(r, 0))], device=s.dev))[0].float()
+        return lr[..., 0].exp() * s.w0 + lr[..., 1].exp() * s.w1
 
 
 RT = Runtime()
