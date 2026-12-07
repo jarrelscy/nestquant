@@ -703,6 +703,25 @@ class Runtime:
         log.warning("ergo NQ: no prior %s, initial hot set = experts 0..%d", p, s.nhot - 1)
         return np.tile(np.arange(NE, 0, -1, dtype=np.float64), (NL, 1))
 
+    def _load_net(s, npath, pr, fb):
+        """ERGO_NET checkpoint -> predictor; a missing / unloadable checkpoint, or a salience net without ERGO_SALP=1,
+        falls back to the count net (fb) with a warning, so the server still starts; no file at all -> EMA."""
+        for path in ([npath, fb] if npath != fb else [fb]):
+            if not os.path.exists(path):
+                log.warning("ergo NQ: predictor %s not found%s", path, " -> falling back to " + fb if path != fb else "")
+                continue
+            try:
+                net = make_predictor(path, pr, getattr(s, "mL", None), s.dev)
+            except Exception:
+                log.exception("ergo NQ: predictor %s failed to load%s", path, " -> falling back to " + fb if path != fb else "")
+                continue
+            if getattr(net, "salp", False) and not _SALP:
+                log.warning("ergo NQ: predictor %s needs sum p^2 block stats (ERGO_SALP=1) -> falling back to %s", path, fb)
+                continue
+            s.net_path = path
+            return net
+        return None
+
     def start(s):
         pr = s.prior(); s.pr = torch.tensor(pr / pr.sum(1, keepdims=True), dtype=torch.float32)
         top = np.argsort(-pr, 1)[:, :s.nhot]
@@ -713,12 +732,13 @@ class Runtime:
             s.pwasted = 0; s.pproms = 0
         s.swap_cap = int(os.environ.get("ERGO_SWAP_CAP", "3"))
         s.net = None
-        npath = os.environ.get("ERGO_NET", os.environ["ERGO_NQ"] + "/serving/predictor/net_cnt.pt")
-        if os.environ.get("ERGO_PRED", "net") == "net" and os.path.exists(npath):
-            s.net = make_predictor(npath, pr, getattr(s, "mL", None), s.dev)
-            if s.net.salp and not _SALP:
-                raise RuntimeError(f"ergo NQ: predictor {npath} needs sum p^2 block stats: set ERGO_SALP=1")
-            log.info("ergo NQ rank %d: hot-set predictor = net %s (fallback EMA: ERGO_PRED=ema)", s.rank, npath)
+        fb = os.environ["ERGO_NQ"] + "/serving/predictor/net_cnt.pt"           # count net: always the fallback
+        npath = os.environ.get("ERGO_NET", fb)
+        if os.environ.get("ERGO_PRED", "net") == "net":
+            s.net = s._load_net(npath, pr, fb)
+        if s.net is not None:
+            log.info("ergo NQ rank %d: hot-set predictor = %s %s (fallback EMA: ERGO_PRED=ema)", s.rank,
+                     type(s.net).__name__, s.net_path)
         else:
             log.info("ergo NQ rank %d: hot-set predictor = EMA count, half-life %g blocks", s.rank, s.hl)
         s.X = Streamer(s)
@@ -829,8 +849,14 @@ class Runtime:
                 q = p2.cpu().numpy().astype(np.float64)
                 if not hasattr(s, "_salce"):        # ERGO_SALP_CE = json {L: [256]} (logging weights; default: the net's c_e)
                     f = os.environ.get("ERGO_SALP_CE", "")
+                    t = None
                     if f:
-                        t = json.load(open(f)); s._salce = np.array([t[str(L)] for L in range(L0, L0 + NL)], np.float64)
+                        try:
+                            t = json.load(open(f))
+                        except Exception:
+                            log.warning("ergo NQ: ERGO_SALP_CE %s unreadable -> salience log uses the net's c_e", f)
+                    if t is not None:
+                        s._salce = np.array([t[str(L)] for L in range(L0, L0 + NL)], np.float64)
                     else:
                         ce = getattr(s.net, "ce", None) if s.net is not None else None
                         s._salce = ce.cpu().numpy().astype(np.float64) if ce is not None else None

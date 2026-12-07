@@ -20,7 +20,7 @@ tags:
 
 ## Quick start (4x RTX PRO 6000 Blackwell, 96 GB)
 
-You need 4x RTX PRO 6000 Blackwell (96 GB each), Docker with the NVIDIA container toolkit, about 256 GB of host RAM,
+You need 4x RTX PRO 6000 Blackwell (96 GB each), Docker with the NVIDIA container toolkit, host RAM for a ~120 GB server footprint (measured on a 251 GB box),
 about 650 GB free on fast NVMe, and the `hf` CLI (`pip install -U "huggingface_hub[cli]"`).
 
 ```bash
@@ -58,9 +58,9 @@ speed. Decode is much less sensitive.
    (for example `0:8,1:8,2:4`) overrides this.
 3. **Optional:** `./start_ergo.sh shard /models/ergo /mnt/ssd0,/mnt/ssd1,/mnt/ssd2` spreads the per-layer shards over
    the drives too. Decode reads these for hot-set swaps.
-4. **Host RAM:** `RING_RAM_GB` (default 33 per GPU, 132 GB in total) keeps part of the residuals in pinned RAM, so
-   fewer reads go to SSD. On a host with less than 256 GB, lower it, for example `RING_RAM_GB=16`. Prefill gets
-   slower. Decode does not change.
+4. **Host RAM:** `RING_RAM_GB` (default 16 per GPU, 64 GB in total) keeps part of the residuals in pinned RAM, so
+   fewer reads go to SSD. It serves prefill sweeps and decode promotions. More RAM speeds up short prefills only:
+   8K prefill is ~1,080 tok/s at 16 GB and ~1,220-1,340 at 33 GB. 64K prefill and decode do not change.
 5. **Check the log** (`docker logs ergo-nq`): look for `ergo LMPF ring reads from stripes` and `per-drive read queues`.
    If it says `no stripe copy`, the first drive in `STRIPE_W` has no `layers/L1/tp0.idx.json`.
 
@@ -74,8 +74,8 @@ experts re-quantized by **NestQuant** into a nested 1.5-bit / 4-bit code. It run
 (96 GB)** with the full 1M-token context:
 
 - every expert is resident on the GPUs at the 1.5-bit level (~50 GB per GPU);
-- a floating set of hot experts is upgraded to 4 bits (4.19 bpw) by adding a residual read from NVMe, steered by a
-  routing predictor;
+- a floating set of hot experts is upgraded to 4 bits (4.19 bpw) by adding a residual read from RAM or NVMe, steered
+  by a salience predictor over the request's routing history;
 - long prompts are prefilled layer-major, with every routed expert at 4 bits.
 
 Everything outside the routed experts is Amazon's release unchanged. Attention, shared expert and dense-layer linears
@@ -94,11 +94,12 @@ Measured on 4x RTX PRO 6000 Blackwell Max-Q (96 GB), 250 W power cap, PCIe (no N
 |---|---|
 | max context / KV cache | 1,048,576 tokens per request (KV pool 1,057,853 tokens; FP8 KV on the 16 global layers, BF16 on the sliding-window layers) |
 | 4-bit (hot) experts | 53 of 256 per layer at the 1M config (17.7 GiB slot pool per GPU) |
-| prefill (layer-major, every routed expert at 4 bits) | 8K 1,341 tok/s · 32K ~2,150 · 64K 2,201-2,371 · 128K ~2,016 |
-| decode, code | 92-97 tok/s (DSpark draft, FP8, k=3; mean accepted length ~2.7) |
-| decode, prose | 67-81 tok/s (accepted length 1.9-2.3) |
+| prefill (layer-major, every routed expert at 4 bits) | 8K ~1,080 tok/s (1,341 with `RING_RAM_GB=33`) · 32K ~2,150 · 64K ~2,360-2,480 · 128K ~2,016 |
+| decode, code | 88-92 tok/s (DSpark draft, FP8, k=3; mean accepted length ~2.7) |
+| decode, prose | 68-76 tok/s (accepted length 1.9-2.3) |
+| decode KL, forced (GLM-5.3-Flash method) | **0.056** (old count predictor 0.059); full vocabulary, every position through real decode, one request, 8 held-out windows x 2,048 tokens; GLM-5.3-Flash measured 0.090 the same way |
 | decode at ~1M context | 77 tok/s |
-| 4-bit share of activated experts, decode | ~56-63% live (per-2K-window oracle ~60%, static prior ~39%), ~53 4-bit slots per layer at 1M context |
+| 4-bit share of activated experts, decode | ~64% of routes and ~75% of routing salience live (jT predictor), ~53 4-bit slots per layer at 1M context |
 | 4-bit share of activated experts, prefill | 100% (every prefill chunk of >= 256 new tokens) |
 | KL(native ‖ this), teacher-forced, held-out text | **0.071** ± 0.001 at full 4-bit prefill (NLL 1.1519 vs native 1.1494) |
 | needle in a haystack (depth 0.5) | pass at 128K, 512K and 768K; miss at 1M |
@@ -109,9 +110,13 @@ reasoning, agent and tool-calling text not used for calibration; top-64 log-prob
 same text run on the decode-time hot-set path (part 1.5-bit, part 4-bit) gives KL 0.140. Short prompt chunks used that
 path in earlier configs; the default now runs every prefill chunk of >= 256 tokens at 4 bits.
 
-Hardware notes: host RAM in the 256 GB class (the server pins a 33 GB per-GPU RAM tier for the prefill ring and used
-166 GiB of host memory; `RING_RAM_GB` lowers it at a prefill-speed cost). NVMe bandwidth sets the prefill speed: the
-4-bit residuals are read from SSD on every prefill sweep and hot-set swap.
+The forced decode KL feeds a fixed held-out text one token at a time through the real decode path (hot-set refreshes,
+swaps and DSpark drafts as in serving; drafts count only when they match the text) and compares the full next-token
+distribution with Amazon's release in BF16.
+
+Hardware notes: the server pins a 16 GB per-GPU RAM tier (`RING_RAM_GB`) and leaves ~130 GB of a 251 GB host free.
+NVMe bandwidth sets the prefill speed: the 4-bit residuals are read from SSD on every prefill sweep and hot-set swap.
+Serve one request at a time (`SEQS=1`, the default): concurrent requests share one hot set, which hurts quality.
 
 ### Expert quantization
 
@@ -127,7 +132,7 @@ RMSNorm and the post-FFN gains; two-sided for the down projection), calibrated o
 ## Serve
 
 Requirements: 4x 96 GB SM120 GPUs (RTX PRO 6000 Blackwell), Docker with the NVIDIA container toolkit, ~633 GB of disk
-(several NVMe drives help), ~256 GB host RAM, the `hf` CLI, and an API key in `VLLM_API_KEY`. No repacking: this repo is
+(several NVMe drives help), host RAM for a ~120 GB server footprint, the `hf` CLI, and an API key in `VLLM_API_KEY`. No repacking: this repo is
 the serve format.
 
 ```bash
@@ -141,7 +146,8 @@ It runs the official `vllm/vllm-openai:amazon-fmr-ergo` image (Ergo chat templat
 thinking) with a bind-mounted overlay that swaps in the NestQuant expert kernels, and DSpark speculative decoding with
 the FP8 draft in `draft/`. An optional speed-proportional stripe copy of the residuals (`stripe_nvme.py`, ~360 GB)
 speeds up short prefills; see "Tune for your SSDs" above. Knobs (env): `NHOT` (4-bit slots per layer), `MAXLEN`, `MNBT` (prefill chunk),
-`LMPFW_MIN` (smallest chunk that runs at 4 bits), `SPEC_K` (draft tokens; empty = no draft), `RING_RAM_GB`, `PORT`; see
+`LMPFW_MIN` (smallest chunk that runs at 4 bits), `SPEC_K` (draft tokens; empty = no draft), `RING_RAM_GB`, `SEQS`
+(default 1), `SWAP_CAP`, `NET` (predictor checkpoint), `PORT`; see
 `serve_ergo.sh` and the [README](https://github.com/jarrelscy/nestquant/tree/ergo/sm120/serve/ergo) (final config, open
 items).
 
@@ -152,7 +158,8 @@ items).
 | `layers/L{1..63}/tp{0..3}.safetensors` | NestQuant 1.5/4 routed experts, 4 tensor-parallel shards per layer (`manifest.json`: format, per-projection meta, checksums) |
 | `model/` | Amazon's non-expert weights (as released), config without the MXFP4 quantization block, tokenizer, chat template |
 | `serving/prior.json`, `serving/prior_decode.json` | routing priors for the initial hot set (prefill / decode) |
-| `serving/predictor/net_cnt.pt` | hot-set predictor (small net over recent routing counts, refreshed every 16 tokens; EMA fallback), `eval_slots.json` = its offline evaluation |
+| `serving/predictor/jt_sal.pt` | hot-set predictor (jT: a small transformer over each request's per-block routing counts and routing-weight salience; predicts each expert's salience over the next 64 tokens; 5 MB), `delta_full.json` = per-expert 4-bit benefit weights it uses |
+| `serving/predictor/net_cnt.pt` | fallback predictor (small net over recent routing counts), `eval_slots.json` = its offline evaluation |
 | `draft/` | [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative-decoding draft converted to block FP8 (`dspark_fp8.py`); same license, `draft/LICENSE.md` |
 | `LICENSE.md` | Amazon Ergo Open-Weights License + Acceptable Use Policy (Exhibit A) |
 

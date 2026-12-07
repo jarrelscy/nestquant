@@ -25,11 +25,12 @@ tuning: [sm120/serve/ergo/README.md](sm120/serve/ergo/README.md).
 | Nested levels | 1.5-bit base (1.52 bits/weight, always in VRAM, ~50 GB per GPU) + residual -> 4-bit (4.19 bits/weight) |
 | Hot experts (4-bit slots) | 53 of 256 per layer (20.7%) at the 1M config, a 17.7 GiB pool per GPU |
 | Max KV context | 1,048,576 tokens per request (KV pool 1,057,853 tokens; FP8 KV on the global layers, BF16 on sliding-window layers) |
-| Activated experts served at 4 bits, decode | 56-63% measured live at 53 slots (a per-2K-window oracle reaches ~60%; a static prior 39%) |
+| Activated experts served at 4 bits, decode | ~64% of routes, ~75% of routing salience live at 53 slots (jT salience predictor, swap cap 12, RAM tier) |
 | Activated experts served at 4 bits, prefill | 100% (every prefill chunk of >= 256 new tokens) |
 | Slot vs context trade | one more slot on every layer costs ~342 MiB per GPU, about 40K tokens of KV |
-| Speed | decode 92-97 tok/s on code, 67-81 on prose (DSpark draft); prefill 1,341 tok/s at 8K, 2,201-2,371 at 64K |
-| Quality | KL vs Amazon's MXFP4 release 0.071 (held-out text, 4-bit prefill) |
+| Speed | decode 88-92 tok/s on code, 68-76 on prose (DSpark draft); prefill ~1,080 tok/s at 8K with the default 16 GB/GPU RAM tier (1,341 at 33 GB), ~2,400 at 64K |
+| Quality | KL vs Amazon's MXFP4 release 0.071 (held-out text, 4-bit prefill); forced decode KL 0.056 (full vocabulary, every position through real decode, 8 held-out windows; GLM-5.3-Flash 0.090 the same way) |
+| Serving | one request at a time by default (`SEQS=1`): concurrent requests share one hot set, which hurts quality |
 
 Estimated 4-bit share of activated experts with more slots (hot-set predictor, offline eval on held-out decode
 routing; the oracle knows the next window's routing):
