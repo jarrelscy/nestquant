@@ -501,14 +501,36 @@ class SlotPool:
 
 class Streamer:
     """host thread: promote (pread raw residual -> pinned -> H2D -> GPU repack into a slot -> mailbox level-4 row)
-    and demote (mailbox level-2 row; the slot returns to the pool once the layer has applied it)"""
+    and demote (mailbox level-2 row; the slot returns to the pool once the layer has applied it).
+
+    ERGO_DEC_RAMTIER=1 (default 0 = unchanged): a promotion whose residual sits in the LMPF pinned RAM tier
+    (lmpf_fast, ERGO_RING_RAM_GB) is H2D'd straight from the tier row (no read); misses fall back to the read below.
+    Same raw bytes into the same GPU staging buffer -> same repack -> byte-identical slot records.
+    ERGO_DEC_DIO=1 (default 0, needs the lmpf_fast loader with ERGO_LMPF_DIO=1): misses are read by O_DIRECT (stripe
+    records with ERGO_STRIPE, else the shard spans) in one native batch into padded pinned rows instead of buffered
+    os.preadv of the shard file. ERGO_DEC_SETS=2: two staging sets alternate between read groups, so group b+1's reads
+    do not wait for group b's H2D/repack (default 1 = unchanged)."""
 
     def __init__(s, rt, nbuf=16):
         s.rt = rt; dev = rt.dev; s.q = queue.Queue(); s.st = torch.cuda.Stream(dev)
-        s.hb = [torch.empty(RAW_B, dtype=torch.uint8).pin_memory() for _ in range(nbuf)]
-        s.gb = [torch.empty(RAW_B, dtype=torch.uint8, device=dev) for _ in range(nbuf)]
-        s.ev = [None] * nbuf; s.pend = []; s.busy = False
+        lm = getattr(rt, "lmpf", None)
+        s.lm = lm if os.environ.get("ERGO_DEC_RAMTIER", "0") == "1" and hasattr(lm, "tier_row") else None
+        s.dio = lm if (os.environ.get("ERGO_DEC_DIO", "0") == "1" and hasattr(lm, "read_rows") and getattr(lm, "dio", False)) else None
+        s.nb = nbuf; nsets = max(1, int(os.environ.get("ERGO_DEC_SETS", "1"))); n = nbuf * nsets
+        if s.dio is not None:                       # page-aligned padded rows [UPS | DNS] (O_DIRECT targets)
+            import lmpf_fast
+            row = (RAW_UP + 2 * 4096 - 1) // 4096 * 4096 + (RAW_DN + 2 * 4096 - 1) // 4096 * 4096
+            s._hown, s.hb = lmpf_fast._pinned_rows(n, row)
+        else:
+            s.hb = [torch.empty(RAW_B, dtype=torch.uint8).pin_memory() for _ in range(n)]
+        s.gb = [torch.empty(RAW_B, dtype=torch.uint8, device=dev) for _ in range(n)]
+        s.ev = [None] * n; s.pend = []; s.busy = False
         s.stats = dict(ups=0, downs=0, bytes=0, t=0.0, read_t=0.0)
+        if s.lm is not None:
+            s.stats.update(tier_hit=0, tier_miss=0)
+        if s.lm is not None or s.dio is not None or nsets > 1:
+            log.info("ergo NQ rank %s: decode streamer %d x %d staging, RAM tier %s, O_DIRECT misses %s", getattr(rt, "rank", "?"),
+                     nsets, nbuf, "on" if s.lm is not None else "off", "on" if s.dio is not None else "off")
         s.io = ThreadPoolExecutor(int(os.environ.get("ERGO_IO_THREADS", "16")))
         s.th = threading.Thread(target=s.loop, name="ergo-stream", daemon=True); s.th.start()
 
@@ -551,18 +573,19 @@ class Streamer:
             ly.MB.post(e, ly.rows2[e], s.st); del ly.slot[e]; s.pend.append((L, e, i)); s.stats["downs"] += 1
         s.st.synchronize()
         ups = [(L, e) for L, e in ups if e not in rt.lay[L].slot]
-        nb = len(s.hb)
-        for b0 in range(0, len(ups), nb):
+        nb = s.nb; nset = len(s.hb) // nb
+        for gi, b0 in enumerate(range(0, len(ups), nb)):
             if getattr(rt, "held", False):              # slot borrow (ergo_lmpfw) waiting: stop; resynced on return
                 break
-            grp = ups[b0:b0 + nb]
-            for k in range(len(grp)):
+            grp = ups[b0:b0 + nb]; o = (gi % nset) * nb  # staging set of this group
+            for k in range(o, o + len(grp)):
                 if s.ev[k] is not None:
                     s.ev[k].synchronize()
             t = time.time()
-            list(s.io.map(lambda a: rt.lay[a[1]].read_raw(a[2], s.hb[a[0]].numpy()), [(k, L, e) for k, (L, e) in enumerate(grp)]))
+            src = s.stage(grp, o)
             s.stats["read_t"] += time.time() - t
-            for k, (L, e) in enumerate(grp):
+            for j, (L, e) in enumerate(grp):
+                k = o + j
                 while not P.free:
                     s._reap()
                     if not P.free:
@@ -571,7 +594,11 @@ class Streamer:
                 while not ly.MB.done(e):
                     time.sleep(0.0005)
                 with torch.cuda.stream(s.st):
-                    s.gb[k].copy_(s.hb[k], non_blocking=True)
+                    if src is None:
+                        s.gb[k].copy_(s.hb[k], non_blocking=True)
+                    else:
+                        for v, off in src[j]:
+                            s.gb[k][off:off + v.numel()].copy_(v, non_blocking=True)
                     Layer.fill_slot(s.gb[k], P.slot(i), ly.inv)
                     ev = torch.cuda.Event(); ev.record(s.st); s.ev[k] = ev
                 ly.MB.post(e, ly.rows(4, P.ptr(i), e)[0], s.st); ly.slot[e] = i
@@ -579,6 +606,39 @@ class Streamer:
         s.st.synchronize(); s._reap()
         for ly in rt.lay.values():
             ly.MB.pins.clear()
+
+    def stage(s, grp, o):
+        """make the raw residuals of grp = [(L, e)] available on the host for staging buffers o, o+1, ...
+        Default (both flags off): read_raw into hb[o + j], returns None (caller copies hb[k] whole, as before).
+        Else returns per item [(pinned source view, byte offset in the raw residual)]: a RAM-tier row (hit) or the
+        item's own staging row (miss, read here)."""
+        rt = s.rt
+        if s.lm is None and s.dio is None:
+            list(s.io.map(lambda a: rt.lay[a[1]].read_raw(a[2], s.hb[a[0]].numpy()),
+                          [(o + j, L, e) for j, (L, e) in enumerate(grp)]))
+            return None
+        src = [None] * len(grp); miss = []
+        for j, (L, e) in enumerate(grp):
+            row = s.lm.tier_row(L, e) if s.lm is not None else None
+            if row is not None:
+                src[j] = s.lm.segs(rt.lay[L], e, row); s.stats["tier_hit"] += 1
+            else:
+                miss.append(j)
+                if s.lm is not None:
+                    s.stats["tier_miss"] += 1
+        if s.dio is not None:                         # O_DIRECT misses, one native batch per layer
+            byL = {}
+            for j in miss:
+                byL.setdefault(grp[j][0], []).append(j)
+            for L, js in byL.items():
+                s.dio.read_rows(rt.lay[L], L, [(grp[j][1], s.hb[o + j]) for j in js])
+            for j in miss:
+                L, e = grp[j]; src[j] = s.dio.segs(rt.lay[L], e, s.hb[o + j])
+        else:
+            list(s.io.map(lambda j: rt.lay[grp[j][0]].read_raw(grp[j][1], s.hb[o + j].numpy()), miss))
+            for j in miss:
+                src[j] = [(s.hb[o + j], 0)]
+        return src
 
 
 class Runtime:
@@ -745,6 +805,10 @@ class Runtime:
                     s._mkto, s._mkto_blk = mkto, s.nblk
                 log.info("ergo hot %% of activated (decode): resident %.1f predicted %.1f | %d blk %d swaps | io %.1f GB %.0fs read | mk_timeouts %d",
                          100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"], mkto)
+                if "tier_hit" in st:                # ERGO_DEC_RAMTIER: promotions served from the pinned RAM tier
+                    n_ = st["tier_hit"] + st["tier_miss"]
+                    log.info("ergo decode RAM tier: hit %d miss %d (%.1f%% of promotions)", st["tier_hit"], st["tier_miss"],
+                             100 * st["tier_hit"] / max(n_, 1))
         if s.mode != "float":
             return
         if not dec and s.net is not None:          # new request: the net's chain state restarts (pred_train features)
