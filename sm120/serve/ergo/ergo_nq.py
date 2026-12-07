@@ -767,9 +767,15 @@ class Runtime:
                 s._prot_block(cn)
             if _SALP and p2 is not None:            # salience-weighted 4-bit coverage: sum p^2 * c_e (c_e of a salp net, else 1)
                 q = p2.cpu().numpy().astype(np.float64)
-                ce = getattr(s.net, "ce", None) if s.net is not None else None
-                if ce is not None:
-                    q = q * ce.cpu().numpy()
+                if not hasattr(s, "_salce"):        # ERGO_SALP_CE = json {L: [256]} (logging weights; default: the net's c_e)
+                    f = os.environ.get("ERGO_SALP_CE", "")
+                    if f:
+                        t = json.load(open(f)); s._salce = np.array([t[str(L)] for L in range(L0, L0 + NL)], np.float64)
+                    else:
+                        ce = getattr(s.net, "ce", None) if s.net is not None else None
+                        s._salce = ce.cpu().numpy().astype(np.float64) if ce is not None else None
+                if s._salce is not None:
+                    q = q * s._salce
                 s.hitq = getattr(s, "hitq", np.zeros(3)) + [q.sum(), (q * applied).sum(), (q * s.hot).sum()]
                 if s.nblk % 50 == 49 and s.hitq[0] > 0:
                     log.info("ergo hot %% of salience (decode, sum p^2 * c_e): resident %.1f predicted %.1f",
