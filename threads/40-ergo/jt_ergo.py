@@ -148,7 +148,7 @@ def score(a):
     Z = build_streams(); ck = torch.load(a.ck, map_location="cpu", weights_only=False)
     net = M.TFPred(**{k: v for k, v in ck["cfg"].items() if k in ("d", "nh", "nblk", "W", "content", "P")}).to(dev).eval()
     net.load_state_dict(ck["state"])
-    cs = chains(Z, 2); B = make_blocks(cs, Z, dev)
+    cs = chains(Z, a.split); B = make_blocks(cs, Z, dev)
     S = torch.zeros(B.nb, 63, 256)
     wl = torch.tensor(np.diff(D.WIN), dtype=torch.float32)
     for i in range(0, B.nb, a.bs):
@@ -167,7 +167,7 @@ def score(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["fit", "score", "build"]); ap.add_argument("--out", default=""); ap.add_argument("--ck", default="")
-    ap.add_argument("--steps", type=int, default=8000); ap.add_argument("--bs", type=int, default=8)
+    ap.add_argument("--split", type=int, default=2); ap.add_argument("--steps", type=int, default=8000); ap.add_argument("--bs", type=int, default=8)
     ap.add_argument("--d", type=int, default=64); ap.add_argument("--nblk", type=int, default=2); ap.add_argument("--lr", type=float, default=1e-3)
     a = ap.parse_args()
     {"fit": fit, "score": score, "build": lambda a: build_streams()}[a.cmd](a)
