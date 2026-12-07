@@ -95,7 +95,8 @@ def run_layer(args):
     keep = pos < a.nblk
     out, plans = {}, {}
     for arm in a.arms:
-        kind, ns = arm.split(":"); ns = int(ns); H = ns - a.reserve
+        parts = arm.split(":"); kind, ns = parts[0], int(parts[1]); H = ns - a.reserve
+        cap = int(parts[2]) if len(parts) > 2 else a.reserve          # optional swap cap per refresh (default = reserve)
         J, dec, ohm = 1, 1.0, 0.0                       # oracle options: orc_cnt@J/dec/hm
         if "@" in kind:
             kind, o = kind.split("@"); J, dec, ohm = int(o.split("/")[0]), float(o.split("/")[1]), float(o.split("/")[2])
@@ -104,11 +105,11 @@ def run_layer(args):
             d = P.load_layer(L, "cpu", json.load(open(table)) if table else None, target)
             sub = {k: d[k][idx] for k in ("cnt", "sal", "chain", "pos", "win")}; sub["prior"] = d["prior"]
             X, _, _ = P.features(sub)
-            R, sw = replay(net_scores(path, X, L), chain, pos, prior, H, a.hm, a.reserve)
+            R, sw = replay(net_scores(path, X, L), chain, pos, prior, H, a.hm, cap)
         elif kind == "orc_cnt":
-            R, sw = replay(ahead(cnt, J, dec) + pe, chain, pos, prior, H, ohm, a.reserve)
+            R, sw = replay(ahead(cnt, J, dec) + pe, chain, pos, prior, H, ohm, cap)
         elif kind == "orc_sal":
-            R, sw = replay(ahead(salf / salf.sum(1).mean() * 16, J, dec) + pe, chain, pos, prior, H, ohm, a.reserve)
+            R, sw = replay(ahead(salf / salf.sum(1).mean() * 16, J, dec) + pe, chain, pos, prior, H, ohm, cap)
         elif kind == "orc_cnt_nocap":
             R, sw = replay(ahead(cnt, 1, 1.0) + pe, chain, pos, prior, H, 0.0, 0)
         else:

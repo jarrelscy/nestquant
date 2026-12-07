@@ -419,9 +419,18 @@ _WARM = [False]                                     # True while vLLM warms up /
 _SPEC = os.environ.get("ERGO_SPEC", "0") == "1"
 _BLK_DIV = float(os.environ.get("ERGO_BLK_DIV", "1"))
 _PRED_ASYNC = os.environ.get("ERGO_PRED_ASYNC", "0") == "1"   # predictor net on a side stream, applied a step later
+# ERGO_SALP=1 (default off = unchanged): also accumulate sum p^2 (routing weight incl. routed scale, squared) per expert
+# alongside the routing counts, same rows / weights / block scaling, for a salience-feature net (threads/40-ergo/
+# salpred_train.py, checkpoint feat "p2": sal feature = p2 * c_e / mL). Off: no extra tensor, no extra op.
+_SALP = os.environ.get("ERGO_SALP", "0") == "1"
 CNT_MAX = int(os.environ.get("ERGO_CNT_MAX", "64")) if _SPEC else 2 * BMAX
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
 SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
+
+
+def _add_p2(L, ids, w, bad, T):
+    """ERGO_SALP: RT.p2[layer] += p^2 per routed expert, with the count weights (0 for padding / junk rows)."""
+    RT.p2[L - L0].index_add_(0, ids.reshape(-1), torch.nan_to_num(w.float().reshape(-1).square()) * _count_weights(bad, T))
 
 
 def _count_weights(bad, T):
@@ -599,6 +608,8 @@ class Runtime:
                 nslot = s.nhot * NL + int(os.environ.get("ERGO_SPARE", "64"))
                 s.pool = SlotPool(nslot, s.dev)
                 s.cnt = torch.zeros(NL, NE, dtype=torch.float32, device=s.dev)
+                if _SALP:
+                    s.p2 = torch.zeros(NL, NE, dtype=torch.float32, device=s.dev)
                 s.W = Work(s.dev)
                 s.pfx = dict(Wa=None, Wd=None)
                 s.lmpf = None; s.lmpf_min = int(os.environ.get("ERGO_LMPF_MIN", "2048"))
@@ -638,6 +649,8 @@ class Runtime:
         npath = os.environ.get("ERGO_NET", os.environ["ERGO_NQ"] + "/serving/predictor/net_cnt.pt")
         if os.environ.get("ERGO_PRED", "net") == "net" and os.path.exists(npath):
             s.net = NetPredictor(npath, pr, getattr(s, "mL", None), s.dev)
+            if s.net.salp and not _SALP:
+                raise RuntimeError(f"ergo NQ: predictor {npath} needs sum p^2 block stats: set ERGO_SALP=1")
             log.info("ergo NQ rank %d: hot-set predictor = net %s (fallback EMA: ERGO_PRED=ema)", s.rank, npath)
         else:
             log.info("ergo NQ rank %d: hot-set predictor = EMA count, half-life %g blocks", s.rank, s.hl)
@@ -685,7 +698,11 @@ class Runtime:
         if s.X is None:
             return
         if prefill:                                 # forward recorded the prompt tail's routing counts as one block
-            s._end(s.cnt.clone(), dec=False); s.cnt.zero_(); s.tok = 0.0; s.nrows = 0.0
+            if _SALP:
+                s._end(s.cnt.clone(), dec=False, p2=s.p2.clone()); s.p2.zero_()
+            else:
+                s._end(s.cnt.clone(), dec=False)
+            s.cnt.zero_(); s.tok = 0.0; s.nrows = 0.0
             if s.lmpf is not None and s.lmpf.stats["routes"]:
                 st = s.lmpf.stats
                 log.info("ergo LMPF: %d visits, level-4 share of prefill routes %.3f, %.1f GB read, ring wait %.1fs, %d sync | "
@@ -701,7 +718,11 @@ class Runtime:
             s._net_done()
         pend = getattr(s, "_pend", None)
         if pend is not None and pend[1].query():   # previous block's counts have landed on the host (no sync)
-            s._pend = None; s._end(pend[0].clone())
+            s._pend = None
+            if _SALP:
+                s._end(pend[0][0].clone(), p2=pend[0][1].clone())
+            else:
+                s._end(pend[0].clone())
         # block length: BLOCK tokens per stream. Spec verify steps carry k+1 rows per stream (mostly rejected drafts), so
         # counting rows ends a block every ~2 verify steps and the predictor then swaps ~3x more often per second than
         # plain decode (streamer saturated, resident hot share far below predicted). ERGO_BLK_DIV / knob blk_div divides
@@ -712,12 +733,16 @@ class Runtime:
             # counts go to pinned host memory asynchronously and are consumed at a later step: a blocking .cpu() here
             # stalled vLLM's async scheduling every block (every ~2 verify steps with DSpark)
             if not hasattr(s, "_cpin"):
-                s._cpin = torch.empty(NL, NE, dtype=torch.float32).pin_memory()
-            c = s.cnt * (BLOCK / max(s.nrows, 1.0)); s.cnt.zero_(); s.tok = 0.0; s.nrows = 0.0
+                s._cpin = torch.empty((2, NL, NE) if _SALP else (NL, NE), dtype=torch.float32).pin_memory()
+            if _SALP:                               # same per-row normalisation as the counts
+                c = torch.stack([s.cnt, s.p2]) * (BLOCK / max(s.nrows, 1.0)); s.p2.zero_()
+            else:
+                c = s.cnt * (BLOCK / max(s.nrows, 1.0))
+            s.cnt.zero_(); s.tok = 0.0; s.nrows = 0.0
             s._cpin.copy_(c, non_blocking=True); ev = torch.cuda.Event(); ev.record()
             s._pend = (s._cpin, ev)
 
-    def _end(s, cnt, dec=True):
+    def _end(s, cnt, dec=True, p2=None):
         if getattr(s, "_npend", None) is not None:  # ERGO_PRED_ASYNC: previous block's scores first (keeps the order;
             s._npend[1].synchronize(); s._net_done()   # also before net.reset() frees state the side stream may use)
         c = cnt.cpu()
@@ -759,14 +784,14 @@ class Runtime:
             s._pside = side
             side.wait_stream(torch.cuda.current_stream(dv))
             with torch.cuda.stream(side):
-                Sg = s.net.step_dev(c)
+                Sg = s.net.step_dev(c, p2)
                 if not hasattr(s, "_spin"):
                     s._spin = torch.empty(Sg.shape, dtype=torch.float32).pin_memory()
                 s._spin.copy_(Sg, non_blocking=True); ev = torch.cuda.Event(); ev.record(side)
             s._npend = (use_net, ev)
             return
         if s.net is not None:
-            Sn = s.net.step(c)                     # always stepped, so its state is current when switched back on
+            Sn = s.net.step(c, p2)                 # always stepped, so its state is current when switched back on
         if use_net:
             S = Sn
         else:
@@ -834,6 +859,10 @@ class NetPredictor:
         ml = [mL[str(L)] for L in range(L0, L0 + NL)] if mL else [0.5] * NL
         s.mL = torch.tensor(ml, dtype=torch.float32, device=dev)[:, None]
         s.L = torch.arange(L0, L0 + NL, device=dev)
+        s.salp = ck.get("feat") == "p2"             # salpred net: sal feature = sum p^2 * c_e / mL (its own mL, c_e)
+        if s.salp:
+            s.ce = torch.tensor([ck["ce"][str(L)] for L in range(L0, L0 + NL)], dtype=torch.float32, device=dev)
+            s.mLp = torch.tensor([ck["mL"][str(L)] for L in range(L0, L0 + NL)], dtype=torch.float32, device=dev)[:, None]
         s.a = [0.5 ** (1.0 / h) for h in s.HL]
         s.reset()
 
@@ -841,14 +870,18 @@ class NetPredictor:
         s.em = torch.zeros(8, NL, NE, device=s.dev); s.since = torch.full((NL, NE), 64.0, device=s.dev); s.pos = 0
 
     @torch.no_grad()
-    def step(s, cnt):
+    def step(s, cnt, p2=None):
         """cnt [NL, NE] routing counts of the finished 16-token block -> scores [NL, NE] (cpu)"""
-        return s.step_dev(cnt).cpu()
+        return s.step_dev(cnt, p2).cpu()
 
     @torch.no_grad()
-    def step_dev(s, cnt):
+    def step_dev(s, cnt, p2=None):
         """as step, scores stay on the device (ERGO_PRED_ASYNC: run on a side stream)"""
-        c = cnt.to(s.dev, non_blocking=True).float(); cn = c / 16.0; sal = c / s.mL
+        c = cnt.to(s.dev, non_blocking=True).float(); cn = c / 16.0
+        if s.salp:
+            sal = p2.to(s.dev, non_blocking=True).float() * s.ce / s.mLp
+        else:
+            sal = c / s.mL
         for i, a in enumerate(s.a):
             s.em[i] = a * s.em[i] + (1 - a) * cn
             s.em[4 + i] = a * s.em[4 + i] + (1 - a) * sal
@@ -964,6 +997,8 @@ def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps, shmod
     cnt = RT.cnt[L - L0] if counting else None
     if _MK_ROUTE and (not _MK_TOGGLE or torch.cuda.is_current_stream_capturing() or _knob("mk_route", 1) == 1):
         ids, w, xh = MK.route(logits, router_bias, scale, x.contiguous(), cnt=cnt, pad=_mk_pad(T))
+        if _SALP and cnt is not None:
+            _add_p2(L, ids, w, torch.zeros(T, dtype=torch.bool, device=dev), T)
     else:
         from vllm.models.ergo.model import ergo_route
         w, ids = ergo_route(logits, router_bias, TOPK, scale)
@@ -972,6 +1007,8 @@ def _mk_moe(L, ly, x, logits, router_bias, norm_scale, shared, scale, eps, shmod
         ids = torch.where(bad[:, None], torch.arange(TOPK, device=dev)[None], ids)
         if cnt is not None:
             cnt.index_add_(0, ids.reshape(-1), _count_weights(bad, T))
+            if _SALP:
+                _add_p2(L, ids, w, bad, T)
         xh = x.half(); w = w.float().contiguous()
     rows = torch.empty(TOPK * T, H, dtype=torch.float32, device=dev)
     if _MK_RUNS and T > 1:                          # mk_moe.cu: mailbox + run table once, ONE call for 2 <= T <= 16 tokens
@@ -1024,11 +1061,18 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
         LMW[0].count(ids)
     if _SPEC and T <= CNT_MAX:
         RT.cnt[L - L0].index_add_(0, ids.reshape(-1), _count_weights(bad, T))
+        if _SALP:
+            _add_p2(L, ids, w, bad, T)
     elif T <= 2 * BMAX:
         RT.cnt[L - L0].index_add_(0, ids.reshape(-1), torch.ones(ids.numel(), device=dev))
+        if _SALP:
+            RT.p2[L - L0].index_add_(0, ids.reshape(-1), torch.nan_to_num(w.float().reshape(-1).square()))
     elif not torch.cuda.is_current_stream_capturing():
         tail = ids[-min(T, 256):].reshape(-1)       # prompt tail = the seed block of the decode predictor
         c = RT.cnt[L - L0]; c.zero_(); c.index_add_(0, tail, torch.ones(tail.numel(), device=dev)); c.mul_(BLOCK / min(T, 256))
+        if _SALP:
+            q = RT.p2[L - L0]; q.zero_()
+            q.index_add_(0, tail, torch.nan_to_num(w[-min(T, 256):].float().reshape(-1).square())); q.mul_(BLOCK / min(T, 256))
     if T <= BMAX:
         buf = torch.empty((TOPK + 1) * T, H, dtype=torch.float32, device=dev)
         decode(ly.table if _wt is None else _wt[0], RT.W, x.half(), ids, out=buf[:TOPK * T])
@@ -1462,6 +1506,8 @@ def hook_worker():
         n = int(getattr(so, "total_num_scheduled_tokens", 0) or 0)
         if n and not RT.started and not _WARM[0]:
             RT.started = True; RT.cnt.zero_(); RT.tok = 0.0
+            if _SALP:
+                RT.p2.zero_()
             if os.environ.get("ERGO_GROW", "1") == "1":
                 try:
                     RT.grow()
