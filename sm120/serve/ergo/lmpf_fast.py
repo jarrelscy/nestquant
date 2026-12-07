@@ -435,6 +435,13 @@ def make(EN):
             import threading
             s.tlock = threading.Lock(); s.tpre = None
             s.tpend = set()                               # (L, e) tier rows assigned by a lazy fill, read not done yet
+            # ERGO_TIER_LAZY_HOLD=1 (default 0 = unchanged): ring loads do not claim tier rows (lazy fills) until the
+            # boot-time prefill_tier has finished (if it has not started within ERGO_TIER_LAZY_HOLD_S seconds, default
+            # 900, the hold ends: a build without LMPFW never calls prefill_tier), so warmup / profile-run ring orders
+            # (expert id order) cannot use up the quota before the chosen fill rule runs. Filled rows are served as usual.
+            import time as _t
+            s.thold_until = (_t.time() + float(os.environ.get("ERGO_TIER_LAZY_HOLD_S", "900"))
+                             if os.environ.get("ERGO_TIER_LAZY_HOLD", "0") == "1" else 0.0)
             nl = int(os.environ.get("ERGO_RING_RAM_NL", EN.NL))    # layers sharing the tier (tests: fewer)
             s.tquota = nt // nl if nt else 0
             s.tql = None                                  # per-layer quota (ERGO_RING_RAM_SKEW), else tquota everywhere
@@ -628,12 +635,62 @@ def make(EN):
             with s.tlock:                        # the boot-time tier prefill thread assigns rows too
                 if k in s.tmap:
                     return s.tier[s.tmap[k]], False
+                if s.thold_until and s._held():
+                    return None, True
                 if s.tq.get(L, 0) < s._quota(L):
                     s.tq[L] = s.tq.get(L, 0) + 1; s.tmap[k] = s.tnext; s.tnext += 1
                     s.tpend.add(k)               # not readable by tier_row() until this load's reads are done
                     s.stats["tier_fill"] += 1
                     return s.tier[s.tmap[k]], True
             return None, True
+
+        def _held(s):
+            """lazy tier fills on hold (ERGO_TIER_LAZY_HOLD)? clears itself after the deadline"""
+            import time
+            if not s.thold_until:
+                return False
+            if s.tpre is not None:                   # prefill_tier started: hold until it finishes (its finally)
+                return True
+            if time.time() >= s.thold_until:         # never started (no LMPFW / ERGO_TIER_PREFILL=0): deadline
+                s.thold_until = 0.0
+            return bool(s.thold_until)
+
+        def tier_nhot(s, nhot):
+            """ERGO_TIER_NHOT: boot (default: the nhot passed in = the boot hot set size, prefill_tier runs at LMPFW
+            setup before Runtime.grow), grown (wait until the first step has run Runtime.grow, up to
+            ERGO_TIER_GROW_WAIT_S = 1800 s, then the grown rt.nhot), or an integer"""
+            import time
+            m = os.environ.get("ERGO_TIER_NHOT", "boot")
+            if m == "boot":
+                return int(nhot)
+            if m == "grown":
+                t_end = time.time() + float(os.environ.get("ERGO_TIER_GROW_WAIT_S", "1800"))
+                while not getattr(s.rt, "grown", False) and time.time() < t_end:
+                    time.sleep(0.5)
+                return int(getattr(s.rt, "nhot", nhot))
+            return int(m)
+
+        def tier_candidates(s, nhot):
+            """{L: tier fill order} for prefill_tier. ERGO_TIER_FILL=prior (default): the routing prior's ranks
+            [nhot:] (most popular outside the prior's top nhot). ERGO_TIER_FILL=decode: the per-layer ranking of
+            ERGO_TIER_DECODE (default $ERGO_NQ/serving/tier_decode.json, threads/40-ergo/tier_sim.py --emit): experts
+            by how often the decode hot-set predictor promotes them (the decode streamer reads these from the tier,
+            ERGO_DEC_RAMTIER); nhot is not used. Falls back to prior if the file is missing or malformed."""
+            Ls = sorted(s.rt.lay); prior = lambda L: [int(e) for e in np.argsort(-s.rt.pr[L - EN.L0].numpy())[nhot:]]
+            if os.environ.get("ERGO_TIER_FILL", "prior") == "decode":
+                p = os.environ.get("ERGO_TIER_DECODE", os.environ.get("ERGO_NQ", "") + "/serving/tier_decode.json")
+                try:
+                    import json
+                    d = json.load(open(p)); out = {}
+                    for L in Ls:
+                        r = [int(e) for e in d[str(L)]]
+                        assert sorted(r) == list(range(EN.NE)), ("tier_decode ranking not a permutation", L)
+                        out[L] = r
+                    EN.log.info("ergo LMPF RAM tier fill: decode ranking %s", p)
+                    return out
+                except Exception:
+                    EN.log.exception("ergo LMPF RAM tier fill: decode ranking %s unusable, prior fill", p)
+            return {L: prior(L) for L in Ls}
 
         def tier_row(s, L, e):
             """decode promotions (ergo_nq.Streamer, ERGO_DEC_RAMTIER=1): the pinned tier row holding expert e of layer L
@@ -687,7 +744,10 @@ def make(EN):
             `mbps` MB/s per rank; stops when MemAvailable < floor_gb (the tier is pinned already, so it should not
             move) or when the tier is full. A row becomes visible to the loader only after its read completed."""
             import threading, time
-            if s.tier is None or not s.dio or s.tpre is not None:
+            if s.tpre is not None:
+                return
+            if s.tier is None or not s.dio:
+                s.thold_until = 0.0                      # nothing will fill: release the lazy-fill hold
                 return
             EN_ = EN
 
@@ -704,10 +764,10 @@ def make(EN):
                 try:
                     torch.cuda.set_device(s.rt.dev)
                     Ls = sorted(s.rt.lay)
-                    cand = {}
-                    for L in Ls:
-                        pr = s.rt.pr[L - EN_.L0].numpy()
-                        cand[L] = [int(e) for e in np.argsort(-pr)[nhot:]]
+                    nh = s.tier_nhot(nhot)
+                    cand = s.tier_candidates(nh)
+                    EN_.log.info("ergo LMPF RAM tier prefill rank %d: fill %s, nhot %d, lazy hold %s", s.rt.rank,
+                                 os.environ.get("ERGO_TIER_FILL", "prior"), nh, "on" if s.thold_until else "off")
                     order = []
                     for j in range(EN_.NE):
                         for L in Ls:
@@ -756,6 +816,8 @@ def make(EN):
                                  nb / 1e9, time.time() - t0, why)
                 except Exception:
                     EN_.log.exception("ergo LMPF RAM tier prefill failed (lazy fill continues)")
+                finally:
+                    s.thold_until = 0.0                  # the fill rule ran: ring loads may claim leftover rows
             s.tpre = threading.Thread(target=run, name="ergo-tier-prefill", daemon=True); s.tpre.start()
 
         def _load(s, h, L, ex):

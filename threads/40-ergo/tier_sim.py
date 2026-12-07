@@ -1,6 +1,9 @@
 """Decode RAM-tier hit-rate estimate: replay the net_cnt hot-set predictor (pred_train.replay_sets semantics, H = slots -
 reserve, swap cap) on the held-out decode blocks, record which experts get PROMOTED, and score tier fill rules.
-CPU only.  python tier_sim.py [--layers 1-63] [--H 50] [--caps 3,6] [--rows 100]"""
+CPU only.  python tier_sim.py [--layers 1-63] [--H 50] [--caps 3,6] [--rows 100]
+  --emit PATH: also replay the training split 0 and write the decode tier ranking for ERGO_TIER_FILL=decode
+  (lmpf_fast.tier_candidates): {L: 256 expert ids by promotions over splits 0+1+2 at cap --emit_cap, prior tie-break}.
+  Its cross-validated hit rate = ranking fit on split 0 only, scored on the held-out splits 1 and 2 (printed)."""
 import argparse, json, sys, time
 import numpy as np, torch
 sys.path.insert(0, "/data/Jarrel/ergo-nq/nq/threads/40-ergo")
@@ -10,6 +13,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--layers", default="1-63"); ap.add_argument("--H", type=int, default=50)
 ap.add_argument("--caps", default="3,6"); ap.add_argument("--rows", default="50,100,150,200")
 ap.add_argument("--hm", type=float, default=0.5); ap.add_argument("--out", default="tier_sim.json")
+ap.add_argument("--emit", default=""); ap.add_argument("--emit_cap", type=int, default=6)
 a = ap.parse_args()
 torch.set_num_threads(12)
 P.BLK = "/data/Jarrel/ergo-nq/pred/decode_v1/blk"
@@ -49,7 +53,7 @@ for L in range(lo, hi + 1):
     X, _, _ = P.features(d)
     pd = np.array(prior_dec[str(L)], np.float64); prank = np.argsort(-pd)
     out = {}
-    for sp in (1, 2):
+    for sp in ((0, 1, 2) if a.emit else (1, 2)):
         idx = torch.nonzero(d["split"] == sp)[:, 0]
         with torch.no_grad():
             S = torch.cat([net(X[idx[i:i + 512]], torch.full((len(idx[i:i + 512]),), L, dtype=torch.long)).float().exp()
@@ -113,3 +117,28 @@ for cap in caps:
         for k, (h, v) in e.items():
             print(f"    {k:52s} decode hit {100 * h:5.1f}%   prefill ring share {100 * v:5.1f}%")
 json.dump(summ, open(a.out.replace(".json", "_summary.json"), "w"), indent=1)
+
+if a.emit:
+    cap = a.emit_cap
+    rank = {}
+    for L, r in res.items():                       # ranking over all splits (shipped file)
+        pr = np.array(r["prank"]); prpos = np.empty(NE); prpos[pr] = np.arange(NE)
+        pm = sum(np.array(r["out"][f"{sp}/{cap}"]["promo"]) for sp in (0, 1, 2))
+        rank[str(L)] = [int(e) for e in np.lexsort((prpos, -pm))]
+    print(f"\n=== emit cap {cap}: cross-validated (rank fit on split 0, scored on held-out splits 1+2)")
+    for nrow in rows:
+        h = [0.0, 0.0]; hp = [0.0, 0.0]; v = []
+        for L, r in res.items():
+            pr = np.array(r["prank"]); prpos = np.empty(NE); prpos[pr] = np.arange(NE)
+            p0 = np.array(r["out"][f"0/{cap}"]["promo"]); top = np.lexsort((prpos, -p0))[:nrow]
+            for sp in (1, 2):
+                pm = np.array(r["out"][f"{sp}/{cap}"]["promo"]); nonres = 1 - np.array(r["out"][f"{sp}/{cap}"]["res"])
+                h[0] += pm[top].sum(); h[1] += pm.sum(); hp[0] += pm[pr[8:8 + nrow]].sum(); hp[1] += pm.sum()
+                v.append(nonres[top].sum() / nonres.sum())
+        print(f"  rows/layer {nrow}: decode-aware (split-0 fit) hit {100 * h[0] / h[1]:.1f}%  vs prior[8:8+n] "
+              f"{100 * hp[0] / hp[1]:.1f}%  | prefill ring share {100 * np.mean(v):.1f}%")
+    json.dump(dict(rank, _meta=dict(source="threads/40-ergo/tier_sim.py --emit", H=a.H, cap=cap, hm=a.hm,
+                                    blk=P.BLK, net="/data/Jarrel/ergo-nq/pred/decode_v1/net_cnt.pt",
+                                    rule="experts by decode promotions (splits 0+1+2), routing-prior tie-break")),
+              open(a.emit, "w"))
+    print("wrote", a.emit)
