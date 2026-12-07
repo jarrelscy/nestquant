@@ -18,7 +18,7 @@ prior = np.stack([z[L]["cnt"][z[L]["split"] == 0].sum(0).astype(np.float64) for 
 
 class X:
     stats = {"bytes": 0, "read_t": 0.0}
-    def submit(s, ups, downs): pass
+    def submit(s, ups, downs, pace=True): pass
 
 
 class Lay:

@@ -469,6 +469,7 @@ if os.environ.get("ERGO_SWITCH_US", ""):
 #   after the streamer's own synchronize: no decode-path sync) + per-window wall time per engine step vs promotions completed
 #   in the window, logged every ERGO_SWAP_PROF_WIN (256) steps: the in-situ ms-of-step-time-per-promotion regression.
 _SWAP_PACE = int(os.environ.get("ERGO_SWAP_PACE", "0"))
+_SWAP_PACE_WAIT = float(os.environ.get("ERGO_SWAP_PACE_WAIT_MS", "50")) / 1e3
 _SWAP_PROF = os.environ.get("ERGO_SWAP_PROF", "0") == "1"
 _SWAP_PROF_WIN = int(os.environ.get("ERGO_SWAP_PROF_WIN", "256"))
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
@@ -604,8 +605,9 @@ class Streamer:
         s.io = ThreadPoolExecutor(int(os.environ.get("ERGO_IO_THREADS", "16")))
         s.th = threading.Thread(target=s.loop, name="ergo-stream", daemon=True); s.th.start()
 
-    def submit(s, ups, downs):
-        s.q.put((ups, downs))
+    def submit(s, ups, downs, pace=True):
+        """pace=False: bulk loads (post-grow topup, slot-borrow refill) bypass ERGO_SWAP_PACE"""
+        s.q.put((ups, downs, pace))
 
     def idle(s):
         return s.q.empty() and not s.busy
@@ -622,17 +624,19 @@ class Streamer:
     def loop(s):
         torch.cuda.set_device(s.rt.dev)
         while True:
-            ups, downs = s.q.get(); s.busy = True
+            ups, downs, pace = s.q.get(); s.busy = True
             while _WARM[0]:
                 time.sleep(0.05)
             t = time.time()
             try:
-                s.run(ups, downs)
+                s.run(ups, downs, pace)
             except Exception:
                 log.exception("ergo streamer failed")
             s.stats["t"] += time.time() - t; s.busy = False
 
-    def run(s, ups, downs):
+    def run(s, ups, downs, pace=True):
+        """pace: ERGO_SWAP_PACE credits apply (the boot load calls run() directly with pace=False: no engine step has added
+        credit yet, so a paced boot load would wait forever)"""
         rt = s.rt; P = rt.pool
         for L, e in downs:
             ly = rt.lay[L]; i = ly.slot.get(e)
@@ -669,10 +673,11 @@ class Streamer:
                 i = P.free.pop(); ly = rt.lay[L]
                 while not ly.MB.done(e):
                     time.sleep(0.0005)
-                if _SWAP_PACE:                      # ERGO_SWAP_PACE: wait for a per-step promotion credit
-                    while s.credit < 1 and not getattr(rt, "held", False):
+                if _SWAP_PACE and pace:             # ERGO_SWAP_PACE: wait for a per-step promotion credit
+                    tw = time.time()                # no engine steps (idle server): proceed after ERGO_SWAP_PACE_WAIT_MS
+                    while s.credit < 1 and not getattr(rt, "held", False) and time.time() - tw < _SWAP_PACE_WAIT:
                         time.sleep(0.0002)
-                    s.credit -= 1
+                    s.credit = max(0.0, s.credit - 1)
                 with torch.cuda.stream(s.st):
                     if _SWAP_PROF:
                         pe = [torch.cuda.Event(enable_timing=True) for _ in range(3)]; pe[0].record(s.st)
@@ -840,7 +845,7 @@ class Runtime:
             log.info("ergo NQ rank %d: hot-set predictor = EMA count, half-life %g blocks", s.rank, s.hl)
         s.X = Streamer(s)
         t = time.time()
-        s.X.run([(L0 + l, int(e)) for l in range(NL) for e in np.nonzero(s.hot[l])[0]], [])
+        s.X.run([(L0 + l, int(e)) for l in range(NL) for e in np.nonzero(s.hot[l])[0]], [], pace=False)
         torch.cuda.synchronize(s.dev)
         log.info("ergo NQ rank %d: initial hot set (%s, %d/layer) at level 4 in %.1fs (%.1f GB read)", s.rank, s.mode,
                  s.nhot, time.time() - t, s.X.stats["bytes"] / 1e9)
@@ -1155,8 +1160,9 @@ class Runtime:
         s.score = sc                                # slot-borrow victims (ergo_lmpfw): lowest-score residents
         if cap is None:
             cap = _knob("swap_cap", s.swap_cap)     # runtime knob swap_cap (ERGO_SWAP_CAP at boot)
+        bulk = False
         if getattr(s, "topup", False) or int(s.hot.sum(1).min()) < s.nhot:   # after grow(): fill up to nhot by score
-            s.topup = False
+            s.topup = False; bulk = True
             hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
         elif cap > 0:                               # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
             R = torch.from_numpy(s.hot)
@@ -1179,7 +1185,11 @@ class Runtime:
         downs = [(L0 + l, int(e)) for l, e in zip(*np.nonzero(~hot & s.hot))]
         s.hot = hot
         if (ups or downs) and not getattr(s, "held", False):   # held = slot borrow: resynced on return
-            s.X.submit(ups, downs); s.swaps += len(ups)
+            if bulk:
+                s.X.submit(ups, downs, pace=False)
+            else:
+                s.X.submit(ups, downs)
+            s.swaps += len(ups)
 
     def stats(s):
         return dict(hit=s.hit.tolist(), swaps=s.swaps, nblk=s.nblk, io=dict(s.X.stats) if s.X else None)
