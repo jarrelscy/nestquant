@@ -27,7 +27,7 @@ import ergo_model as M
 import ergo_src as S
 
 bf16, f32, HID = torch.bfloat16, torch.float32, M.HID
-RUN = "/data/Jarrel/ergo-nq/decode/runs/nq_full"; TF = "/data/Jarrel/ergo-nq/decode/tf/nq_full"
+RUN = os.environ.get("TFP_RUN", "/data/Jarrel/ergo-nq/decode/runs/nq_full"); TF = os.environ.get("TFP_TF", "/data/Jarrel/ergo-nq/decode/tf/nq_full")
 ap = argparse.ArgumentParser()
 ap.add_argument("--shard", default="0/1"); ap.add_argument("--gen-cap", type=int, default=2048)
 ap.add_argument("--streams", default="b,b2"); ap.add_argument("--out", required=True)
