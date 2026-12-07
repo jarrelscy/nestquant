@@ -77,6 +77,13 @@ if [ "${DEC_PROD:-1}" = 1 ]; then
   # with O_DIRECT misses and 2 staging sets, no lazy tier fills before the boot-time tier prefill (prior fill rule)
   PD=${PRED_DIR:-/nqart/serving/predictor}
   DECD="$DECD -e ERGO_SALP=${SALP:-1} -e ERGO_SALP_CE=${SALP_CE:-$PD/delta_full.json} -e ERGO_NET=${NET:-$PD/jt_sal.pt}"
+  # JT2=1 (default 0 = unchanged; PROGRESS "jT -> oracle gap" / "JT2 deploy note"): refresh every JT2_TOK committed tokens with
+  # refresh-aligned jT, hysteresis HM 2, token-bucket swap budget JT2_RATE swaps/layer/token; grace counted in (4x more
+  # frequent) refreshes -> PROTECT 16 by default under JT2
+  if [ "${JT2:-0}" = 1 ]; then
+    DECD="$DECD -e ERGO_JT2=1 -e ERGO_HM=${HM:-2} -e ERGO_JT2_TOK=${JT2_TOK:-4} -e ERGO_JT2_RATE=${JT2_RATE:-0.25}"
+    PROTECT=${PROTECT:-16}
+  fi
   DECD="$DECD -e ERGO_PROTECT=${PROTECT:-4} -e ERGO_DEC_RAMTIER=${DEC_RAMTIER:-1} -e ERGO_DEC_DIO=${DEC_DIO:-1}"
   DECD="$DECD -e ERGO_DEC_SETS=${DEC_SETS:-2} -e ERGO_TIER_LAZY_HOLD=${TIER_LAZY_HOLD:-1}"
   EXTRA_ENV="$DECD $EXTRA_ENV"
