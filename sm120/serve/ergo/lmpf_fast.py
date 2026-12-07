@@ -434,6 +434,7 @@ def make(EN):
             s.tier, s.tmap, s.tq = None, {}, {}
             import threading
             s.tlock = threading.Lock(); s.tpre = None
+            s.tpend = set()                               # (L, e) tier rows assigned by a lazy fill, read not done yet
             nl = int(os.environ.get("ERGO_RING_RAM_NL", EN.NL))    # layers sharing the tier (tests: fewer)
             s.tquota = nt // nl if nt else 0
             s.tql = None                                  # per-layer quota (ERGO_RING_RAM_SKEW), else tquota everywhere
@@ -629,9 +630,51 @@ def make(EN):
                     return s.tier[s.tmap[k]], False
                 if s.tq.get(L, 0) < s._quota(L):
                     s.tq[L] = s.tq.get(L, 0) + 1; s.tmap[k] = s.tnext; s.tnext += 1
+                    s.tpend.add(k)               # not readable by tier_row() until this load's reads are done
                     s.stats["tier_fill"] += 1
                     return s.tier[s.tmap[k]], True
             return None, True
+
+        def tier_row(s, L, e):
+            """decode promotions (ergo_nq.Streamer, ERGO_DEC_RAMTIER=1): the pinned tier row holding expert e of layer L
+            if its read has completed, else None. Rows are never rewritten or evicted once filled (prefill_tier publishes
+            a row only after its read; a lazy ring fill is published when its _load returns), so readers need no lock
+            beyond this lookup: LMPF and the decode streamer only ever H2D from them."""
+            if s.tier is None:
+                return None
+            k = (L, e)
+            with s.tlock:
+                i = s.tmap.get(k)
+                return None if i is None or k in s.tpend else s.tier[i]
+
+        def segs(s, ly, e, row):
+            """[(pinned source view, byte offset in the raw residual)] of a tier / staging row: the raw residual
+            (up.p4 | down.p4, = Layer.read_raw's buffer) is the concatenation (same offsets as _h2d / the batched H2D)"""
+            if not s.dio:
+                return [(row[:RAW_B], 0)]
+            (ou, _), (od, _) = ly.p4src[e]
+            du, dd = ou % AL, od % AL
+            return [(row[du:du + RAW_UP], 0), (row[UPS + dd:UPS + dd + RAW_DN], RAW_UP)]
+
+        def read_rows(s, ly, L, items):
+            """decode misses (ERGO_DEC_DIO=1): residuals of [(e, padded pinned row)] by O_DIRECT (stripe record when
+            ERGO_STRIPE) in one native batch, GIL released; same row layout as the ring / tier rows"""
+            if not items:
+                return
+            if s.nio is None:
+                for e, row in items:
+                    s._read(ly, e, row)
+                return
+            J = [[], [], [], []]
+            for e, row in items:
+                for k_, a, m_, base in s._spans(ly, L, e):
+                    J[0].append(s._fdp(k_)); J[1].append(a); J[2].append(m_); J[3].append(row.data_ptr() + base)
+            if any(f is None for f in J[0]):
+                for e, row in items:
+                    s._read(ly, e, row)
+                return
+            bad = s.nio.pread_batch(J[0], J[1], J[2], J[3], int(os.environ.get("ERGO_DEC_IOTH", "16")))
+            assert bad == 0, ("decode O_DIRECT read failed", ly.f.path, bad)
 
         def _quota(s, L):
             return s.tquota if s.tql is None else s.tql.get(L, 0)
@@ -716,6 +759,13 @@ def make(EN):
             s.tpre = threading.Thread(target=run, name="ergo-tier-prefill", daemon=True); s.tpre.start()
 
         def _load(s, h, L, ex):
+            r = s._load_inner(h, L, ex)
+            if s.tpend:                              # every read of this load has completed (all paths read synchronously)
+                with s.tlock:
+                    s.tpend.difference_update((L, e) for e in ex)
+            return r
+
+        def _load_inner(s, h, L, ex):
             if (s.gds is not None or (s.dio and s.nio is not None)) and s.stripe and \
                     EN._knob("lmpf_dq", int(os.environ.get("ERGO_LMPF_DQ", "0"))) == 1:   # knob (idle only)
                 return s._load_dq(h, L, ex)
