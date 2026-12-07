@@ -471,6 +471,20 @@ if os.environ.get("ERGO_SWITCH_US", ""):
 _SWAP_PACE = int(os.environ.get("ERGO_SWAP_PACE", "0"))
 _SWAP_PACE_WAIT = float(os.environ.get("ERGO_SWAP_PACE_WAIT_MS", "50")) / 1e3
 _SWAP_PROF = os.environ.get("ERGO_SWAP_PROF", "0") == "1"
+# Streamer throughput (2026-12-07 "Swap A/B follow-up": resident lags plan because one serial streamer per rank is ~67% busy
+# reading misses at HM 1). Both default off = unchanged.
+# ERGO_SWAP_SYNC=1: the streamer drains its queue and syncs the residency to the LATEST plan (Runtime.hot): demotions of every
+#   resident that is no longer planned, then promotions of planned non-residents in descending score (Runtime.score) order;
+#   a promotion whose expert is no longer planned when its turn comes is skipped. Superseded queue items are never executed.
+# ERGO_DEC_PIPE=1 (needs ERGO_DEC_DIO=1 and ERGO_DEC_SETS >= 2): the next group's misses are read (one merged O_DIRECT batch
+#   across layers instead of one batch per layer) on a reader thread while the current group's H2D / repack / mailbox
+#   posts are issued, so reads overlap the host work and each other's latency.
+_SWAP_SYNC = os.environ.get("ERGO_SWAP_SYNC", "0") == "1"
+# ERGO_SWAP_SKIP=1: keep FIFO order, but skip a queued promotion whose expert is no longer planned when its turn comes, and a
+#   queued demotion whose expert is planned again (lagsim: SYNC's score order starves stable low-score experts; skip-only is
+#   +0.04 / +0.16 delivered at HM 2 / 1).
+_SWAP_SKIP = os.environ.get("ERGO_SWAP_SKIP", "0") == "1"
+_DEC_PIPE = os.environ.get("ERGO_DEC_PIPE", "0") == "1"
 _SWAP_PROF_WIN = int(os.environ.get("ERGO_SWAP_PROF_WIN", "256"))
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
 SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
@@ -627,6 +641,13 @@ class Streamer:
             ups, downs, pace = s.q.get(); s.busy = True
             while _WARM[0]:
                 time.sleep(0.05)
+            if _SWAP_SYNC:                          # drop superseded items: sync to the latest plan instead
+                while True:
+                    try:
+                        _, _, p_ = s.q.get_nowait(); pace = pace and p_
+                    except queue.Empty:
+                        break
+                ups, downs = s.sync_lists()
             t = time.time()
             try:
                 s.run(ups, downs, pace)
@@ -634,13 +655,37 @@ class Streamer:
                 log.exception("ergo streamer failed")
             s.stats["t"] += time.time() - t; s.busy = False
 
+    def sync_lists(s):
+        """ERGO_SWAP_SYNC: (ups, downs) taking the residency (Layer.slot) to the latest plan rt.hot; ups by descending score"""
+        rt = s.rt
+        if getattr(rt, "held", False):              # slot borrow in progress: the return path resyncs
+            return [], []
+        hot = rt.hot; sc = getattr(rt, "score", None)
+        sc = sc.numpy() if sc is not None else np.zeros((NL, NE), np.float32)
+        ups, downs, us = [], [], []
+        for L in sorted(rt.lay):
+            l = L - L0; sl = rt.lay[L].slot
+            for e in list(sl):
+                if not hot[l, e]:
+                    downs.append((L, int(e)))
+            for e in np.nonzero(hot[l])[0]:
+                if int(e) not in sl:
+                    ups.append((L, int(e))); us.append(float(sc[l, e]))
+        o = np.argsort(-np.asarray(us), kind="stable") if us else []
+        return [ups[i] for i in o], downs
+
     def run(s, ups, downs, pace=True):
         """pace: ERGO_SWAP_PACE credits apply (the boot load calls run() directly with pace=False: no engine step has added
         credit yet, so a paced boot load would wait forever)"""
+        if _DEC_PIPE and s.dio is not None and len(s.hb) // s.nb >= 2:
+            return s.run_pipe(ups, downs, pace)
         rt = s.rt; P = rt.pool
         for L, e in downs:
             ly = rt.lay[L]; i = ly.slot.get(e)
             if i is None:
+                continue
+            if _SWAP_SKIP and rt.hot[L - L0, e]:    # planned again since the refresh that demoted it
+                s.stats["skipped"] = s.stats.get("skipped", 0) + 1
                 continue
             while not ly.MB.done(e):
                 time.sleep(0.0005)
@@ -666,6 +711,9 @@ class Streamer:
             s.stats["read_t"] += time.time() - t
             for j, (L, e) in enumerate(grp):
                 k = o + j
+                if _SWAP_SKIP and not rt.hot[L - L0, e]:   # superseded while queued
+                    s.stats["skipped"] = s.stats.get("skipped", 0) + 1
+                    continue
                 while not P.free:
                     s._reap()
                     if not P.free:
@@ -713,7 +761,103 @@ class Streamer:
         for ly in rt.lay.values():
             ly.MB.pins.clear()
 
-    def stage(s, grp, o):
+    def _promote(s, L, e, k, src_j, pace):
+        """one promotion from staging buffer k (src_j = [(pinned view, offset)] or None = hb[k] whole)"""
+        rt = s.rt; P = rt.pool
+        while not P.free:
+            s._reap()
+            if not P.free:
+                time.sleep(0.001)
+        i = P.free.pop(); ly = rt.lay[L]
+        while not ly.MB.done(e):
+            time.sleep(0.0005)
+        if _SWAP_PACE and pace:
+            tw = time.time()
+            while s.credit < 1 and not getattr(rt, "held", False) and time.time() - tw < _SWAP_PACE_WAIT:
+                time.sleep(0.0002)
+            s.credit = max(0.0, s.credit - 1)
+        with torch.cuda.stream(s.st):
+            if _SWAP_PROF:
+                pe = [torch.cuda.Event(enable_timing=True) for _ in range(3)]; pe[0].record(s.st)
+            if src_j is None:
+                s.gb[k].copy_(s.hb[k], non_blocking=True)
+            else:
+                for v, off in src_j:
+                    s.gb[k][off:off + v.numel()].copy_(v, non_blocking=True)
+            if _SWAP_PROF:
+                pe[1].record(s.st)
+            Layer.fill_slot(s.gb[k], P.slot(i), ly.inv)
+            if _SWAP_PROF:
+                pe[2].record(s.st); s.prof.append(pe)
+            if not hasattr(s, "_evs"):
+                s._evs = [torch.cuda.Event() for _ in s.gb]
+            s._evs[k].record(s.st); s.ev[k] = s._evs[k]
+        if _SWAP_LEAN:
+            ly.MB.post_lean(e, ly.row4(P.ptr(i), e), s.st)
+        else:
+            ly.MB.post(e, ly.rows(4, P.ptr(i), e)[0], s.st)
+        ly.slot[e] = i
+        s.stats["ups"] += 1; s.stats["bytes"] += RAW_B
+        if _SWAP_YIELD:
+            time.sleep(0)
+
+    def run_pipe(s, ups, downs, pace=True):
+        """ERGO_DEC_PIPE: = run() with the next group's stage() (merged O_DIRECT batch) on a reader thread"""
+        rt = s.rt
+        for L, e in downs:
+            ly = rt.lay[L]; i = ly.slot.get(e)
+            if i is None:
+                continue
+            if _SWAP_SKIP and rt.hot[L - L0, e]:
+                s.stats["skipped"] = s.stats.get("skipped", 0) + 1
+                continue
+            while not ly.MB.done(e):
+                time.sleep(0.0005)
+            if _SWAP_LEAN:
+                ly.MB.post_lean(e, ly.rows2[e], s.st)
+            else:
+                ly.MB.post(e, ly.rows2[e], s.st)
+            del ly.slot[e]; s.pend.append((L, e, i)); s.stats["downs"] += 1
+        s.st.synchronize()
+        ups = [(L, e) for L, e in ups if e not in rt.lay[L].slot]
+        nb = s.nb; nset = len(s.hb) // nb
+        grps = [ups[b0:b0 + nb] for b0 in range(0, len(ups), nb)]
+        if not hasattr(s, "rd"):
+            s.rd = ThreadPoolExecutor(1)
+
+        def launch(gi):
+            o = (gi % nset) * nb
+            for k in range(o, o + len(grps[gi])):     # the set's previous H2D must be done before its rows are rewritten
+                if s.ev[k] is not None:
+                    s.ev[k].synchronize()
+            return s.rd.submit(s.stage, grps[gi], o, True)
+        fut = launch(0) if grps else None
+        try:
+            for gi, grp in enumerate(grps):
+                if getattr(rt, "held", False):
+                    break
+                o = (gi % nset) * nb
+                t = time.time(); src = fut.result(); s.stats["read_t"] += time.time() - t
+                fut = launch(gi + 1) if gi + 1 < len(grps) else None
+                for j, (L, e) in enumerate(grp):
+                    if (_SWAP_SYNC or _SWAP_SKIP) and not rt.hot[L - L0, e]:   # superseded while queued / read: skip
+                        s.stats["skipped"] = s.stats.get("skipped", 0) + 1
+                        continue
+                    if e in rt.lay[L].slot:
+                        continue
+                    s._promote(L, e, o + j, None if src is None else src[j], pace)
+        finally:
+            if fut is not None:
+                fut.result()                            # never leave a read in flight into a staging set
+        s.st.synchronize(); s._reap()
+        if _SWAP_PROF and s.prof:
+            for a_, b_, c_ in s.prof:
+                s.stats["h2d_ms"] += a_.elapsed_time(b_); s.stats["rep_ms"] += b_.elapsed_time(c_)
+            s.stats["nprof"] += len(s.prof); s.prof = []
+        for ly in rt.lay.values():
+            ly.MB.pins.clear()
+
+    def stage(s, grp, o, merged=False):
         """make the raw residuals of grp = [(L, e)] available on the host for staging buffers o, o+1, ...
         Default (both flags off): read_raw into hb[o + j], returns None (caller copies hb[k] whole, as before).
         Else returns per item [(pinned source view, byte offset in the raw residual)]: a RAM-tier row (hit) or the
@@ -732,7 +876,11 @@ class Streamer:
                 miss.append(j)
                 if s.lm is not None:
                     s.stats["tier_miss"] += 1
-        if s.dio is not None:                         # O_DIRECT misses, one native batch per layer
+        if s.dio is not None and merged and hasattr(s.dio, "read_rows_multi"):   # ERGO_DEC_PIPE: one batch, all layers
+            s.dio.read_rows_multi([(rt.lay[grp[j][0]], grp[j][0], grp[j][1], s.hb[o + j]) for j in miss])
+            for j in miss:
+                L, e = grp[j]; src[j] = s.dio.segs(rt.lay[L], e, s.hb[o + j])
+        elif s.dio is not None:                       # O_DIRECT misses, one native batch per layer
             byL = {}
             for j in miss:
                 byL.setdefault(grp[j][0], []).append(j)
