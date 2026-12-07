@@ -1694,6 +1694,9 @@ def hook_worker():
             log.exception("ergo predictor step failed")
         return r
     W.execute_model = execute_model; W._ergonq = True
+    if os.environ.get("ERGO_KLD_HOOK", "0") == "1":    # teacher-forced decode KLD capture (ergo_kld.py), default off
+        import ergo_kld
+        ergo_kld.install_force()
     wu0 = W.compile_or_warm_up_model
 
     def compile_or_warm_up_model(self, *a, **k):
