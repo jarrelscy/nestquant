@@ -464,7 +464,7 @@ class LMW:
         s.resync_due = False
         ups, downs = s.resync_lists()
         if ups or downs:
-            s.rt.X.submit(ups, downs)
+            s.rt.X.submit(ups, downs, pace=False)   # bulk refill: never paced (ERGO_SWAP_PACE)
         s.refill = dict(t=time.time(), ups=len(ups), downs=len(downs))
         log.info("Ergo LMPFW rank %d: hot-set refill %d ups / %d downs queued", s.rt.rank, len(ups), len(downs))
 

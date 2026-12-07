@@ -31,7 +31,7 @@ def load_mod(name, path, protect):
 
 class X:
     def __init__(s): s.n = 0
-    def submit(s, ups, downs): s.n += len(ups)
+    def submit(s, ups, downs, pace=True): s.n += len(ups)
 
 
 def make(mod, nhot=50, cap=3, seed=0):

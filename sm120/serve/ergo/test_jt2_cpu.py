@@ -76,7 +76,7 @@ for mode in ("A", "B"):
 # ---------- C / D ----------
 class X:
     stats = {"bytes": 0, "read_t": 0.0}
-    def submit(s, ups, downs): pass
+    def submit(s, ups, downs, pace=True): pass
 
 
 class Lay:

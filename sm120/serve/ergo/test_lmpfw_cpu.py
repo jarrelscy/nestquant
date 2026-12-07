@@ -67,7 +67,7 @@ def mk_rt(NL=3, NE=16, nslot=40, nhot=6, SB=64):
             P.slot(i).fill_(L * 32 + int(e)); ly.table[int(e)] = ly.rows(4, P.ptr(i), int(e))[0]; hot[l, e] = True
     rt.hot = hot; rt.pr = torch.rand(NL, NE); rt.score = torch.from_numpy(g.random((NL, NE))).float()
     X = types.SimpleNamespace(pend=[], subs=[]); X.idle = lambda: True; X._reap = lambda: None
-    X.submit = lambda u, d: X.subs.append((u, d)); rt.X = X
+    X.submit = lambda u, d, pace=True: X.subs.append((u, d)); rt.X = X
     rt.lmpf = types.SimpleNamespace(buf=torch.zeros(2, 1, SB, dtype=torch.uint8), n=1, fut=[None, None], half=[None, None],
                                     free_ev=[None, None], st=types.SimpleNamespace(synchronize=lambda: None), stats={})
     return rt, EN
