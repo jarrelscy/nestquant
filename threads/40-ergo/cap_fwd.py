@@ -207,10 +207,16 @@ def gen_top(src, H, wins, seg_t, corpus, out, r, topk=64):
             lp = torch.log_softmax(torch.mm(hn, head.T, out_dtype=torch.float32), -1)
             v, ix = lp.topk(topk, -1)
             rows.append((int(w) * SEQ + tc).cpu()); idx.append(ix.int().cpu()); lps.append(v.cpu())
+            if os.environ.get("ERGO_GEN_FULL") == "1":          # opt-in: full-vocab fp32 log-probs, rows in gen_top order
+                if not hasattr(gen_top, "_ff"):
+                    gen_top._ff = open(f"{out}/final/r{r}.gen_full.f32", "wb")
+                gen_top._ff.write(lp.cpu().numpy().astype(np.float32).tobytes())
     cat = lambda x, dt: (torch.cat(x).numpy() if x else np.zeros((0,) if dt == np.int64 else (0, topk), dt))
     cat(rows, np.int64).astype(np.int64).tofile(f"{out}/final/r{r}.gen_top.row.i64")
     cat(idx, np.int32).astype(np.int32).tofile(f"{out}/final/r{r}.gen_top.idx.i32")
     cat(lps, np.float32).astype(np.float32).tofile(f"{out}/final/r{r}.gen_top.lp.f32")
+    if hasattr(gen_top, "_ff"):
+        gen_top._ff.close()
     log(f"gen_top: {sum(len(x) for x in rows)} decoded positions", r)
 
 
