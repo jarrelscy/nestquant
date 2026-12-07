@@ -428,6 +428,20 @@ _SALP = os.environ.get("ERGO_SALP", "0") == "1"
 # residents); 0 = only track + log "wasted" swaps (promoted experts evicted with zero hits since promotion).
 _PROTECT = int(os.environ["ERGO_PROTECT"]) if os.environ.get("ERGO_PROTECT", "") != "" else None
 CNT_MAX = int(os.environ.get("ERGO_CNT_MAX", "64")) if _SPEC else 2 * BMAX
+# ERGO_JT2=1 (default off = unchanged; branch jt2, PROGRESS "jT -> oracle gap"): the hot set is refreshed every ERGO_JT2_TOK
+# (4) COMMITTED tokens instead of once per BLOCK. The jT checkpoint (ERGO_NET, needs ERGO_SALP=1) is re-run at every refresh
+# on history ALIGNED TO THE REFRESH POINT: 32 fine blocks of 16 committed tokens + 32 chunks of 128 before them, rebuilt from
+# a host prefix-sum ring of per-step sum-p^2 stats (one entry per engine step, ERGO_JT2_RING steps). Committed tokens come
+# from the scheduler's num_output_tokens deltas (fallback: rows / ERGO_JT2_TPS). Selection = Runtime._select (hysteresis
+# ERGO_HM, ERGO_PROTECT unchanged) with the per-refresh swap cap as a safety limit plus a token bucket of ERGO_JT2_RATE swaps
+# per layer per committed token (burst ERGO_JT2_BURST; RATE 0 = no bucket). jT runs on a side stream; its scores are applied
+# at a later engine step (no device sync on the decode path).
+_JT2 = os.environ.get("ERGO_JT2", "0") == "1"
+_JT2_TOK = float(os.environ.get("ERGO_JT2_TOK", "4"))
+_JT2_RATE = float(os.environ.get("ERGO_JT2_RATE", "0.25"))
+_JT2_BURST = float(os.environ.get("ERGO_JT2_BURST", "16"))
+_JT2_RING = int(os.environ.get("ERGO_JT2_RING", "2048"))
+_JT2_TPS = float(os.environ.get("ERGO_JT2_TPS", "2.37"))
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
 SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
 
@@ -736,6 +750,15 @@ class Runtime:
         npath = os.environ.get("ERGO_NET", fb)
         if os.environ.get("ERGO_PRED", "net") == "net":
             s.net = s._load_net(npath, pr, fb)
+        s.j2on = False
+        if _JT2:
+            if isinstance(s.net, JT2Predictor):
+                s._jt2_init()
+                log.info("ergo NQ rank %d: ERGO_JT2 refresh every %g committed tokens, swap cap %d/layer/refresh, bucket %g "
+                         "swaps/layer/token (burst %g), hm %g, ring %d steps", s.rank, _JT2_TOK, s.swap_cap, _JT2_RATE,
+                         _JT2_BURST, s.hm, s.net.M)
+            else:
+                log.warning("ergo NQ: ERGO_JT2=1 needs a jT checkpoint (ERGO_NET) and ERGO_SALP=1 -> JT2 off")
         if s.net is not None:
             log.info("ergo NQ rank %d: hot-set predictor = %s %s (fallback EMA: ERGO_PRED=ema)", s.rank,
                      type(s.net).__name__, s.net_path)
@@ -800,6 +823,8 @@ class Runtime:
                 if "tier_hit" in st:
                     log.info("ergo LMPF RAM tier: hit %d fill %d miss %d", st["tier_hit"], st["tier_fill"], st["tier_miss"])
             return
+        if getattr(s, "j2on", False):               # ERGO_JT2: fine-cadence refresh path (replaces the BLOCK path)
+            return s._jt2_on_step(ntok, nreq)
         np_ = getattr(s, "_npend", None)
         if np_ is not None and np_[1].query():     # ERGO_PRED_ASYNC: the net's scores have landed -> hot-set update
             s._net_done()
@@ -834,60 +859,13 @@ class Runtime:
             s._npend[1].synchronize(); s._net_done()   # also before net.reset() frees state the side stream may use)
         c = cnt.cpu()
         if dec:
-            cn = c.numpy(); applied = np.zeros((NL, NE), bool)
-            for l in range(NL):
-                ly = s.lay[L0 + l]; applied[l, list(ly.slot)] = True
-            rl = os.environ.get("ERGO_ROUTELOG")
-            if rl and s.rank == 0:                  # per decode block: counts (f16) + resident mask (bits), for hot_report.py
-                if not hasattr(s, "_rl"):
-                    s._rl = open(f"{rl}.r0.bin", "ab")
-                s._rl.write(cn.astype(np.float16).tobytes()); s._rl.write(np.packbits(applied, axis=1).tobytes()); s._rl.flush()
-            s.hit += [cn.sum(), (cn * applied).sum(), (cn * s.hot).sum()]
-            if _PROTECT is not None:
-                s._prot_block(cn)
-            if _SALP and p2 is not None:            # salience-weighted 4-bit coverage: sum p^2 * c_e (c_e of a salp net, else 1)
-                q = p2.cpu().numpy().astype(np.float64)
-                if not hasattr(s, "_salce"):        # ERGO_SALP_CE = json {L: [256]} (logging weights; default: the net's c_e)
-                    f = os.environ.get("ERGO_SALP_CE", "")
-                    t = None
-                    if f:
-                        try:
-                            t = json.load(open(f))
-                        except Exception:
-                            log.warning("ergo NQ: ERGO_SALP_CE %s unreadable -> salience log uses the net's c_e", f)
-                    if t is not None:
-                        s._salce = np.array([t[str(L)] for L in range(L0, L0 + NL)], np.float64)
-                    else:
-                        ce = getattr(s.net, "ce", None) if s.net is not None else None
-                        s._salce = ce.cpu().numpy().astype(np.float64) if ce is not None else None
-                if s._salce is not None:
-                    q = q * s._salce
-                s.hitq = getattr(s, "hitq", np.zeros(3)) + [q.sum(), (q * applied).sum(), (q * s.hot).sum()]
-                if s.nblk % 50 == 49 and s.hitq[0] > 0:
-                    log.info("ergo hot %% of salience (decode, sum p^2 * c_e): resident %.1f predicted %.1f",
-                             100 * s.hitq[1] / s.hitq[0], 100 * s.hitq[2] / s.hitq[0])
-            s.nblk += 1
-            if s.nblk % 50 == 0 and s.hit[0]:
-                st = s.X.stats
-                mkto = -1
-                if _MK:                             # bounded P2P spins that hit MK_SPIN_NS (5 s) since boot; must stay 0
-                    import mk_decode
-                    mkto = mk_decode.ext().timeouts()
-                    if mkto > getattr(s, "_mkto", 0):   # a timed-out wait continues on stale buffers -> output may be WRONG
-                        log.error("ergo MK P2P wait TIMEOUT: rank %d, %d new (total %d) in decode blocks %d-%d (layer not "
-                                  "recorded: device-global counter); outputs since the last check may be wrong",
-                                  s.rank, mkto - getattr(s, "_mkto", 0), mkto, getattr(s, "_mkto_blk", 0), s.nblk)
-                    s._mkto, s._mkto_blk = mkto, s.nblk
-                log.info("ergo hot %% of activated (decode): resident %.1f predicted %.1f | %d blk %d swaps | io %.1f GB %.0fs read | mk_timeouts %d",
-                         100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"], mkto)
-                if "tier_hit" in st:                # ERGO_DEC_RAMTIER: promotions served from the pinned RAM tier
-                    n_ = st["tier_hit"] + st["tier_miss"]
-                    log.info("ergo decode RAM tier: hit %d miss %d (%.1f%% of promotions)", st["tier_hit"], st["tier_miss"],
-                             100 * st["tier_hit"] / max(n_, 1))
+            s._book(c, p2)
         if s.mode != "float":
             return
         if not dec and s.net is not None:          # new request: the net's chain state restarts (pred_train features)
             s.net.reset()
+            if getattr(s, "j2on", False):
+                s._jt2_reset()
         a = 0.5 ** (1.0 / s.hl)
         s.ema = a * s.ema + (1 - a) * c
         use_net = s.net is not None and _knob("pred", "net") == "net"
@@ -912,6 +890,154 @@ class Runtime:
             S = s.ema + 1e-4 * s.pr
         s._select(S)
 
+    def _book(s, c, p2=None):
+        """bookkeeping of a served decode block / refresh interval: hit stats, route log, ERGO_PROTECT, salience log"""
+        cn = c.numpy(); applied = np.zeros((NL, NE), bool)
+        for l in range(NL):
+            ly = s.lay[L0 + l]; applied[l, list(ly.slot)] = True
+        rl = os.environ.get("ERGO_ROUTELOG")
+        if rl and s.rank == 0:                  # per decode block: counts (f16) + resident mask (bits), for hot_report.py
+            if not hasattr(s, "_rl"):
+                s._rl = open(f"{rl}.r0.bin", "ab")
+            s._rl.write(cn.astype(np.float16).tobytes()); s._rl.write(np.packbits(applied, axis=1).tobytes()); s._rl.flush()
+        s.hit += [cn.sum(), (cn * applied).sum(), (cn * s.hot).sum()]
+        if _PROTECT is not None:
+            s._prot_block(cn)
+        if _SALP and p2 is not None:            # salience-weighted 4-bit coverage: sum p^2 * c_e (c_e of a salp net, else 1)
+            q = p2.cpu().numpy().astype(np.float64)
+            if not hasattr(s, "_salce"):        # ERGO_SALP_CE = json {L: [256]} (logging weights; default: the net's c_e)
+                f = os.environ.get("ERGO_SALP_CE", "")
+                t = None
+                if f:
+                    try:
+                        t = json.load(open(f))
+                    except Exception:
+                        log.warning("ergo NQ: ERGO_SALP_CE %s unreadable -> salience log uses the net's c_e", f)
+                if t is not None:
+                    s._salce = np.array([t[str(L)] for L in range(L0, L0 + NL)], np.float64)
+                else:
+                    ce = getattr(s.net, "ce", None) if s.net is not None else None
+                    s._salce = ce.cpu().numpy().astype(np.float64) if ce is not None else None
+            if s._salce is not None:
+                q = q * s._salce
+            s.hitq = getattr(s, "hitq", np.zeros(3)) + [q.sum(), (q * applied).sum(), (q * s.hot).sum()]
+            if s.nblk % 50 == 49 and s.hitq[0] > 0:
+                log.info("ergo hot %% of salience (decode, sum p^2 * c_e): resident %.1f predicted %.1f",
+                         100 * s.hitq[1] / s.hitq[0], 100 * s.hitq[2] / s.hitq[0])
+        s.nblk += 1
+        if s.nblk % 50 == 0 and s.hit[0]:
+            st = s.X.stats
+            mkto = -1
+            if _MK:                             # bounded P2P spins that hit MK_SPIN_NS (5 s) since boot; must stay 0
+                import mk_decode
+                mkto = mk_decode.ext().timeouts()
+                if mkto > getattr(s, "_mkto", 0):   # a timed-out wait continues on stale buffers -> output may be WRONG
+                    log.error("ergo MK P2P wait TIMEOUT: rank %d, %d new (total %d) in decode blocks %d-%d (layer not "
+                              "recorded: device-global counter); outputs since the last check may be wrong",
+                              s.rank, mkto - getattr(s, "_mkto", 0), mkto, getattr(s, "_mkto_blk", 0), s.nblk)
+                s._mkto, s._mkto_blk = mkto, s.nblk
+            log.info("ergo hot %% of activated (decode): resident %.1f predicted %.1f | %d blk %d swaps | io %.1f GB %.0fs read | mk_timeouts %d",
+                     100 * s.hit[1] / s.hit[0], 100 * s.hit[2] / s.hit[0], s.nblk, s.swaps, st["bytes"] / 1e9, st["read_t"], mkto)
+            if "tier_hit" in st:                # ERGO_DEC_RAMTIER: promotions served from the pinned RAM tier
+                n_ = st["tier_hit"] + st["tier_miss"]
+                log.info("ergo decode RAM tier: hit %d miss %d (%.1f%% of promotions)", st["tier_hit"], st["tier_miss"],
+                         100 * st["tier_hit"] / max(n_, 1))
+    # ---- ERGO_JT2: refresh every ERGO_JT2_TOK committed tokens with refresh-aligned jT ----
+    def _jt2_init(s):
+        s.j2on = True; s._j2no = {}; s._j2c = 0.0; s._j2cp = None; s._j2pend = None; s._j2nocnt = 0
+        s._j2stat = np.zeros(4)                     # refreshes, applied, bucket-skipped, swaps
+        s._jt2_reset()
+
+    def _jt2_reset(s):
+        s._j2acc_c = np.zeros((NL, NE), np.float64); s._j2acc_q = np.zeros((NL, NE), np.float64)
+        s._j2rows = 0.0; s._j2toks = 0.0; s._j2tok = 0.0; s._j2b = _JT2_BURST
+        s._j2cp = None; s._j2pend = None
+
+    def _jt2_commit(s, so):
+        """committed tokens per stream since the previous engine step, from the scheduler's num_output_tokens"""
+        try:
+            for r in (getattr(so, "scheduled_new_reqs", None) or []):
+                s._j2no[r.req_id] = 0
+            for r in (getattr(so, "finished_req_ids", None) or ()):
+                s._j2no.pop(r, None)
+            cr = getattr(so, "scheduled_cached_reqs", None)
+            ids, no = getattr(cr, "req_ids", None), getattr(cr, "num_output_tokens", None)
+            if ids is None or no is None or len(ids) != len(no):
+                raise AttributeError("num_output_tokens")
+            if not len(ids):
+                return
+            d = 0
+            for r, n in zip(ids, no):
+                d += max(0, int(n) - s._j2no.get(r, 0)); s._j2no[r] = int(n)
+            s._j2c += d / len(ids)
+        except Exception:                           # fallback: a fixed committed-tokens-per-step estimate
+            s._j2nocnt += 1
+            if s._j2nocnt == 1:
+                log.warning("ergo JT2: scheduler num_output_tokens unavailable -> %g committed tokens per step (ERGO_JT2_TPS)",
+                            _JT2_TPS)
+            s._j2c += _JT2_TPS
+
+    def _jt2_on_step(s, ntok, nreq):
+        pend = s._j2pend
+        if pend is not None and pend.query():       # jT scores of an earlier refresh have landed -> select
+            s._j2pend = None; s._jt2_apply(s._j2spin.clone())
+        cp = s._j2cp
+        if cp is not None and cp[0].query():        # stats of earlier steps have landed on the host
+            s._j2cp = None
+            s._jt2_landed(s._j2cpin[0].numpy().copy(), s._j2cpin[1].numpy().copy(), cp[1], cp[2])
+        s._j2rows += ntok; s._j2toks += s._j2c; s._j2c = 0.0
+        if s._j2cp is None:                         # one copy in flight; otherwise keep accumulating on the device
+            if not hasattr(s, "_j2cpin"):
+                s._j2cpin = torch.empty((2, NL, NE), dtype=torch.float32).pin_memory()
+            s._j2cpin.copy_(torch.stack([s.cnt, s.p2]), non_blocking=True); s.cnt.zero_(); s.p2.zero_()
+            ev = torch.cuda.Event(); ev.record()
+            s._j2cp = (ev, s._j2rows, s._j2toks); s._j2rows = 0.0; s._j2toks = 0.0
+
+    def _jt2_landed(s, cn, q, rows, toks):
+        """host: one landed stats interval (counts, sum p^2, rows, committed tokens) -> ring; refresh when due"""
+        s.net.push(q, rows, toks)
+        s._j2acc_c += cn; s._j2acc_q += q; s._j2tok += toks
+        if s.net.since >= _JT2_TOK and s._j2pend is None:
+            s._book(torch.from_numpy(s._j2acc_c), torch.from_numpy(s._j2acc_q))
+            s._j2acc_c[:] = 0; s._j2acc_q[:] = 0
+            s._jt2_launch()
+
+    def _jt2_launch(s):
+        fine, coarse, rpos = s.net.inputs()
+        s._j2stat[0] += 1
+        dv = s.net.dev
+        if dv.type != "cuda":                       # CPU (tests): synchronous
+            s._jt2_apply(s.net.refresh_dev(fine, coarse, rpos).cpu())
+            return
+        side = s._pside if hasattr(s, "_pside") else torch.cuda.Stream(dv)
+        s._pside = side
+        side.wait_stream(torch.cuda.current_stream(dv))
+        with torch.cuda.stream(side):
+            Sg = s.net.refresh_dev(fine, coarse, rpos)
+            if not hasattr(s, "_j2spin"):
+                s._j2spin = torch.empty(Sg.shape, dtype=torch.float32).pin_memory()
+            s._j2spin.copy_(Sg, non_blocking=True); ev = torch.cuda.Event(); ev.record(side)
+        s._j2pend = ev
+
+    def _jt2_apply(s, S):
+        """token-bucket swap budget (ERGO_JT2_RATE swaps / layer / committed token) + the per-refresh cap -> _select"""
+        cap = _knob("swap_cap", s.swap_cap)
+        if _JT2_RATE > 0:
+            s._j2b = min(_JT2_BURST, s._j2b + _JT2_RATE * s._j2tok); s._j2tok = 0.0
+            cap = min(cap, int(s._j2b))
+        if cap <= 0:
+            s._j2stat[2] += 1
+            return
+        before = s.hot
+        s._select(S, cap=cap)
+        n = int((s.hot & ~before).sum())
+        s._j2stat[1] += 1; s._j2stat[3] += n
+        if _JT2_RATE > 0:
+            s._j2b -= n / NL
+        if int(s._j2stat[1]) % 500 == 0:
+            log.info("ergo JT2: %d refreshes (%d applied, %d bucket-skipped), %.2f swaps/layer/refresh",
+                     *s._j2stat[:3].astype(int), s._j2stat[3] / max(s._j2stat[1], 1) / NL)
+
     def _prot_block(s, cn):
         """ERGO_PROTECT: a decode block served by s.hot finished with counts cn [NL, NE]."""
         s.pused |= (cn > 0) & s.hot
@@ -931,14 +1057,16 @@ class Runtime:
         S = s._spin.clone() if use_net else s.ema + 1e-4 * s.pr
         s._select(S)
 
-    def _select(s, S):
+    def _select(s, S, cap=None):
+        """cap: per-layer swap cap override (ERGO_JT2 token bucket); None = knob swap_cap / ERGO_SWAP_CAP (unchanged)"""
         sc = S * torch.where(torch.from_numpy(s.hot), 1.0 + s.hm, 1.0)
         s.score = sc                                # slot-borrow victims (ergo_lmpfw): lowest-score residents
+        if cap is None:
+            cap = _knob("swap_cap", s.swap_cap)     # runtime knob swap_cap (ERGO_SWAP_CAP at boot)
         if getattr(s, "topup", False) or int(s.hot.sum(1).min()) < s.nhot:   # after grow(): fill up to nhot by score
             s.topup = False
             hot = np.zeros((NL, NE), bool); hot[np.arange(NL)[:, None], torch.topk(sc, s.nhot, 1).indices.numpy()] = True
-        elif _knob("swap_cap", s.swap_cap) > 0:     # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
-            cap = _knob("swap_cap", s.swap_cap)     # runtime knob swap_cap (ERGO_SWAP_CAP at boot)
+        elif cap > 0:                               # pred_train.replay_sets SWAP_CAP: best outsiders replace worst residents
             R = torch.from_numpy(s.hot)
             ci, cidx = torch.topk(torch.where(R, torch.full_like(sc, -1e30), sc), cap, 1)
             if _PROTECT:                            # protected residents are never eviction candidates
@@ -1032,7 +1160,7 @@ def make_predictor(path, prior_counts, mL, dev):
     """ERGO_NET checkpoint -> NetPredictor (pred_train / salpred_train nets) or JTPredictor (jt_ergo.py: has "win")."""
     ck = torch.load(path, map_location="cpu", weights_only=False)
     if "win" in ck:
-        return JTPredictor(ck, dev)
+        return JT2Predictor(ck, dev) if _JT2 else JTPredictor(ck, dev)
     return NetPredictor(path, prior_counts, mL, dev)
 
 
@@ -1085,6 +1213,95 @@ class JTPredictor:
         lr = s.net(fine[None], coarse[None], s.pf[None], torch.zeros(1, s.F, device=s.dev),
                    torch.tensor([float(max(r, 0))], device=s.dev))[0].float()
         return lr[..., 0].exp() * s.w0 + lr[..., 1].exp() * s.w1
+
+
+class JT2Predictor(JTPredictor):
+    """ERGO_JT2: the same jT checkpoint, scored at fine refresh points on history aligned to the refresh point (= threads/
+    41-jt2/jtscore.py, the offline evaluation). Host ring of per-engine-step prefix sums: P (sum p^2 [NL*NE], f32, rebased
+    when the ring wraps), R (rows) and T (committed tokens since the request start); a window [a, b) in committed tokens is
+    linearly interpolated inside a step, its value = sum p^2 / rows * tokens (per-row mean like the BLOCK path; = the plain
+    sum when every row is committed). fine[f] = [e-16(32-f), e-16(31-f)), coarse[k] = 128-token chunks before e-512."""
+    salp = True
+
+    def __init__(s, ck, dev, ring=None):
+        super().__init__(ck, dev)
+        s.M = int(ring or _JT2_RING)
+        s.P = np.zeros((s.M + 1, NL * NE), np.float32); s.R = np.zeros(s.M + 1); s.T = np.zeros(s.M)
+        s.scale = (s.ce / s.sc).reshape(-1).cpu().numpy().astype(np.float32)     # p^2 -> jT input units
+        s.reset()
+
+    def reset(s):
+        super().reset()
+        if hasattr(s, "P"):
+            s.k = 0; s.base = np.zeros(NL * NE, np.float32); s.rbase = 0.0; s.since = 0.0
+
+    def push(s, q, rows, toks):
+        """one engine step's stats: q [NL, NE] sum p^2 (raw), rows (routed rows incl. rejected drafts), committed tokens"""
+        i = s.k % s.M
+        if s.k and i == 0:                          # ring wrap: rebase the f32 prefix sums on the oldest kept entry
+            o = s.P[(s.k - s.M) % s.M].copy(); s.P[:s.M] -= o[None]; s.base += o
+            ro = s.R[(s.k - s.M) % s.M]; s.R[:s.M] -= ro; s.rbase += ro
+        pi = (s.k - 1) % s.M
+        prevP = s.P[pi] if s.k else -s.base         # value of the prefix at the request start, in rebased units
+        prevR = s.R[pi] if s.k else -s.rbase
+        prevT = s.T[pi] if s.k else 0.0
+        np.add(prevP, np.asarray(q, np.float32).reshape(-1), out=s.P[i]); s.R[i] = prevR + float(rows); s.T[i] = prevT + float(toks)
+        s.k += 1; s.since += float(toks)
+
+    def _at(s, xs):
+        """interpolated prefix values (P [n, NL*NE], R [n]) and clamped positions at committed-token positions xs; positions
+        before the oldest kept entry clamp to it (history beyond the ring = missing, like positions before the request start
+        offline). Row M of P / R holds the request-start value."""
+        n = min(s.k, s.M); lo = s.k - n
+        order = np.arange(lo, s.k) % s.M
+        T = s.T[order]
+        if lo == 0:                                 # request start still in the ring: virtual entry M at T = 0
+            s.P[s.M] = -s.base; s.R[s.M] = -s.rbase
+            T = np.concatenate([[0.0], T]); order = np.concatenate([[s.M], order])
+        xs = np.clip(np.asarray(xs, np.float64), T[0], T[-1])
+        j = np.clip(np.searchsorted(T, xs, side="left"), 1, max(len(T) - 1, 1)) if len(T) > 1 else np.zeros(len(xs), np.int64)
+        ia, ib = order[np.maximum(j - 1, 0)], order[j]
+        Ta, Tb = T[np.maximum(j - 1, 0)], T[j]
+        w = np.where(Tb > Ta, (xs - Ta) / np.maximum(Tb - Ta, 1e-9), 1.0)
+        Pa = s.P[ia]; Pb = s.P[ib]
+        Pb -= Pa; Pb *= w.astype(np.float32)[:, None]; Pb += Pa
+        return Pb, s.R[ia] + w * (s.R[ib] - s.R[ia]), xs
+
+    def inputs(s):
+        """fine [F, NL, NE], coarse [C, NL, NE] (jT input units), rpos, at the current refresh point e"""
+        F, C, B, CK = s.F, s.C, 16, s.CK
+        e = s.T[(s.k - 1) % s.M] if s.k else 0.0
+        xs = np.concatenate([e - F * B - CK * B * np.arange(C, 0, -1), e - B * np.arange(F, -1, -1)])   # C + F + 1 ascending
+        P, R, X = s._at(xs)
+        rows = np.diff(R); tok = np.diff(X)
+        f = np.where(rows > 0, tok / np.maximum(rows, 1e-9), 0.0).astype(np.float32)
+        D = np.diff(P, axis=0); D *= f[:, None]; D *= s.scale[None]
+        return D[C:].reshape(F, NL, NE), D[:C].reshape(C, NL, NE), float(e / B - 1)
+
+    @torch.no_grad()
+    def refresh_dev(s, fine=None, coarse=None, rpos=None):
+        """jT scores [NL, NE] on s.dev for the current refresh point (inputs built on the host unless given)"""
+        if fine is None:
+            fine, coarse, rpos = s.inputs()
+        f = torch.from_numpy(fine); c = torch.from_numpy(coarse)
+        if s.dev.type == "cuda":                    # persistent pinned staging (one refresh in flight at a time)
+            if not hasattr(s, "_fpin"):
+                s._fpin = torch.empty(f.shape, dtype=torch.float32).pin_memory()
+                s._cpin2 = torch.empty(c.shape, dtype=torch.float32).pin_memory()
+            s._fpin.copy_(f); s._cpin2.copy_(c)
+            f = s._fpin.to(s.dev, non_blocking=True); c = s._cpin2.to(s.dev, non_blocking=True)
+        lr = s.net(f[None], c[None], s.pf[None], torch.zeros(1, s.F, device=s.dev),
+                   torch.tensor([rpos], dtype=torch.float32, device=s.dev))[0].float()
+        s.since = 0.0
+        return lr[..., 0].exp() * s.w0 + lr[..., 1].exp() * s.w1
+
+    @torch.no_grad()
+    def step_dev(s, cnt, p2=None):
+        if s.want_pf:                               # prefill seed: pf as JTPredictor; scores from pf + empty history
+            s.want_pf = False; s.pf = cnt.to(s.dev, non_blocking=True).float() / 16.0
+            z = np.zeros((s.F, NL, NE), np.float32)
+            return s.refresh_dev(z, np.zeros((s.C, NL, NE), np.float32), 0.0)
+        return super().step_dev(cnt, p2)
 
 
 RT = Runtime()
@@ -1714,6 +1931,8 @@ def hook_worker():
             if n:
                 ns = dict(getattr(so, "num_scheduled_tokens", {}) or {})
                 nreq = len(ns) or 1
+                if getattr(RT, "j2on", False):      # ERGO_JT2: committed tokens since the previous step
+                    RT._jt2_commit(so)
                 with torch.inference_mode():        # RT.cnt / pinned count buffers may be inference tensors
                     RT.on_step(n, nreq, prefill=max(ns.values() or [1]) > 2 * BMAX)
         except Exception:
