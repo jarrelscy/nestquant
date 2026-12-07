@@ -27,7 +27,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pred_train as P
 
 BLK = os.environ.get("PLAN_BLK", "/data/Jarrel/ergo-nq/pred/decode_v1/blk")
-TF = "/data/Jarrel/ergo-nq/decode/tf/nq_full"
+TF = os.environ.get("PLAN_TF", "/data/Jarrel/ergo-nq/decode/tf/nq_full")
+TRAIN_BLK = os.environ.get("PLAN_TRAIN_BLK", "")   # prior / mL from this blk dir (when PLAN_BLK has no train split)
 NETS = {"net_cnt": ("/data/Jarrel/ergo-nq/pred/decode_v1/net_cnt.pt", None, "cnt"),
         "net_sal": ("/data/Jarrel/ergo-nq/pred/net_sal.pt", "/data/Jarrel/ergo-nq/pred/delta.json", "sal")}
 TAB_FULL = "/data/Jarrel/ergo-nq/pred/delta_full.json"
@@ -102,6 +103,9 @@ def run_layer(args):
     cfull = torch.tensor(json.load(open(TAB_FULL))[str(L)], dtype=torch.float32)
     cabs = torch.tensor(json.load(open(TAB_ABS))[str(L)], dtype=torch.float32)
     d0 = P.load_layer(L, "cpu", None, "cnt")
+    if TRAIN_BLK:                                    # blocks of foreign text (all split 2): training prior + mL
+        P.BLK = TRAIN_BLK; dt = P.load_layer(L, "cpu", None, "cnt"); P.BLK = BLK
+        d0["prior"], d0["mL"] = dt["prior"], dt["mL"]; d0["sal"] = d0["cnt"] / dt["mL"]
     idx = torch.nonzero(d0["split"] == 2)[:, 0]
     chain, pos, prior = d0["chain"][idx], d0["pos"][idx], d0["prior"]
     cnt = d0["cnt"][idx]; salf = sp[idx] * cfull[None]; sala = sp[idx] * cabs[None]
@@ -127,6 +131,11 @@ def run_layer(args):
         if kind in NETS:
             path, table, target = NETS[kind]
             d = P.load_layer(L, "cpu", json.load(open(table)) if table else None, target)
+            if TRAIN_BLK:
+                P.BLK = TRAIN_BLK; dt = P.load_layer(L, "cpu", json.load(open(table)) if table else None, target); P.BLK = BLK
+                raw = d["cnt"] if target == "cnt" else torch.from_numpy(np.load(f"{BLK}/L{L}.npz")["sp"]).float() * \
+                    P.weights_e(L, "cpu", json.load(open(table)) if table else None)[None]
+                d["sal"] = raw / dt["mL"]; d["prior"], d["mL"] = dt["prior"], dt["mL"]
             sub = {k: d[k][idx] for k in ("cnt", "sal", "chain", "pos", "win")}; sub["prior"] = d["prior"]
             X, _, _ = P.features(sub)
             R, sw, ws = replay(net_scores(path, X, L), chain, pos, prior, H, a.hm, cap, cnt, grace)
