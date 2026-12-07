@@ -9,6 +9,9 @@ identical staging bytes <=> identical slot records. Checks:
   3. lazy tier fill in flight (tpend) is never served to decode; published once the ring _load returns
   4. ERGO_DEC_DIO=1 (+ tier, + ERGO_DEC_SETS=2): O_DIRECT misses (python or native batch) -> byte-identical
   5. flags on without an LMPF loader -> unchanged path   6. ERGO_STRIPE stripe-record misses -> byte-identical
+  7. ERGO_TIER_LAZY_HOLD: ring loads claim no tier rows until prefill_tier finished (deadline if it never starts)
+  8. ERGO_TIER_NHOT boot / grown (waits for Runtime.grow) / int; ERGO_TIER_FILL=decode (tier_decode.json ranking,
+     malformed -> prior); filled rows byte-correct and served to decode
   python test_dec_ramtier_cpu.py [--native]   (--native: also build/use lmpf_fast's native pread_batch)"""
 import os, sys, types, tempfile, threading, contextlib
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -81,7 +84,7 @@ def mk_lmpf(rt, nio, tier_rows):
     lm = object.__new__(C)
     lm.rt = rt; lm.dio = True; lm.stripe = ""; lm.fds = {}; lm.sidx = {}; lm.sw = None; lm.nio = nio
     lm.tmap, lm.tq, lm.tpend = {}, {}, set(); lm.tlock = threading.Lock(); lm.tql = None; lm.tnext = 0
-    lm.tquota = tier_rows
+    lm.tquota = tier_rows; lm.thold_until = 0.0; lm.tpre = None
     lm._town, lm.tier = _rows_cpu(tier_rows * len(LS), lm_row())
     lm.stats = dict(tier_hit=0, tier_fill=0, tier_miss=0, read_s=0.0, bytes=0)
     return lm
@@ -259,8 +262,85 @@ def main():
     reset(rt); X = run_streamer(rt, ups, {"ERGO_DEC_RAMTIER": "1", "ERGO_DEC_DIO": "1"})
     assert X.lm is None and X.dio is None and all(torch.equal(slots_of(rt)[k], base[k]) for k in base)
     print("5 flags on without an LMPF loader: unchanged path  OK")
+    test_fill(d, lay, ref, nios[-1][1])
     import shutil; shutil.rmtree(d, ignore_errors=True)
     print("ALL OK")
+
+
+def with_env(env):
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    def undo():
+        for k, v in old.items():
+            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+    return undo
+
+
+def fresh(lay, nio, hold):
+    rt = mk_rt(lay)
+    pr = torch.zeros(EN.NL, EN.NE); pr[:, :NEX] = torch.arange(NEX, 0, -1).float() + 10   # prior rank = expert id
+    rt.pr = pr; rt.nhot = 2
+    lm = mk_lmpf(rt, nio, tier_rows=2); rt.lmpf = lm
+    if hold:
+        import time
+        lm.thold_until = time.time() + 100
+    return rt, lm
+
+
+def check_rows(lm, lay, ref):
+    for (L, e), i in lm.tmap.items():
+        row = lm.tier_row(L, e)
+        assert row is not None and torch.equal(torch.cat([v for v, _ in lm.segs(lay[L], e, row)]), ref[L, e]), (L, e)
+
+
+def test_fill(d, lay, ref, nio):
+    import time, json
+    # 7. lazy hold: before prefill_tier no ring fill claims rows; hits of filled rows still served
+    rt, lm = fresh(lay, nio, hold=True)
+    assert lm._src(1, 4) == (None, True) and not lm.tmap and lm.stats["tier_fill"] == 0
+    undo = with_env({"ERGO_TIER_NHOT": "boot", "ERGO_TIER_FILL": "prior"})
+    lm.prefill_tier(1, floor_gb=0.0, mbps=1e6); lm.tpre.join(); undo()
+    assert not lm._held() and sorted(lm.tmap) == [(1, 1), (1, 2), (2, 1), (2, 2)], sorted(lm.tmap)   # prior ranks [1:3]
+    check_rows(lm, lay, ref)
+    assert lm._src(1, 1)[1] is False                     # hit
+    rt2, lm2 = fresh(lay, nio, hold=False)               # default (no hold): lazy fill claims the row at once
+    row, need = lm2._src(1, 4); assert row is not None and need and (1, 4) in lm2.tpend
+    rt3, lm3 = fresh(lay, nio, hold=True); lm3.thold_until = time.time() - 1   # never started + deadline passed
+    row, need = lm3._src(1, 4); assert row is not None and need and not lm3._held()
+    print("7 ERGO_TIER_LAZY_HOLD: no lazy rows before prefill_tier, released after it / at the deadline  OK")
+
+    # 8a. ERGO_TIER_NHOT=grown: the fill waits for Runtime.grow (hold kept past its deadline meanwhile)
+    rt, lm = fresh(lay, nio, hold=True); lm.thold_until = time.time() - 1
+    undo = with_env({"ERGO_TIER_NHOT": "grown", "ERGO_TIER_FILL": "prior"})
+    lm.prefill_tier(0, floor_gb=0.0, mbps=1e6); time.sleep(0.3)
+    assert lm.tpre.is_alive() and not lm.tmap and lm._src(1, 5) == (None, True), "should wait for grow + hold"
+    rt.nhot = 3; rt.grown = True; lm.tpre.join(); undo()
+    assert sorted(lm.tmap) == [(1, 3), (1, 4), (2, 3), (2, 4)] and not lm._held(), sorted(lm.tmap)   # grown nhot 3
+    check_rows(lm, lay, ref)
+    rt, lm = fresh(lay, nio, hold=False)
+    undo = with_env({"ERGO_TIER_NHOT": "4"}); lm.prefill_tier(0, floor_gb=0.0, mbps=1e6); lm.tpre.join(); undo()
+    assert sorted(lm.tmap) == [(1, 4), (1, 5), (2, 4), (2, 5)], sorted(lm.tmap)
+    print("8 ERGO_TIER_NHOT grown (waits for grow, hold kept) / integer  OK")
+
+    # 8b. ERGO_TIER_FILL=decode: ranking file order, nhot ignored; malformed -> prior fill
+    perm = {str(L): [5, 0, 3] + [e for e in range(EN.NE) if e not in (5, 0, 3)] for L in range(EN.L0, EN.L0 + EN.NL)}
+    perm["2"] = [3, 1] + [e for e in range(EN.NE) if e not in (3, 1)]
+    fp = f"{d}/tier_decode.json"; json.dump(dict(perm, _meta={}), open(fp, "w"))
+    rt, lm = fresh(lay, nio, hold=True)
+    undo = with_env({"ERGO_TIER_FILL": "decode", "ERGO_TIER_DECODE": fp, "ERGO_TIER_NHOT": "boot"})
+    lm.prefill_tier(2, floor_gb=0.0, mbps=1e6); lm.tpre.join(); undo()
+    assert sorted(lm.tmap) == [(1, 0), (1, 5), (2, 1), (2, 3)], sorted(lm.tmap)
+    check_rows(lm, lay, ref)
+    rt.lay = lay; reset(rt)                              # decode promotions of tier experts come from those rows
+    X = run_streamer(rt, [(1, 5), (1, 0), (1, 2), (2, 3)], {"ERGO_DEC_RAMTIER": "1"})
+    assert X.stats["tier_hit"] == 3 and X.stats["tier_miss"] == 1
+    assert all(torch.equal(v, ref[k]) for k, v in slots_of(rt).items())
+    bad = dict(perm); bad["1"] = [0] * EN.NE; json.dump(bad, open(fp, "w"))
+    rt, lm = fresh(lay, nio, hold=False)
+    undo = with_env({"ERGO_TIER_FILL": "decode", "ERGO_TIER_DECODE": fp})
+    lm.prefill_tier(2, floor_gb=0.0, mbps=1e6); lm.tpre.join(); undo()
+    assert sorted(lm.tmap) == [(1, 2), (1, 3), (2, 2), (2, 3)], sorted(lm.tmap)
+    print("8 ERGO_TIER_FILL=decode: ranking order, slots from the tier byte-identical; malformed -> prior  OK")
 
 
 if __name__ == "__main__":
