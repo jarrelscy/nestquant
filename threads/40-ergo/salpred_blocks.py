@@ -17,7 +17,7 @@ import argparse, json, os
 
 import numpy as np
 
-G, NE = 16, 256
+G, NE = int(os.environ.get("BLK_G", "16")), 256
 
 
 def main():

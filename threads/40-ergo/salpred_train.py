@@ -9,7 +9,7 @@ predkl 2026-12-07: decode KL ~ -1.9e-3 per point of pooled salience coverage, R2
   python salpred_train.py fit  --out NET.pt [--feat p2|sp|cnt] [--target sal4|sal1|cnt4]
   python salpred_train.py eval --nets name=NET.pt,... --json OUT.json    (holdout split 2, eval_slots protocol)
 Eval: per layer replay (H = slots - 3, <= cap swaps, hm 0.5, static start) -> cnt, layer-mean sal, pooled sal (delta_abs)
-on whole holdout chains and on the first 48 blocks (the predkl decode-KL positions); est. KL = 0.0471 - 1.93e-3 (100 - psal48).
+on whole holdout chains and on the first 48 blocks (the predkl decode-KL positions); est. KL = 0.0471 + 1.93e-3 (100 - psal48).
 """
 import argparse, json, os, sys, time
 from multiprocessing import Pool
@@ -169,7 +169,7 @@ def evaluate(a):
                               sal=float(np.mean([o[name][k][tag]["sal"] for _, o in res])),
                               psal=float(sum(o[name][k][tag]["hot_abs"] for _, o in res) / sum(o[name][k][tag]["tot_abs"] for _, o in res)))
             s["swaps"] = float(np.mean([o[name][k]["swaps"] for _, o in res]))
-            s["estKL48"] = 0.0471 - 1.93e-3 * (100 - 100 * s["first"]["psal"])
+            s["estKL48"] = 0.0471 + 1.93e-3 * (100 - 100 * s["first"]["psal"])
             summ[f"{name} {k}"] = s
             print(f"{name:14s} slots/cap {k:6s} whole: cnt {100 * s['all']['cnt']:.2f} sal {100 * s['all']['sal']:.2f} psal "
                   f"{100 * s['all']['psal']:.2f} | first48: cnt {100 * s['first']['cnt']:.2f} psal {100 * s['first']['psal']:.2f} "

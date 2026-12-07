@@ -26,7 +26,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pred_train as P
 
-BLK = "/data/Jarrel/ergo-nq/pred/decode_v1/blk"
+BLK = os.environ.get("PLAN_BLK", "/data/Jarrel/ergo-nq/pred/decode_v1/blk")
 TF = "/data/Jarrel/ergo-nq/decode/tf/nq_full"
 NETS = {"net_cnt": ("/data/Jarrel/ergo-nq/pred/decode_v1/net_cnt.pt", None, "cnt"),
         "net_sal": ("/data/Jarrel/ergo-nq/pred/net_sal.pt", "/data/Jarrel/ergo-nq/pred/delta.json", "sal")}
@@ -77,6 +77,14 @@ def replay(S, chain, pos, prior, H, hm, cap, cnt=None, grace=0):
     return R, swaps / max(nref, 1), (wasted, proms)
 
 
+def fname(arm):
+    """plan file name: "name~kind:slots:cap[:gN]" -> name_slots_cap[_gN]; else the arm with : / @ replaced"""
+    if "~" in arm:
+        n, rest = arm.split("~", 1)
+        return "_".join([n] + rest.split(":")[1:])
+    return arm.replace(':', '_').replace('/', '-').replace('@', '+')
+
+
 def net_scores(path, X, L):
     ck = torch.load(path, map_location="cpu")
     net = P.Net(ck["args"]["d"], ck["args"]["nl"]).eval(); net.load_state_dict(ck["state"])
@@ -109,7 +117,8 @@ def run_layer(args):
     keep = pos < a.nblk
     out, plans = {}, {}
     for arm in a.arms:
-        parts = arm.split(":"); kind, ns = parts[0], int(parts[1]); H = ns - a.reserve
+        name_, kind = (arm.split("~", 1) + [None])[:2] if "~" in arm else (None, None)
+        parts = (kind if kind else arm).split(":"); kind, ns = parts[0], int(parts[1]); H = ns - a.reserve
         cap = int(parts[2]) if len(parts) > 2 else a.reserve          # optional swap cap per refresh (default = reserve)
         grace = int(parts[3][1:]) if len(parts) > 3 else 0           # optional ":gN" = protect promoted-unused for N refreshes
         J, dec, ohm = 1, 1.0, 0.0                       # oracle options: orc_cnt@J/dec/hm
@@ -121,6 +130,23 @@ def run_layer(args):
             sub = {k: d[k][idx] for k in ("cnt", "sal", "chain", "pos", "win")}; sub["prior"] = d["prior"]
             X, _, _ = P.features(sub)
             R, sw, ws = replay(net_scores(path, X, L), chain, pos, prior, H, a.hm, cap, cnt, grace)
+        elif kind.startswith("file"):                    # precomputed holdout scores <dir>/L{L}.npy (jt_ergo.py score)
+            dd = kind.split("=", 1)[1]; hm_ = float(dd.split("|")[1]) if "|" in dd else a.hm; dd = dd.split("|")[0]
+            rows = json.load(open(f"{dd}/rows.json"))["rows"]
+            assert np.array_equal(np.asarray(rows), idx.numpy())
+            Sf = torch.from_numpy(np.load(f"{dd}/L{L}.npy")).float() + pe
+            R, sw, ws = replay(Sf, chain, pos, prior, H, hm_, cap, cnt, grace)
+        elif kind.startswith("salp"):                    # salpred_train.py net (servable sum-p^2 features)
+            import salpred_train as SP
+            ck = torch.load(kind.split("=", 1)[1], map_location="cpu")
+            d = SP.load(L, "cpu", ck["feat"], json.load(open(ck["table"])))
+            sub = {k: d[k][idx] for k in ("cnt", "sal", "chain", "pos", "win")}; sub["prior"] = d["prior"]
+            X, _, _ = P.features(sub)
+            net = P.Net(ck["args"]["d"], ck["args"]["nl"]).eval(); net.load_state_dict(ck["state"])
+            with torch.no_grad():
+                Sn = torch.cat([net(X[i:i + 512], torch.full((min(512, X.shape[0] - i),), L, dtype=torch.long)).float().exp()
+                                for i in range(0, X.shape[0], 512)])
+            R, sw, ws = replay(Sn, chain, pos, prior, H, a.hm, cap, cnt, grace)
         elif kind == "orc_cnt":
             R, sw, ws = replay(ahead(cnt, J, dec) + pe, chain, pos, prior, H, ohm, cap, cnt, grace)
         elif kind == "orc_sal":
@@ -163,7 +189,7 @@ def main():
         for L, _, pl in res:
             ch, ps, R = pl[arm]
             hot[L, [ci[int(c)] for c in ch], ps.astype(np.int64)] = R
-        np.savez(f"{a.out}/{arm.replace(':', '_').replace('/', '-').replace('@', '+')}.npz", hot=np.packbits(hot, axis=-1), qi=np.asarray(qis), nblk=a.nblk)
+        np.savez(f"{a.out}/{fname(arm)}.npz", hot=np.packbits(hot, axis=-1), qi=np.asarray(qis), nblk=a.nblk)
         s = {}
         for tag in ("all", "first"):
             s[tag] = dict(cnt=float(np.mean([o[arm][tag]["cnt"] for _, o, _ in res])),
@@ -172,7 +198,7 @@ def main():
         s["swaps"] = float(np.mean([o[arm]["swaps"] for _, o, _ in res]))
         s["wasted_frac"] = float(sum(o[arm]["wasted"] for _, o, _ in res) / max(1, sum(o[arm]["proms"] for _, o, _ in res)))
         summ[arm] = s
-        print(f"{arm:18s} whole chains: cnt {100 * s['all']['cnt']:.2f} sal {100 * s['all']['sal']:.2f} psal {100 * s['all']['psal']:.2f}"
+        print(f"{(arm.split('~')[0] + ':' + ':'.join(arm.split(':')[1:]) if '~' in arm else arm):18s} whole chains: cnt {100 * s['all']['cnt']:.2f} sal {100 * s['all']['sal']:.2f} psal {100 * s['all']['psal']:.2f}"
               f" | first {a.nblk} blk: cnt {100 * s['first']['cnt']:.2f} sal {100 * s['first']['sal']:.2f} psal {100 * s['first']['psal']:.2f}"
               f" | sw {s['swaps']:.2f} wasted {100 * s['wasted_frac']:.1f}%", flush=True)
     json.dump(dict(setup=vars(a), summary=summ, per_layer={str(L): o for L, o, _ in res}), open(f"{a.out}/coverage.json", "w"), indent=1)
