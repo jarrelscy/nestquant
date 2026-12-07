@@ -249,6 +249,14 @@ class Layer:
             r[:, 2] = slot_ptr; r[:, 6] = slot_ptr + DN_OFF
         return r
 
+    def row4(s, slot_ptr, e):
+        """ERGO_SWAP_LEAN: == rows(4, slot_ptr, e)[0], from a per-layer template built once (columns 2 / 6 = slot pointer)"""
+        t = getattr(s, "_r4", None)
+        if t is None:
+            t = s._r4 = s.rows(4, 0)
+        r = t[e].clone(); r[2] = slot_ptr; r[6] = slot_ptr + DN_OFF
+        return r
+
     def read_raw(s, e, buf):
         """pread the raw level-4 residual of expert e (up.p4 | down.p4) into the uint8 numpy view buf [RAW_B]"""
         o = 0
@@ -442,6 +450,27 @@ _JT2_RATE = float(os.environ.get("ERGO_JT2_RATE", "0.25"))
 _JT2_BURST = float(os.environ.get("ERGO_JT2_BURST", "16"))
 _JT2_RING = int(os.environ.get("ERGO_JT2_RING", "2048"))
 _JT2_TPS = float(os.environ.get("ERGO_JT2_TPS", "2.37"))
+# Swap-path host cost (2026-12-07 "Why a swap costs decode time"; all default off = unchanged). The decode streamer is a
+# Python thread in the worker process: every promotion runs ~0.2-0.3 ms of GIL-held host work (Layer.rows, two pin_memory
+# allocations + H2D in Mailbox.post, ~8 CUDA launches, a new Event) with release points only at reads / syncs, so a 16-promotion
+# group can hold the GIL for milliseconds while the worker thread waits to launch the next decode step.
+#   ERGO_SWAP_LEAN=1: cached level-4 table-row templates (row = template + slot pointer), per-expert persistent pinned
+#     mailbox staging (no pin_memory per post; safe: one outstanding op per expert), reused staging Events.
+#   ERGO_SWAP_YIELD=1: release the GIL (time.sleep(0)) after every promotion / demotion post.
+#   ERGO_SWITCH_US=N: sys.setswitchinterval(N us) for the whole process (CPython default 5000 us = the longest a thread that
+#     never blocks can keep a waiting thread off the GIL).
+_SWAP_LEAN = os.environ.get("ERGO_SWAP_LEAN", "0") == "1"
+_SWAP_YIELD = os.environ.get("ERGO_SWAP_YIELD", "0") == "1"
+if os.environ.get("ERGO_SWITCH_US", ""):
+    sys.setswitchinterval(float(os.environ["ERGO_SWITCH_US"]) * 1e-6)
+# ERGO_SWAP_PACE=N (default 0 = off): at most N promotions per engine step per rank (credits added in on_step, burst 2N), so
+#   the GPU work of a swap burst (H2D of 5.6 MB + 2 repack kernels per promotion) is spread across decode steps.
+# ERGO_SWAP_PROF=1 (diagnostic, default off): CUDA events around each promotion's H2D and repack on the streamer stream (read
+#   after the streamer's own synchronize: no decode-path sync) + per-window wall time per engine step vs promotions completed
+#   in the window, logged every ERGO_SWAP_PROF_WIN (256) steps: the in-situ ms-of-step-time-per-promotion regression.
+_SWAP_PACE = int(os.environ.get("ERGO_SWAP_PACE", "0"))
+_SWAP_PROF = os.environ.get("ERGO_SWAP_PROF", "0") == "1"
+_SWAP_PROF_WIN = int(os.environ.get("ERGO_SWAP_PROF_WIN", "256"))
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
 SPEC_RS_MIN = int(os.environ.get("ERGO_SPEC_RS_MIN", "2"))  # tokens; T = 1 (plain decode) keeps the all-reduce
 
@@ -496,6 +525,17 @@ class Mailbox:
         r = row.pin_memory(); q = torch.tensor([s.hseq[e]], dtype=torch.int32).pin_memory(); s.pins += [r, q]
         with torch.cuda.stream(stream):
             s.stage[e].copy_(r, non_blocking=True); s.seq[e:e + 1].copy_(q, non_blocking=True)
+
+    def post_lean(s, e, row, stream):
+        """ERGO_SWAP_LEAN: post() from per-expert persistent pinned staging. Reuse is safe: done(e) (asserted) means the apply
+        kernel saw seq[e], whose copy is ordered after stage[e]'s on the same stream, so both earlier H2D reads finished."""
+        assert s.done(e), "one outstanding op per expert"
+        if not hasattr(s, "pst"):
+            s.pst = torch.zeros(NE, TBL_W, dtype=torch.int64).pin_memory(); s.psq = torch.zeros(NE, dtype=torch.int32).pin_memory()
+        s.hseq[e] += 1
+        s.pst[e].copy_(row); s.psq[e] = s.hseq[e]
+        with torch.cuda.stream(stream):
+            s.stage[e].copy_(s.pst[e], non_blocking=True); s.seq[e:e + 1].copy_(s.psq[e:e + 1], non_blocking=True)
 
     def done(s, e):
         return int(s.applied_host[e]) == s.hseq[e]
@@ -553,6 +593,9 @@ class Streamer:
         s.gb = [torch.empty(RAW_B, dtype=torch.uint8, device=dev) for _ in range(n)]
         s.ev = [None] * n; s.pend = []; s.busy = False
         s.stats = dict(ups=0, downs=0, bytes=0, t=0.0, read_t=0.0)
+        s.credit = 0.0; s.prof = []
+        if _SWAP_PROF:
+            s.stats.update(h2d_ms=0.0, rep_ms=0.0, nprof=0)
         if s.lm is not None:
             s.stats.update(tier_hit=0, tier_miss=0)
         if s.lm is not None or s.dio is not None or nsets > 1:
@@ -597,7 +640,13 @@ class Streamer:
                 continue
             while not ly.MB.done(e):
                 time.sleep(0.0005)
-            ly.MB.post(e, ly.rows2[e], s.st); del ly.slot[e]; s.pend.append((L, e, i)); s.stats["downs"] += 1
+            if _SWAP_LEAN:
+                ly.MB.post_lean(e, ly.rows2[e], s.st)
+            else:
+                ly.MB.post(e, ly.rows2[e], s.st)
+            del ly.slot[e]; s.pend.append((L, e, i)); s.stats["downs"] += 1
+            if _SWAP_YIELD:
+                time.sleep(0)
         s.st.synchronize()
         ups = [(L, e) for L, e in ups if e not in rt.lay[L].slot]
         nb = s.nb; nset = len(s.hb) // nb
@@ -620,17 +669,42 @@ class Streamer:
                 i = P.free.pop(); ly = rt.lay[L]
                 while not ly.MB.done(e):
                     time.sleep(0.0005)
+                if _SWAP_PACE:                      # ERGO_SWAP_PACE: wait for a per-step promotion credit
+                    while s.credit < 1 and not getattr(rt, "held", False):
+                        time.sleep(0.0002)
+                    s.credit -= 1
                 with torch.cuda.stream(s.st):
+                    if _SWAP_PROF:
+                        pe = [torch.cuda.Event(enable_timing=True) for _ in range(3)]; pe[0].record(s.st)
                     if src is None:
                         s.gb[k].copy_(s.hb[k], non_blocking=True)
                     else:
                         for v, off in src[j]:
                             s.gb[k][off:off + v.numel()].copy_(v, non_blocking=True)
+                    if _SWAP_PROF:
+                        pe[1].record(s.st)
                     Layer.fill_slot(s.gb[k], P.slot(i), ly.inv)
-                    ev = torch.cuda.Event(); ev.record(s.st); s.ev[k] = ev
-                ly.MB.post(e, ly.rows(4, P.ptr(i), e)[0], s.st); ly.slot[e] = i
+                    if _SWAP_PROF:
+                        pe[2].record(s.st); s.prof.append(pe)
+                    if _SWAP_LEAN:                  # reused Event per staging buffer
+                        if not hasattr(s, "_evs"):
+                            s._evs = [torch.cuda.Event() for _ in s.gb]
+                        s._evs[k].record(s.st); s.ev[k] = s._evs[k]
+                    else:
+                        ev = torch.cuda.Event(); ev.record(s.st); s.ev[k] = ev
+                if _SWAP_LEAN:
+                    ly.MB.post_lean(e, ly.row4(P.ptr(i), e), s.st)
+                else:
+                    ly.MB.post(e, ly.rows(4, P.ptr(i), e)[0], s.st)
+                ly.slot[e] = i
                 s.stats["ups"] += 1; s.stats["bytes"] += RAW_B
+                if _SWAP_YIELD:
+                    time.sleep(0)
         s.st.synchronize(); s._reap()
+        if _SWAP_PROF and s.prof:                   # all recorded events have completed (stream synchronized above)
+            for a_, b_, c_ in s.prof:
+                s.stats["h2d_ms"] += a_.elapsed_time(b_); s.stats["rep_ms"] += b_.elapsed_time(c_)
+            s.stats["nprof"] += len(s.prof); s.prof = []
         for ly in rt.lay.values():
             ly.MB.pins.clear()
 
@@ -807,6 +881,10 @@ class Runtime:
     def on_step(s, ntok, nreq, prefill):
         if s.X is None:
             return
+        if _SWAP_PACE:
+            s.X.credit = min(s.X.credit + _SWAP_PACE, 2.0 * _SWAP_PACE)
+        if _SWAP_PROF and not prefill:
+            s._swap_prof_step()
         if prefill:                                 # forward recorded the prompt tail's routing counts as one block
             if _SALP:
                 s._end(s.cnt.clone(), dec=False, p2=s.p2.clone()); s.p2.zero_()
@@ -889,6 +967,20 @@ class Runtime:
         else:
             S = s.ema + 1e-4 * s.pr
         s._select(S)
+
+    def _swap_prof_step(s):
+        """ERGO_SWAP_PROF: wall time per decode engine step vs promotions completed, per window of ERGO_SWAP_PROF_WIN steps"""
+        now = time.perf_counter(); st = s.X.stats
+        w = getattr(s, "_spw", None)
+        if w is None:
+            s._spw = dict(t=now, n=0, ups=st["ups"], h=st["h2d_ms"], r=st["rep_ms"], np=st["nprof"]); return
+        w["n"] += 1
+        if w["n"] >= _SWAP_PROF_WIN:
+            dn = st["nprof"] - w["np"]
+            log.info("ergo swapprof rank %d: %d decode steps, %.2f ms/step wall, %.2f promotions/step, GPU per promotion: H2D %.3f ms "
+                     "repack %.3f ms", s.rank, w["n"], 1e3 * (now - w["t"]) / w["n"], (st["ups"] - w["ups"]) / w["n"],
+                     (st["h2d_ms"] - w["h"]) / max(dn, 1), (st["rep_ms"] - w["r"]) / max(dn, 1))
+            s._spw = dict(t=now, n=0, ups=st["ups"], h=st["h2d_ms"], r=st["rep_ms"], np=st["nprof"])
 
     def _book(s, c, p2=None):
         """bookkeeping of a served decode block / refresh interval: hit stats, route log, ERGO_PROTECT, salience log"""
