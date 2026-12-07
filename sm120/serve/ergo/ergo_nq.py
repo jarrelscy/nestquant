@@ -1531,6 +1531,7 @@ def hook_worker():
                     RT.grow()
                 except Exception:
                     log.exception("ergo NQ grow failed")
+            RT.grown = True                         # final nhot known (ERGO_TIER_NHOT=grown waits for this)
         r = ex0(self, so, *a, **k)
         try:
             if n:
