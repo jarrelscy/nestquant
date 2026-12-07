@@ -6,7 +6,8 @@
 # env: ART    weights root (layers/L*/manifest.json + tp*.safetensors, model/, serving/) = an `hf download` of
 #             jarrelscy/Ergo-NestQuant-1.5-4bit, or a tree whose tp*.safetensors are symlinks onto several NVMe drives
 #      MOUNTS extra "-v src:dst" mounts so symlink targets resolve (default: /nvme1,3,4,5 + /pool/jarrelscy/models if present)
-#      NHOT (level-4 slots per layer), MAXLEN, UTIL, KVMEM (bytes), MNBT (prefill chunk = layer-major window), SEQS,
+#      NHOT (level-4 slots per layer), MAXLEN, UTIL, KVMEM (bytes), MNBT (prefill chunk = layer-major window), SEQS (default 1:
+#      concurrent requests share one hot set and mix their routing, which breaks NestQuant's decode quality),
 #      LMPF (1/0), LMPF_MIN, LMPFW (1: windowed layer-major prefill), HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ..."),
 #      SPEC (speculative-config JSON; adds --draft-kv-pool) or SPEC_K (DSpark draft tokens; DRAFT, DRAFT_SAMPLE, REJECT,
 #      DRAFT_POOL_FRAC), CG (compilation-config JSON)
@@ -62,14 +63,22 @@ CGDEF='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}
 # Decode production defaults (DEC_PROD=1, default; DEC_PROD=0 = bare; decode agent 2026-12-05, PROGRESS "Decode push"):
 # decode megakernel (fused router + P2P MoE finalize with fp32 wire, run table, K2 cfg, shared expert on a side stream),
 # deterministic split-K in the NQ MoE kernels (NQ_DET: bit-reproducible with a static hot set, no measurable cost), hot-set
-# predictor swap cap 6 + block length 4x the plain spec default (live L4 share ~51% -> ~63%, no speed cost), DSpark
+# predictor swap cap 12 (was 6) + block length 4x the plain spec default (live L4 share ~51% -> ~63%, no speed cost), DSpark
 # FP8 draft with SPEC_K=3 unless SPEC_K is set (SPEC_K= empty = no draft). EXTRA_ENV entries come later and override.
 if [ "${DEC_PROD:-1}" = 1 ]; then
   SPEC_K=${SPEC_K-3}
   DRAFT=${DRAFT:-/pool/jarrelscy/models/Ergo-dspark-fp8}
   [ -n "$SPEC_K" ] && BLKDIV=${BLKDIV:-$(awk -v k=$SPEC_K 'BEGIN{d=4*(k+1)/3; if(k<=3)d=4; printf "%.2f", d}')}
   DECD="-e ERGO_MK=1 -e ERGO_MK_RUNS=1 -e ERGO_MK_CFGDN=1,8,4 -e ERGO_MK_SHOVL=1 -e ERGO_NQ_DEFS=NQ_DET"
-  DECD="$DECD -e ERGO_SWAP_CAP=${SWAP_CAP:-6}"
+  DECD="$DECD -e ERGO_SWAP_CAP=${SWAP_CAP:-12}"
+  # hot-set stack (2026-12-07 live gate, PROGRESS "Live gate" / "Flash-way forced-decode KL"): jT salience predictor from
+  # sum p^2 block stats (falls back to serving/predictor/net_cnt.pt with a warning if the checkpoint is missing), no
+  # demotion of a promoted expert before its first hit (4 refreshes grace), decode promotions from the pinned RAM tier
+  # with O_DIRECT misses and 2 staging sets, no lazy tier fills before the boot-time tier prefill (prior fill rule)
+  PD=${PRED_DIR:-/nqart/serving/predictor}
+  DECD="$DECD -e ERGO_SALP=${SALP:-1} -e ERGO_SALP_CE=${SALP_CE:-$PD/delta_full.json} -e ERGO_NET=${NET:-$PD/jt_sal.pt}"
+  DECD="$DECD -e ERGO_PROTECT=${PROTECT:-4} -e ERGO_DEC_RAMTIER=${DEC_RAMTIER:-1} -e ERGO_DEC_DIO=${DEC_DIO:-1}"
+  DECD="$DECD -e ERGO_DEC_SETS=${DEC_SETS:-2} -e ERGO_TIER_LAZY_HOLD=${TIER_LAZY_HOLD:-1}"
   EXTRA_ENV="$DECD $EXTRA_ENV"
 fi
 # Memory/layout production defaults (SERVE_PROD=1, default): the values every 2026-12-05 measurement booted with
@@ -97,10 +106,10 @@ if [ -n "$SPEC_K" ] && [ -z "$SPEC" ]; then
 fi
 if [ -n "$SPEC" ]; then
   EXTRA_ENV="-e ERGO_SPEC=1 $EXTRA_ENV"
-  RS=""; for n in 1 2 4 8 16; do [ $n -le ${SEQS:-4} ] && RS="$RS${RS:+,}$n"; done
+  RS=""; for n in 1 2 4 8 16; do [ $n -le ${SEQS:-1} ] && RS="$RS${RS:+,}$n"; done
   CGDEF="{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"decode_cudagraph_capture_request_sizes\":[$RS]}"
   FRAC=${DRAFT_POOL_FRAC:-0}
-  POOLB=$(python3 -c "print(int(5120*(${SEQS:-4}*(1+$FRAC)*32800+2*${MNBT:-8192})*1.1+64*2**20))")
+  POOLB=$(python3 -c "print(int(5120*(${SEQS:-1}*(1+$FRAC)*32800+2*${MNBT:-8192})*1.1+64*2**20))")
   [ -n "$KVMEM" ] && KVMEM=$(( KVMEM + POOLB ))
   EXTRA_ARGS="--draft-kv-pool-cache-fraction $FRAC $EXTRA_ARGS"
   echo "DSpark: $SPEC | draft pool ~$((POOLB / 2**20)) MiB/GPU (KVMEM ${KVMEM:-unset}) | CG $CGDEF"
@@ -113,7 +122,7 @@ fi
 # slots; NQ_DET): 8K 1,233-1,265 tok/s, 32K 2,131, 64K 2,221 (fused window finalize), 128K 2,020. EXTRA_ENV overrides.
 if [ "${PF_PROD:-1}" = 1 ]; then
   LMPFW=${LMPFW:-1}
-  PFD="-e ERGO_PF_IMPL=fused -e ERGO_RING_RAM_GB=${RING_RAM_GB:-33} -e TORCH_NCCL_HIGH_PRIORITY=1 -e ERGO_LMPFW_BORROW_MAX=1.0"
+  PFD="-e ERGO_PF_IMPL=fused -e ERGO_RING_RAM_GB=${RING_RAM_GB:-16} -e TORCH_NCCL_HIGH_PRIORITY=1 -e ERGO_LMPFW_BORROW_MAX=1.0"
   PFD="$PFD -e ERGO_LMPFW_WINDOW=131072 -e ERGO_LMPF_ASYNC=1 -e ERGO_LMPFW_WMOE=1 -e ERGO_WFIN_FUSED=1 -e NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-8}"
   # every prefill chunk of >= 256 new tokens runs full 4-bit LMPFW (user, 2026-12-05; runtime knob /dev/shm/ergo_lmpfw_min_new)
   PFD="$PFD -e ERGO_LMPFW_MIN_NEW=${LMPFW_MIN:-256} -e ERGO_LMPFW_MIN_TOK=${LMPFW_MIN:-256}"
@@ -162,7 +171,7 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   $IMG /nqart/model --served-model-name ergo-nq local \
   --tensor-parallel-size 4 --port ${PORT:-8001} --host 0.0.0.0 \
   --max-model-len ${MAXLEN:-1048576} --gpu-memory-utilization ${UTIL:-0.97} \
-  --max-num-seqs ${SEQS:-4} --max-num-batched-tokens ${MNBT:-8192} \
+  --max-num-seqs ${SEQS:-1} --max-num-batched-tokens ${MNBT:-8192} \
   --quantization online --quantization-config '{"linear":"fp8_per_block"}' \
   "${KV[@]}" \
   --compilation-config "${CG:-$CGDEF}" \

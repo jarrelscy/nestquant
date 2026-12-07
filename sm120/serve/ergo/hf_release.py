@@ -48,7 +48,8 @@ def plan():
     f["model/tokenizer.model"] = f"{ORIG}/tokenizer.model"
     f["serving/prior.json"] = f"{ART}/serving/prior.json"
     f["serving/prior_decode.json"] = f"{ART}/serving/prior_decode.json"
-    for n in ("net_cnt.pt", "eval_slots.json"):                 # = /data/Jarrel/ergo-nq/pred/decode_v1 (weights + eval only)
+    for n in ("net_cnt.pt", "eval_slots.json", "jt_sal.pt", "delta_full.json"):   # count net (fallback) + eval; jT salience
+        # predictor (threads/40-ergo/jt_ergo.py, default ERGO_NET) + its per-expert c_e table (ERGO_SALP_CE); weights only
         f[f"serving/predictor/{n}"] = f"{ART}/serving/predictor/{n}"
     for n in ("config.json", "model.safetensors", "LICENSE.md"):
         f[f"draft/{n}"] = f"{DRAFT}/{n}"

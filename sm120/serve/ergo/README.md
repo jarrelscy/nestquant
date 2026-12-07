@@ -43,9 +43,9 @@ speed. Decode is much less sensitive.
    (for example `0:8,1:8,2:4`) overrides this.
 3. **Optional:** `./start_ergo.sh shard /models/ergo /mnt/ssd0,/mnt/ssd1,/mnt/ssd2` spreads the per-layer shards over
    the drives too. Decode reads these for hot-set swaps.
-4. **Host RAM:** `RING_RAM_GB` (default 33 per GPU, 132 GB in total) keeps part of the residuals in pinned RAM, so
-   fewer reads go to SSD. On a host with less than 256 GB, lower it, for example `RING_RAM_GB=16`. Prefill gets
-   slower. Decode does not change.
+4. **Host RAM:** `RING_RAM_GB` (default 16 per GPU, 64 GB in total) keeps part of the residuals in pinned RAM, so
+   fewer reads go to SSD. It serves prefill sweeps and decode promotions. More RAM speeds up short prefills only:
+   8K prefill is ~1,080 tok/s at 16 GB and ~1,220-1,340 at 33 GB. 64K prefill and decode do not change.
 5. **Check the log** (`docker logs ergo-nq`): look for `ergo LMPF ring reads from stripes` and `per-drive read queues`.
    If it says `no stripe copy`, the first drive in `STRIPE_W` has no `layers/L1/tp0.idx.json`.
 
@@ -64,9 +64,11 @@ prefills 8K tokens at 1,341 tok/s and 64K at 2,201-2,371 tok/s.
 
 Requirements:
 - 4x 96 GB SM120 GPUs, Docker + NVIDIA container toolkit, the `hf` CLI, ~633 GB of disk for the repo.
-- **Host RAM: 256 GB class.** The production default pins a 33 GB per-rank RAM tier for the layer-major prefill ring
-  (`RING_RAM_GB=33`, 4 ranks); the container measured 166 GiB host RSS, and the 251 GB box kept 69-74 GB MemAvailable
-  while serving. On a smaller host, lower `RING_RAM_GB` (slower long prefill, more NVMe reads).
+- **Host RAM:** the default pins a 16 GB per-rank RAM tier (`RING_RAM_GB=16`, 4 ranks). The 251 GB box kept ~130 GB
+  MemAvailable while serving (container ~89-113 GiB RSS). `RING_RAM_GB=33` needs a 256 GB class host (62 GB left) and
+  speeds up 8K prefill by ~13%.
+- **One request at a time.** `SEQS` defaults to 1. Concurrent requests share one hot set and mix their routing, which
+  breaks the decode quality of the hot set. `SEQS=4` still works if you accept that.
 - **NVMe bandwidth matters.** 4-bit hot-set swaps and every prefill sweep read the residuals from SSD. The measured box
   has 4 NVMe drives (6.4-13.1 GiB/s O_DIRECT each).
 - **Stripes** (`stripe_nvme.py`, `ERGO_STRIPE`): a second copy of the residuals, ~360 GB total, written to
@@ -88,8 +90,16 @@ Requirements:
   prefix-cache tails are kept for every 64-aligned point of the prompt's last 256 tokens (`PC_LOOKBACK 256`). That fixes
   the ~1/3-turn prefix-cache misses of multi-turn `/v1/messages` clients.
 - **Decode (DEC_PROD)**: DSpark speculative decoding with the FP8 draft, `SPEC_K 3` (4 measured equal, 2 ~4% slower);
-  decode megakernel (`ERGO_MK=1`, fused router, fp32 wire, SHOVL); `NQ_DET` deterministic split-K; hot-set predictor net
-  (`serving/predictor/net_cnt.pt`, EMA fallback) with swap cap 6 and block length 4x.
+  decode megakernel (`ERGO_MK=1`, fused router, fp32 wire, SHOVL); `NQ_DET` deterministic split-K; block length 4x.
+- **Hot set (DEC_PROD, 2026-12-07)**: jT salience predictor (`serving/predictor/jt_sal.pt`, 5 MB; `ERGO_NET`) fed with
+  per-block routing counts and sum of p^2 (`ERGO_SALP=1`, `ERGO_SALP_CE=serving/predictor/delta_full.json`). If the
+  checkpoint is missing it falls back to the count net `serving/predictor/net_cnt.pt` with a warning. Swap cap 12 per
+  layer per refresh. A promoted expert is not demoted before its first hit (`ERGO_PROTECT=4` refreshes of grace).
+  Promotions come from the pinned RAM tier when present (`ERGO_DEC_RAMTIER=1`), misses use O_DIRECT stripe reads
+  (`ERGO_DEC_DIO=1`) and 2 staging sets (`ERGO_DEC_SETS=2`). The tier keeps the prior fill rule and is filled at boot
+  before any lazy fill (`ERGO_TIER_LAZY_HOLD=1`). Each flag is an env var of the same name without `ERGO_`
+  (`NET=`, `PROTECT=`, `SWAP_CAP=`, ...).
+- `SEQS 1` (max-num-seqs). See requirements.
 - `--enable-prompt-tokens-details` (`PROMPT_DETAILS=1`): Anthropic `cache_read_input_tokens` is filled from the vLLM
   prefix cache.
 
@@ -97,9 +107,11 @@ Requirements:
 
 | | |
 |---|---|
-| prefill, all experts 4-bit | 8K 1,341 tok/s, 32K ~2,150, 64K 2,201-2,371, 128K ~2,016 |
-| decode, code | 92-97 tok/s (DSpark k=3 FP8 draft, AL ~2.7) |
-| decode, prose | 67-81 tok/s (AL 1.9-2.3) |
+| prefill, all experts 4-bit | 8K ~1,080 tok/s at `RING_RAM_GB=16` (1,341 at 33), 32K ~2,150, 64K ~2,360-2,480, 128K ~2,016 |
+| decode, code | 88-92 tok/s (DSpark k=3 FP8 draft, AL ~2.7; 2026-12-07 stack, 85-95 per run) |
+| decode, prose | 68-76 tok/s (AL 1.9-2.3) |
+| decode KL, forced (Flash method) | 0.056 with jT, 0.059 with the old count net (paired diff -0.0025 +- 0.0024); full vocabulary, every position through real decode, one request, 8 held-out windows x 2,048 tokens (chat / code / reasoning / agent), vs BF16 native. GLM-5.3-Flash measured 0.090 the same way. |
+| hot set live (forced decode) | 75% of routing salience at 4 bits (jT; count net 70%); 0.05 swaps per layer per token; RAM tier serves ~24% of promotions at 16 GB (~60% at 33 GB); 3% of promotions evicted unused |
 | decode at depth | 77 tok/s at ~1M context (prefix hit) |
 | KL(native MXFP4 \|\| this), 130,919 held-out positions | 0.071 +- 0.001 at full 4-bit prefill (NLL 1.1519 vs 1.1494); 0.140 on the old < 2048-token live hot-set path (no longer the default since the 256-token minimum) |
 | needle (depth 0.5) | pass 128K / 512K / 768K, miss at 1M (coherent "not found" answer) |
@@ -143,8 +155,10 @@ teacher-forced decode quality gate for the megakernel (dNLL +0.0017 +- 0.0044 vs
   each routed expert, so a level change is a table-row swap (graph-safe mailbox).
 - **Per-route all-reduce.** Ergo RMS-normalizes each expert's output before the weighted sum, so under TP the 8 route
   rows (plus the shared expert) are reduced before the norm.
-- **Floating hot set.** Every 16 decode tokens per stream, the predictor picks the hot experts per layer. Promotions
-  read the raw residual from NVMe (or page cache) and repack it on the GPU off the critical path.
+- **Floating hot set.** Every predictor block (~16 verify steps), the jT predictor scores every expert of every layer
+  from the request's routing history (counts and sum of p^2 per block) and up to 12 experts per layer are swapped in.
+  Promotions read the raw residual from the RAM tier or NVMe and repack it on the GPU off the critical path. A promoted
+  expert stays until it has been routed at least once (or 4 refreshes pass).
 - **Layer-major prefill.** A prefill window runs each MoE layer with all non-hot experts at 4 bits from a ring: layer
   L+1's residuals stream in while layer L computes.
 
