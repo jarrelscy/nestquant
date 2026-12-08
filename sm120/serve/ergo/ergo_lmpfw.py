@@ -46,6 +46,10 @@ RING = int(os.environ.get("ERGO_LMPFW_RING", "256"))              # ring records
 BORROW_MAX = float(os.environ.get("ERGO_LMPFW_BORROW_MAX", "0.5"))  # most of slot-pool chunk 0 one borrow may take
 MARGIN = int(os.environ.get("ERGO_LMPFW_MARGIN", "8"))
 PAUSE_S = float(os.environ.get("ERGO_LMPFW_PAUSE_S", "30"))
+# Bounded borrow drain (2026-12-08 04:18Z incident): if the decode streamer is not idle after ERGO_LMPFW_DRAIN_MAX_S (default 20,
+# 0 = unbounded = old behaviour), the borrow fails on every rank (collective vote) and the chunk runs the plain prefill path,
+# instead of rank 0 waiting forever while the other ranks block in the borrow all-reduce until the engine times out.
+DRAIN_MAX_S = float(os.environ.get("ERGO_LMPFW_DRAIN_MAX_S", "20"))
 WIN_MAX = int(os.environ.get("ERGO_LMPFW_WINDOW", "65536"))
 OFF = "/dev/shm/ergo_lmpfw_off"
 PROF = "/dev/shm/ergo_lmpfw_prof"
@@ -320,6 +324,10 @@ class LMW:
         rt = s.rt; X = rt.X; t = time.time()
         tw = t
         while not X.idle():                             # RT.held stops the streamer after its current batch
+            if DRAIN_MAX_S > 0 and time.time() - t > DRAIN_MAX_S:
+                log.error("Ergo LMPFW rank %d: streamer not idle after %.0f s: borrow abandoned (plain prefill for this "
+                          "chunk)", rt.rank, time.time() - t)
+                return False
             if time.time() - tw > PAUSE_S:
                 tw = time.time(); log.warning("Ergo LMPFW rank %d: streamer still busy after %.0f s (borrow waits)",
                                               rt.rank, tw - t)

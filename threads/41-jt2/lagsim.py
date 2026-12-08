@@ -49,14 +49,14 @@ def run_chain(R, S, sal, mode, rng):
     for b in range(1, nb):
         t0 = b * dt                                 # plan for block b known at t0 (end of block b-1)
         diff_up = R[b] & ~R[b - 1]; diff_dn = R[b - 1] & ~R[b]
-        if mode in ("fifo", "fifoskip"):
+        if mode in ("fifo", "fifoskip", "fifoskipup"):
             ups = list(zip(*np.nonzero(diff_up))); dns = list(zip(*np.nonzero(diff_dn)))
             queue.append((t0, dns, ups))
         cur_plan = R[b]
         t1 = t0 + dt                                # block b is served during [t0, t1)
         # advance the streamer until t1, recording landings
         events = []                                 # (time, l, e, +1 promote / -1 demote)
-        if mode in ("fifo", "fifoskip"):
+        if mode in ("fifo", "fifoskip", "fifoskipup"):
             while queue and max(t_free, queue[0][0]) < t1:
                 ta, dns, ups = queue.pop(0); t = max(t_free, ta)
                 for l, e in dns:
@@ -65,7 +65,7 @@ def run_chain(R, S, sal, mode, rng):
                     if res[l, e]:
                         t += a.down; res[l, e] = False; demoted_at[l, e] = t; events.append((t, l, e, -1))
                 for l, e in ups:
-                    if res[l, e] or (mode == "fifoskip" and not cur_plan[l, e]):
+                    if res[l, e] or (mode in ("fifoskip", "fifoskipup") and not cur_plan[l, e]):
                         continue                    # superseded: not planned any more
                     t = max(t, demoted_at[l, e] + a.step_ms)
                     t += a.hit if rng.random() < a.p else a.miss
