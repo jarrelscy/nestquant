@@ -19,7 +19,23 @@ curl -s localhost:8001/v1/chat/completions -H "Authorization: Bearer $VLLM_API_K
 ```
 
 The server speaks the OpenAI API and Anthropic `/v1/messages` on port 8001 (model names `ergo-nq` and `local`), with
-the full 1,048,576-token context (KV pool 1,057,853 tokens) and DSpark speculative decoding.
+the full 1,048,576-token context (KV pool 1,057,853 tokens) and DSpark speculative decoding. API key: `VLLM_API_KEY`
+(Bearer or `x-api-key`).
+
+**Claude Code (or other Anthropic clients).** Point `ANTHROPIC_BASE_URL` at the server, `ANTHROPIC_API_KEY` /
+`ANTHROPIC_AUTH_TOKEN` at the key, model `local`, and set (Claude Code 2.1.322-2.1.337, tested):
+
+```bash
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=900000      # window for the unrecognized model name; local hard stop = this - 23000
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=433000     # auto-compacts at min(this, MAX_CONTEXT) - 33000 = 400K
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS=1800000      # long tool-call arguments are sent whole at the end of the call
+export API_TIMEOUT_MS=3600000
+```
+
+The window and the compaction point need a gap: with both at 700K a failed compaction leaves 10K before the client
+stops with "Prompt is too long". The server sends an SSE `ping` every 15 s while a response is silent
+(`VLLM_ANTHROPIC_PING_INTERVAL`), because the Ergo tool parser releases tool-call arguments only when the call
+closes; text after a tool call streams at once.
 
 ## Tune for your SSDs
 

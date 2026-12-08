@@ -11,13 +11,13 @@ p = argparse.ArgumentParser()
 p.add_argument('out')
 p.add_argument('--job-name', required=True)
 p.add_argument('--jobs-dir', default='/home/jarrelscy/homeassistant/benchmarks')
-p.add_argument('--base-url', default='http://172.17.0.1:8011')
+p.add_argument('--base-url', default='http://172.17.0.1:8001')
 p.add_argument('--timeout', type=float, default=28800.0)
 p.add_argument('--task', action='append', default=[])
 p.add_argument('--exclude-file', default='/data/Jarrel/ergo-nq/tb4cc/excluded.txt')
 p.add_argument('--version', default='2.1.322')
-p.add_argument('--compact-window', default='700000')
-p.add_argument('--max-context', default='700000', help='CLAUDE_CODE_MAX_CONTEXT_TOKENS (server max-model-len 1048576)')
+p.add_argument('--compact-window', default='433000')
+p.add_argument('--max-context', default='900000', help='CLAUDE_CODE_MAX_CONTEXT_TOKENS (server max-model-len 1048576)')
 p.add_argument('--model', default='local')
 p.add_argument('--extra-env', action='append', default=[], help='KEY=VALUE (non-secret) added to agent env')
 a = p.parse_args()
@@ -27,7 +27,8 @@ env = {
     'ANTHROPIC_API_KEY': '${VLLM_API_KEY}',
     'ANTHROPIC_AUTH_TOKEN': '${VLLM_API_KEY}',
     'API_TIMEOUT_MS': '3600000',
-    'CLAUDE_CODE_AUTO_COMPACT_WINDOW': a.compact_window,
+    'CLAUDE_CODE_AUTO_COMPACT_WINDOW': a.compact_window,  # 2.1.322 compacts at min(ACW, MAX_CONTEXT) - 33000
+    'CLAUDE_STREAM_IDLE_TIMEOUT_MS': '1800000',  # withheld tool-call args; the server also pings every 15 s
     'DISABLE_TELEMETRY': '1',
     'DISABLE_AUTOUPDATER': '1',
     'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1',
