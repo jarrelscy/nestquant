@@ -73,6 +73,7 @@ def mk_files(d):
                                    inv=None, slot={})
         ly.read_raw = types.MethodType(EN.Layer.read_raw, ly)
         ly.rows = lambda level, ptr=None, e=None: torch.zeros(1, EN.TBL_W, dtype=torch.int64)
+        ly.rows2 = torch.zeros(EN.NE, EN.TBL_W, dtype=torch.int64)
         ly.MB = types.SimpleNamespace(done=lambda e: True, post=lambda *a: None, pins=[])
         lay[L] = ly
     return lay
@@ -302,9 +303,9 @@ def main():
                 reset(rt); X = run_streamer(rt, ups, {"ERGO_DEC_RAMTIER": "1", "ERGO_DEC_DIO": "1", "ERGO_DEC_SETS": "2"})
                 got = {(L, e) for L, ly in rt.lay.items() for e in ly.slot}
                 assert got == set(keep) and all(torch.equal(slots_of(rt)[k], base[k]) for k in keep), (pipe, got)
-                X.run([], keep[:2])                 # demotions of experts that are still planned: skipped
-                assert {(L, e) for L, ly in rt.lay.items() for e in ly.slot} == set(keep)
-            print(f"9 [{nn}] ERGO_SWAP_SKIP (run and run_pipe): superseded promotions + re-planned demotions skipped  OK")
+                X.run([], keep[:2])                 # demotions always run (2026-12-08: a skipped demotion leaked a slot)
+                assert {(L, e) for L, ly in rt.lay.items() for e in ly.slot} == set(keep[2:])
+            print(f"9 [{nn}] ERGO_SWAP_SKIP (run and run_pipe): superseded promotions skipped, demotions always run  OK")
         finally:
             EN._DEC_PIPE = False; EN._SWAP_SYNC = False; EN._SWAP_SKIP = False; lm.read_rows_multi = orig
             for a_ in ("hot", "score"):

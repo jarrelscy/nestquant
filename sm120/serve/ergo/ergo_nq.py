@@ -480,10 +480,22 @@ _SWAP_PROF = os.environ.get("ERGO_SWAP_PROF", "0") == "1"
 #   across layers instead of one batch per layer) on a reader thread while the current group's H2D / repack / mailbox
 #   posts are issued, so reads overlap the host work and each other's latency.
 _SWAP_SYNC = os.environ.get("ERGO_SWAP_SYNC", "0") == "1"
-# ERGO_SWAP_SKIP=1: keep FIFO order, but skip a queued promotion whose expert is no longer planned when its turn comes, and a
-#   queued demotion whose expert is planned again (lagsim: SYNC's score order starves stable low-score experts; skip-only is
-#   +0.04 / +0.16 delivered at HM 2 / 1).
+# ERGO_SWAP_SKIP=1: keep FIFO order, but skip a queued PROMOTION whose expert is no longer planned when its turn comes.
+#   Demotions always run: skipping a re-planned demotion while the same item's promotion ran consumed a slot that only a
+#   LATER queue item would free -> spare slots exhausted -> streamer spun forever (2026-12-08 04:18Z incident).
 _SWAP_SKIP = os.environ.get("ERGO_SWAP_SKIP", "0") == "1"
+# ERGO_STREAM_FAILSAFE (default 1; 0 = the old unbounded waits): the streamer's waits (free slot, mailbox applied) are bounded.
+#   A batch is ABANDONED (remaining promotions dropped, residency resynced to the plan Runtime.hot afterwards) when a slot
+#   borrow is pending for ERGO_STREAM_HELD_ABORT_S (0.5), when the pool has no free slot and nothing pending that could free
+#   one, or when any single wait exceeds ERGO_STREAM_WAIT_S (30). 2026-12-08 04:18Z incident: a streamer spinning forever in
+#   `while not P.free` blocked an LMPFW borrow -> all-reduce hang on the other ranks -> EngineDead.
+_STREAM_FAILSAFE = os.environ.get("ERGO_STREAM_FAILSAFE", "1") == "1"
+_STREAM_HELD_ABORT = float(os.environ.get("ERGO_STREAM_HELD_ABORT_S", "0.5"))
+_STREAM_WAIT = float(os.environ.get("ERGO_STREAM_WAIT_S", "30"))
+
+
+class _Abandon(Exception):
+    """Streamer: give up the current batch (ERGO_STREAM_FAILSAFE)"""
 _DEC_PIPE = os.environ.get("ERGO_DEC_PIPE", "0") == "1"
 _SWAP_PROF_WIN = int(os.environ.get("ERGO_SWAP_PROF_WIN", "256"))
 _SPEC_RS = _SPEC and os.environ.get("ERGO_SPEC_RS", "1") == "1"
@@ -641,19 +653,57 @@ class Streamer:
             ups, downs, pace = s.q.get(); s.busy = True
             while _WARM[0]:
                 time.sleep(0.05)
-            if _SWAP_SYNC:                          # drop superseded items: sync to the latest plan instead
-                while True:
+            if _SWAP_SYNC or (getattr(s, "resync", False) and not getattr(s.rt, "held", False)):
+                while True:                         # drop superseded items: sync to the latest plan instead
                     try:
                         _, _, p_ = s.q.get_nowait(); pace = pace and p_
                     except queue.Empty:
                         break
-                ups, downs = s.sync_lists()
+                ups, downs = s.sync_lists(); s.resync = False
             t = time.time()
             try:
                 s.run(ups, downs, pace)
+                if getattr(s, "resync", False) and not getattr(s.rt, "held", False):   # abandoned outside a borrow
+                    ups, downs = s.sync_lists(); s.resync = False
+                    s.run(ups, downs, False)
             except Exception:
                 log.exception("ergo streamer failed")
             s.stats["t"] += time.time() - t; s.busy = False
+
+    def _wait(s, cond, what):
+        """wait until cond(); ERGO_STREAM_FAILSAFE: raise _Abandon on a pending borrow / timeout (else the old spin)"""
+        t0 = time.time()
+        while not cond():
+            if _STREAM_FAILSAFE:
+                w = time.time() - t0
+                if (getattr(s.rt, "held", False) and w > _STREAM_HELD_ABORT) or w > _STREAM_WAIT:
+                    raise _Abandon(what)
+            time.sleep(0.0005)
+
+    def _free_slot(s):
+        """pop a free level-4 slot, reaping applied demotions; ERGO_STREAM_FAILSAFE: abandon at once if the pool is empty
+        and nothing pending could free a slot (a spin would never end: the balancing demotions are in later items)"""
+        P = s.rt.pool
+
+        def have():
+            if not P.free:
+                s._reap()
+                if not P.free and _STREAM_FAILSAFE and not s.pend:
+                    raise _Abandon("pool exhausted, nothing pending")
+            return bool(P.free)
+        if _STREAM_FAILSAFE:
+            s._wait(have, "free slot")
+        else:
+            while not P.free:
+                s._reap()
+                if not P.free:
+                    time.sleep(0.001)
+        return P.free.pop()
+
+    def _abandoned(s, why):
+        s.stats["abandoned"] = s.stats.get("abandoned", 0) + 1; s.resync = True
+        log.warning("ergo streamer rank %s: batch abandoned (%s), residency resyncs to the plan%s", getattr(s.rt, "rank", "?"),
+                    why, " after the slot borrow" if getattr(s.rt, "held", False) else "")
 
     def sync_lists(s):
         """ERGO_SWAP_SYNC: (ups, downs) taking the residency (Layer.slot) to the latest plan rt.hot; ups by descending score"""
@@ -679,16 +729,20 @@ class Streamer:
         credit yet, so a paced boot load would wait forever)"""
         if _DEC_PIPE and s.dio is not None and len(s.hb) // s.nb >= 2:
             return s.run_pipe(ups, downs, pace)
+        try:
+            return s._run_plain(ups, downs, pace)
+        except _Abandon as x:
+            s.st.synchronize(); s._reap(); s._abandoned(str(x))
+            for ly in s.rt.lay.values():
+                ly.MB.pins.clear()
+
+    def _run_plain(s, ups, downs, pace=True):
         rt = s.rt; P = rt.pool
         for L, e in downs:
             ly = rt.lay[L]; i = ly.slot.get(e)
             if i is None:
                 continue
-            if _SWAP_SKIP and rt.hot[L - L0, e]:    # planned again since the refresh that demoted it
-                s.stats["skipped"] = s.stats.get("skipped", 0) + 1
-                continue
-            while not ly.MB.done(e):
-                time.sleep(0.0005)
+            s._wait(lambda: ly.MB.done(e), "mailbox (demotion)")
             if _SWAP_LEAN:
                 ly.MB.post_lean(e, ly.rows2[e], s.st)
             else:
@@ -711,16 +765,14 @@ class Streamer:
             s.stats["read_t"] += time.time() - t
             for j, (L, e) in enumerate(grp):
                 k = o + j
-                if _SWAP_SKIP and not rt.hot[L - L0, e]:   # superseded while queued
-                    s.stats["skipped"] = s.stats.get("skipped", 0) + 1
+                if _SWAP_SKIP and not rt.hot[L - L0, e]:   # superseded while queued (promotions only: a skipped
+                    s.stats["skipped"] = s.stats.get("skipped", 0) + 1   # demotion would leave a slot unfreed)
                     continue
-                while not P.free:
-                    s._reap()
-                    if not P.free:
-                        time.sleep(0.001)
-                i = P.free.pop(); ly = rt.lay[L]
-                while not ly.MB.done(e):
-                    time.sleep(0.0005)
+                i = s._free_slot(); ly = rt.lay[L]
+                try:
+                    s._wait(lambda: ly.MB.done(e), "mailbox (promotion)")
+                except _Abandon:
+                    P.free.append(i); raise
                 if _SWAP_PACE and pace:             # ERGO_SWAP_PACE: wait for a per-step promotion credit
                     tw = time.time()                # no engine steps (idle server): proceed after ERGO_SWAP_PACE_WAIT_MS
                     while s.credit < 1 and not getattr(rt, "held", False) and time.time() - tw < _SWAP_PACE_WAIT:
@@ -764,13 +816,11 @@ class Streamer:
     def _promote(s, L, e, k, src_j, pace):
         """one promotion from staging buffer k (src_j = [(pinned view, offset)] or None = hb[k] whole)"""
         rt = s.rt; P = rt.pool
-        while not P.free:
-            s._reap()
-            if not P.free:
-                time.sleep(0.001)
-        i = P.free.pop(); ly = rt.lay[L]
-        while not ly.MB.done(e):
-            time.sleep(0.0005)
+        i = s._free_slot(); ly = rt.lay[L]
+        try:
+            s._wait(lambda: ly.MB.done(e), "mailbox (promotion)")
+        except _Abandon:
+            P.free.append(i); raise
         if _SWAP_PACE and pace:
             tw = time.time()
             while s.credit < 1 and not getattr(rt, "held", False) and time.time() - tw < _SWAP_PACE_WAIT:
@@ -803,16 +853,20 @@ class Streamer:
 
     def run_pipe(s, ups, downs, pace=True):
         """ERGO_DEC_PIPE: = run() with the next group's stage() (merged O_DIRECT batch) on a reader thread"""
+        try:
+            return s._run_pipe(ups, downs, pace)
+        except _Abandon as x:
+            s.st.synchronize(); s._reap(); s._abandoned(str(x))
+            for ly in s.rt.lay.values():
+                ly.MB.pins.clear()
+
+    def _run_pipe(s, ups, downs, pace=True):
         rt = s.rt
         for L, e in downs:
             ly = rt.lay[L]; i = ly.slot.get(e)
             if i is None:
                 continue
-            if _SWAP_SKIP and rt.hot[L - L0, e]:
-                s.stats["skipped"] = s.stats.get("skipped", 0) + 1
-                continue
-            while not ly.MB.done(e):
-                time.sleep(0.0005)
+            s._wait(lambda: ly.MB.done(e), "mailbox (demotion)")
             if _SWAP_LEAN:
                 ly.MB.post_lean(e, ly.rows2[e], s.st)
             else:
