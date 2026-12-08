@@ -99,11 +99,11 @@ Measured on 4x RTX PRO 6000 Blackwell Max-Q (96 GB), 250 W power cap, PCIe (no N
 | decode, prose | 68-76 tok/s (accepted length 1.9-2.3) |
 | decode KL, forced (GLM-5.3-Flash method) | **0.056** (old count predictor 0.059); full vocabulary, every position through real decode, one request, 8 held-out windows x 2,048 tokens; GLM-5.3-Flash measured 0.090 the same way |
 | decode at ~1M context | 77 tok/s |
-| 4-bit share of activated experts, decode | ~64% of routes and ~75% of routing salience live (jT predictor), ~53 4-bit slots per layer at 1M context |
+| 4-bit share of activated experts, decode | ~65% of routes and ~75% of routing salience live (jT predictor with the JT2 refresh every 4 tokens), planned vs resident gap ~0.5 point; ~55 4-bit slots per layer at 1M context |
 | 4-bit share of activated experts, prefill | 100% (every prefill chunk of >= 256 new tokens) |
 | KL(native ‖ this), teacher-forced, held-out text | **0.071** ± 0.001 at full 4-bit prefill (NLL 1.1519 vs native 1.1494) |
 | needle in a haystack (depth 0.5) | pass at 128K, 512K and 768K; miss at 1M |
-| terminal-bench 4 | in progress |
+| terminal-bench 4 (preliminary) | **9 / 13 pass (69%)** so far; run in progress (63 tasks); see below |
 
 "Native" is Amazon's MXFP4 release. KL is measured on 130,919 held-out positions (153 segments of public chat, code,
 reasoning, agent and tool-calling text not used for calibration; top-64 log-probs + tail estimate). For reference, the
@@ -113,6 +113,15 @@ path in earlier configs; the default now runs every prefill chunk of >= 256 toke
 The forced decode KL feeds a fixed held-out text one token at a time through the real decode path (hot-set refreshes,
 swaps and DSpark drafts as in serving; drafts count only when they match the text) and compares the full next-token
 distribution with Amazon's release in BF16.
+
+Terminal-bench 4 (preliminary, 2026-12-08): Claude Code 2.1.322 as the agent through the Anthropic `/v1/messages`
+endpoint, one task at a time, 8 h per task, context auto-compaction at 700K tokens, the 3 GPU tasks excluded (63 tasks).
+13 tasks are done: 9 pass, 4 fail, 0 timeouts. Passes: layout-config-recreation2, mp-checkpoint-consolidation,
+photonic-waveguide-routing, ks-solver-cpp, react-lead-form, satb-audio-transcription, fin-saccr-rwa,
+embedding-drift-monitor, pretrain-shard-corruption. Fails: biped-contact-dynamics, lake-temp-glm, formal-crypto, and
+takens-embedding-lean (a full Lean formalisation of Takens' theorem; stopped by hand and counted as a fail). The
+decode stack was updated during the run (count predictor → jT → JT2), so the early tasks ran on older settings. The
+pass rate will move as the run continues; the final numbers and per-task results will replace this note.
 
 Hardware notes: the server pins a 16 GB per-GPU RAM tier (`RING_RAM_GB`) and leaves ~130 GB of a 251 GB host free.
 NVMe bandwidth sets the prefill speed: the 4-bit residuals are read from SSD on every prefill sweep and hot-set swap.
@@ -146,7 +155,7 @@ It runs the official `vllm/vllm-openai:amazon-fmr-ergo` image (Ergo chat templat
 thinking) with a bind-mounted overlay that swaps in the NestQuant expert kernels, and DSpark speculative decoding with
 the FP8 draft in `draft/`. An optional speed-proportional stripe copy of the residuals (`stripe_nvme.py`, ~360 GB)
 speeds up short prefills; see "Tune for your SSDs" above. Knobs (env): `NHOT` (4-bit slots per layer), `MAXLEN`, `MNBT` (prefill chunk),
-`LMPFW_MIN` (smallest chunk that runs at 4 bits), `SPEC_K` (draft tokens; empty = no draft), `RING_RAM_GB`, `SEQS`
+`LMPFW_MIN` (smallest chunk that runs at 4 bits), `SPEC_K` (draft tokens; empty = no draft), `RING_RAM_GB`, `JT2` / `HM` (hot-set refresh; default on, hysteresis 2), `STREAM_FAST` (decode-ranked RAM tier + pipelined SSD reads; default on), `SEQS`
 (default 1), `SWAP_CAP`, `NET` (predictor checkpoint), `PORT`; see
 `serve_ergo.sh` and the [README](https://github.com/jarrelscy/nestquant/tree/ergo/sm120/serve/ergo) (final config, open
 items).
@@ -158,6 +167,7 @@ items).
 | `layers/L{1..63}/tp{0..3}.safetensors` | NestQuant 1.5/4 routed experts, 4 tensor-parallel shards per layer (`manifest.json`: format, per-projection meta, checksums) |
 | `model/` | Amazon's non-expert weights (as released), config without the MXFP4 quantization block, tokenizer, chat template |
 | `serving/prior.json`, `serving/prior_decode.json` | routing priors for the initial hot set (prefill / decode) |
+| `serving/tier_decode_jt2.json` | decode RAM-tier fill order: experts ranked by how often the JT2 refresh promotes them (default tier fill) |
 | `serving/predictor/jt_sal.pt` | hot-set predictor (jT: a small transformer over each request's per-block routing counts and routing-weight salience; predicts each expert's salience over the next 64 tokens; 5 MB), `delta_full.json` = per-expert 4-bit benefit weights it uses |
 | `serving/predictor/net_cnt.pt` | fallback predictor (small net over recent routing counts), `eval_slots.json` = its offline evaluation |
 | `draft/` | [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) speculative-decoding draft converted to block FP8 (`dspark_fp8.py`); same license, `draft/LICENSE.md` |

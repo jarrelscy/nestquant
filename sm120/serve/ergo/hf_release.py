@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = "jarrelscy/Ergo-NestQuant-1.5-4bit"
 DRAFT = "/pool/jarrelscy/models/Ergo-dspark-fp8"
 FORBID = ("decode", "trace", "prompt", "ergo-nq-cap", "tfcap", "/pv", "ergo-nq-work")
-ALLOW = ("serving/prior_decode.json", "serving/predictor/")   # aggregate artifacts whose names contain "decode"
+ALLOW = ("serving/prior_decode.json", "serving/tier_decode_jt2.json", "serving/predictor/")   # aggregate artifacts whose names contain "decode"
 
 
 def plan():
@@ -48,6 +48,7 @@ def plan():
     f["model/tokenizer.model"] = f"{ORIG}/tokenizer.model"
     f["serving/prior.json"] = f"{ART}/serving/prior.json"
     f["serving/prior_decode.json"] = f"{ART}/serving/prior_decode.json"
+    f["serving/tier_decode_jt2.json"] = f"{ART}/serving/tier_decode_jt2.json"
     for n in ("net_cnt.pt", "eval_slots.json", "jt_sal.pt", "delta_full.json"):   # count net (fallback) + eval; jT salience
         # predictor (threads/40-ergo/jt_ergo.py, default ERGO_NET) + its per-expert c_e table (ERGO_SALP_CE); weights only
         f[f"serving/predictor/{n}"] = f"{ART}/serving/predictor/{n}"

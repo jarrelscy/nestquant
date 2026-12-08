@@ -93,12 +93,22 @@ Requirements:
   decode megakernel (`ERGO_MK=1`, fused router, fp32 wire, SHOVL); `NQ_DET` deterministic split-K; block length 4x.
 - **Hot set (DEC_PROD, 2026-12-07)**: jT salience predictor (`serving/predictor/jt_sal.pt`, 5 MB; `ERGO_NET`) fed with
   per-block routing counts and sum of p^2 (`ERGO_SALP=1`, `ERGO_SALP_CE=serving/predictor/delta_full.json`). If the
-  checkpoint is missing it falls back to the count net `serving/predictor/net_cnt.pt` with a warning. Swap cap 12 per
-  layer per refresh. A promoted expert is not demoted before its first hit (`ERGO_PROTECT=4` refreshes of grace).
-  Promotions come from the pinned RAM tier when present (`ERGO_DEC_RAMTIER=1`), misses use O_DIRECT stripe reads
-  (`ERGO_DEC_DIO=1`) and 2 staging sets (`ERGO_DEC_SETS=2`). The tier keeps the prior fill rule and is filled at boot
-  before any lazy fill (`ERGO_TIER_LAZY_HOLD=1`). Each flag is an env var of the same name without `ERGO_`
-  (`NET=`, `PROTECT=`, `SWAP_CAP=`, ...).
+  checkpoint is missing it falls back to the count net `serving/predictor/net_cnt.pt` with a warning.
+- **JT2 refresh (default since 2026-12-08, `JT2=0` = old block refresh)**: the hot set is re-planned every 4 committed
+  tokens (`JT2_TOK`) with jT re-run on 16-token history blocks ending at that point, hysteresis 2 (`HM`), a token-bucket
+  swap budget of 0.25 swaps/layer/token (`JT2_RATE`) and swap cap 12 per layer per refresh. A promoted expert is not
+  demoted before its first hit (`PROTECT=16` refreshes of grace under JT2). Main gain: the first ~64 tokens of each
+  response (+13 points offline); live salience coverage ~75% at ~0.06 swaps/layer/token. Hysteresis 1 swaps ~40% more
+  but delivers less (promotions queue behind SSD reads).
+- **Streamer (default since 2026-12-08, `STREAM_FAST=0` = old)**: promotions come from the pinned RAM tier
+  (`ERGO_DEC_RAMTIER=1`, 16 GB/rank) filled by JT2's decode promotion ranking (`serving/tier_decode_jt2.json`; live hit
+  rate ~28% vs ~23% with the prior fill); misses use O_DIRECT stripe reads (`ERGO_DEC_DIO=1`) with 2 staging sets, and the
+  next group's misses are read in one merged batch on a reader thread (`ERGO_DEC_PIPE=1`). Live gap between planned and
+  resident salience ~0.5 point. Streamer waits are bounded (`ERGO_STREAM_FAILSAFE=1`) and an LMPFW slot borrow gives up
+  after 20 s (`ERGO_LMPFW_DRAIN_MAX_S`) so a stuck streamer cannot kill the engine (2026-12-08 04:18Z incident:
+  `ERGO_SWAP_SKIP` leaked slots; it now skips promotions only and stays off). The tier is filled at boot before any lazy
+  fill (`ERGO_TIER_LAZY_HOLD=1`). Each flag is an env var of the same name without `ERGO_` (`NET=`, `PROTECT=`,
+  `SWAP_CAP=`, ...).
 - `SEQS 1` (max-num-seqs). See requirements.
 - `--enable-prompt-tokens-details` (`PROMPT_DETAILS=1`): Anthropic `cache_read_input_tokens` is filled from the vLLM
   prefix cache.
@@ -155,10 +165,10 @@ teacher-forced decode quality gate for the megakernel (dNLL +0.0017 +- 0.0044 vs
   each routed expert, so a level change is a table-row swap (graph-safe mailbox).
 - **Per-route all-reduce.** Ergo RMS-normalizes each expert's output before the weighted sum, so under TP the 8 route
   rows (plus the shared expert) are reduced before the norm.
-- **Floating hot set.** Every predictor block (~16 verify steps), the jT predictor scores every expert of every layer
-  from the request's routing history (counts and sum of p^2 per block) and up to 12 experts per layer are swapped in.
+- **Floating hot set.** Every 4 committed tokens (JT2), the jT predictor scores every expert of every layer from the
+  request's routing history (counts and sum of p^2 per 16-token block) and up to 12 experts per layer are swapped in.
   Promotions read the raw residual from the RAM tier or NVMe and repack it on the GPU off the critical path. A promoted
-  expert stays until it has been routed at least once (or 4 refreshes pass).
+  expert stays until it has been routed at least once (or 16 refreshes pass).
 - **Layer-major prefill.** A prefill window runs each MoE layer with all non-hot experts at 4 bits from a ring: layer
   L+1's residuals stream in while layer L computes.
 
