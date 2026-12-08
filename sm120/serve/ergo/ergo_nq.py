@@ -492,6 +492,11 @@ _SWAP_SKIP = os.environ.get("ERGO_SWAP_SKIP", "0") == "1"
 _STREAM_FAILSAFE = os.environ.get("ERGO_STREAM_FAILSAFE", "1") == "1"
 _STREAM_HELD_ABORT = float(os.environ.get("ERGO_STREAM_HELD_ABORT_S", "0.5"))
 _STREAM_WAIT = float(os.environ.get("ERGO_STREAM_WAIT_S", "30"))
+# ...and the timeout only counts while the engine runs forward steps (ERGO_STREAM_WAIT_STEPS, default 4, engine steps during
+# the wait): mailboxes (demotion -> free slot, previous op on an expert) are applied only by a forward, so on an IDLE server a
+# wait for them is legitimate, not a hang (2026-12-08 08:38-08:40Z: 16 false abandons after a 1782-slot borrow return, refill
+# 1892 ups needed ~110 slots from demotions that only the next request's forward could apply).
+_STREAM_WAIT_STEPS = int(os.environ.get("ERGO_STREAM_WAIT_STEPS", "4"))
 
 
 class _Abandon(Exception):
@@ -672,12 +677,14 @@ class Streamer:
 
     def _wait(s, cond, what):
         """wait until cond(); ERGO_STREAM_FAILSAFE: raise _Abandon on a pending borrow / timeout (else the old spin)"""
-        t0 = time.time()
+        t0 = time.time(); n0 = getattr(s.rt, "nsteps", 0)
         while not cond():
             if _STREAM_FAILSAFE:
                 w = time.time() - t0
-                if (getattr(s.rt, "held", False) and w > _STREAM_HELD_ABORT) or w > _STREAM_WAIT:
-                    raise _Abandon(what)
+                if getattr(s.rt, "held", False) and w > _STREAM_HELD_ABORT:
+                    raise _Abandon(what + ", slot borrow pending")
+                if w > _STREAM_WAIT and getattr(s.rt, "nsteps", 0) - n0 >= _STREAM_WAIT_STEPS:
+                    raise _Abandon(what + f", {_STREAM_WAIT:.0f} s and >= {_STREAM_WAIT_STEPS} engine steps without progress")
             time.sleep(0.0005)
 
     def _free_slot(s):
@@ -1086,6 +1093,7 @@ class Runtime:
 
     # ---- predictor (host side, after every engine step; identical on every rank: same routing everywhere) ----
     def on_step(s, ntok, nreq, prefill):
+        s.nsteps = getattr(s, "nsteps", 0) + 1     # engine steps (streamer failsafe: a wait only times out while stepping)
         if s.X is None:
             return
         if _SWAP_PACE:

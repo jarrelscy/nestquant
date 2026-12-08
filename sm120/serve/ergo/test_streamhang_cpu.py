@@ -82,6 +82,48 @@ for pipe in (False, True):
     print(f"E pipe={pipe}: after the hold, the loop resynced residency to the plan: {e_} ({len(resid)} residents)")
     ok &= e_
 
+# F. 2026-12-08 08:38Z false abandons: idle server (no engine steps), pool empty, demotions pending but unapplied (no forward)
+#    -> the streamer must WAIT (no abandon), and finish once a forward applies the mailboxes; G. same wait while the engine
+#    IS stepping and nothing progresses -> abandon after ERGO_STREAM_WAIT_S
+for pipe in (False, True):
+    rt, X = setup(0, pipe)
+    applied = [False]
+    rt.lay[1].MB = types.SimpleNamespace(done=lambda e: applied[0], post=lambda *a: None, pins=[])
+    rt.lay[1].MB_done0 = True
+    rt.hot[1 - EN.L0, 0] = False; rt.hot[2 - EN.L0, 5] = True; rt.nsteps = 0
+    # demotion of (1,0) must wait for its own mailbox first: make the layer-1 mailbox 'applied' for the demotion post, then
+    # the freed slot stays pending (unreaped) until the next 'forward'
+    pend_done = [False]
+    X._reap_orig = X._reap
+
+    def reap(X=X):
+        if pend_done[0]:
+            X._reap_orig()
+    X._reap = reap
+    applied[0] = True                                  # demotion can be posted; its slot is then pending (not reaped)
+    th = threading.Thread(target=lambda: X.run([(2, 5)], [(1, 0)]), daemon=True); th.start()
+    time.sleep(3.0)                                    # > ERGO_STREAM_WAIT_S (2 s), but no engine steps
+    f1 = th.is_alive() and X.stats.get("abandoned", 0) == 0
+    pend_done[0] = True; rt.nsteps += 1                # a forward: mailboxes applied -> slot reaped -> promotion proceeds
+    th.join(3.0); f2 = not th.is_alive() and 5 in rt.lay[2].slot and X.stats.get("abandoned", 0) == 0
+    print(f"F pipe={pipe}: idle server, slot pending on an unapplied demotion: waits past the bound without abandoning {f1}, "
+          f"completes after a forward {f2}")
+    ok &= f1 and f2
+    # G: engine stepping, nothing ever frees a slot (pending never reaped) -> abandon after the bound
+    rt, X = setup(0, pipe); rt.nsteps = 0
+    rt.hot[1 - EN.L0, 0] = False; rt.hot[2 - EN.L0, 5] = True
+    X._reap = lambda: None
+    stop = [False]
+
+    def tick():
+        while not stop[0]:
+            rt.nsteps += 1; time.sleep(0.05)
+    tk = threading.Thread(target=tick, daemon=True); tk.start()
+    done, dt = timed(lambda: X.run([(2, 5)], [(1, 0)]), 8.0); stop[0] = True
+    g = done and 1.9 < dt < 5 and X.stats.get("abandoned", 0) == 1
+    print(f"G pipe={pipe}: engine stepping, no progress: abandoned after {dt:.1f}s -> {g}")
+    ok &= g
+
 # C. drain bound: a streamer that never goes idle -> _drain_streamer returns False after ERGO_LMPFW_DRAIN_MAX_S
 import ergo_lmpfw as LW
 rt = types.SimpleNamespace(rank=0, dev=torch.device("cpu"), lay={}, held=True,
