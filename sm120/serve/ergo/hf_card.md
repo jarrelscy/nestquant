@@ -34,7 +34,23 @@ curl -s localhost:8001/v1/chat/completions -H "Authorization: Bearer $VLLM_API_K
 ```
 
 The server speaks the OpenAI API and Anthropic `/v1/messages` on port 8001 (model names `ergo-nq` and `local`), with
-the full 1,048,576-token context (KV pool 1,057,853 tokens) and DSpark speculative decoding.
+the full 1,048,576-token context (KV pool 1,057,853 tokens) and DSpark speculative decoding. API key: `VLLM_API_KEY`
+(Bearer or `x-api-key`).
+
+**Claude Code (or other Anthropic clients).** Point `ANTHROPIC_BASE_URL` at the server, `ANTHROPIC_API_KEY` /
+`ANTHROPIC_AUTH_TOKEN` at the key, model `local`, and set (Claude Code 2.1.322-2.1.337, tested):
+
+```bash
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=900000      # window for the unrecognized model name; local hard stop = this - 23000
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=433000     # auto-compacts at min(this, MAX_CONTEXT) - 33000 = 400K
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS=1800000      # long tool-call arguments are sent whole at the end of the call
+export API_TIMEOUT_MS=3600000
+```
+
+The window and the compaction point need a gap: with both at 700K a failed compaction leaves 10K before the client
+stops with "Prompt is too long". The server sends an SSE `ping` every 15 s while a response is silent
+(`VLLM_ANTHROPIC_PING_INTERVAL`), because the Ergo tool parser releases tool-call arguments only when the call
+closes; text after a tool call streams at once.
 
 ## Tune for your SSDs
 
@@ -103,7 +119,7 @@ Measured on 4x RTX PRO 6000 Blackwell Max-Q (96 GB), 250 W power cap, PCIe (no N
 | 4-bit share of activated experts, prefill | 100% (every prefill chunk of >= 256 new tokens) |
 | KL(native ‖ this), teacher-forced, held-out text | **0.071** ± 0.001 at full 4-bit prefill (NLL 1.1519 vs native 1.1494) |
 | needle in a haystack (depth 0.5) | pass at 128K, 512K and 768K; miss at 1M |
-| terminal-bench 4 (preliminary) | **9 / 13 pass (69%)** so far; run in progress (63 tasks); see below |
+| terminal-bench 4 (preliminary) | **10 / 15 pass (67%)** so far; run in progress (63 tasks); see below |
 
 "Native" is Amazon's MXFP4 release. KL is measured on 130,919 held-out positions (153 segments of public chat, code,
 reasoning, agent and tool-calling text not used for calibration; top-64 log-probs + tail estimate). For reference, the
@@ -115,13 +131,15 @@ swaps and DSpark drafts as in serving; drafts count only when they match the tex
 distribution with Amazon's release in BF16.
 
 Terminal-bench 4 (preliminary, 2026-12-08): Claude Code 2.1.322 as the agent through the Anthropic `/v1/messages`
-endpoint, one task at a time, 8 h per task, context auto-compaction at 700K tokens, the 3 GPU tasks excluded (63 tasks).
-13 tasks are done: 9 pass, 4 fail, 0 timeouts. Passes: layout-config-recreation2, mp-checkpoint-consolidation,
+endpoint, one task at a time, 8 h per task, the 3 GPU tasks excluded (63 tasks), auto-compaction at 400K tokens (900K
+window). 15 tasks are done: 10 pass, 5 fail, 0 timeouts. Passes: layout-config-recreation2, mp-checkpoint-consolidation,
 photonic-waveguide-routing, ks-solver-cpp, react-lead-form, satb-audio-transcription, fin-saccr-rwa,
-embedding-drift-monitor, pretrain-shard-corruption. Fails: biped-contact-dynamics, lake-temp-glm, formal-crypto, and
-takens-embedding-lean (a full Lean formalisation of Takens' theorem; stopped by hand and counted as a fail). The
-decode stack was updated during the run (count predictor → jT → JT2), so the early tasks ran on older settings. The
-pass rate will move as the run continues; the final numbers and per-task results will replace this note.
+embedding-drift-monitor, pretrain-shard-corruption, sound-change-cascade. Fails: biped-contact-dynamics, lake-temp-glm,
+formal-crypto, cad-model, and takens-embedding-lean (a full Lean formalisation of Takens' theorem; stopped by hand and
+counted as a fail). freight-dispatch-shift is being rerun: its earlier tries were lost to serving and client problems
+since fixed (a streamer hang, and Claude Code compaction stalling on withheld tool-call output). The decode stack was
+updated during the run (count predictor, jT, then JT2 with the faster streamer), so early tasks ran on older settings.
+The final numbers and per-task results will replace this note.
 
 Hardware notes: the server pins a 16 GB per-GPU RAM tier (`RING_RAM_GB`) and leaves ~130 GB of a 251 GB host free.
 NVMe bandwidth sets the prefill speed: the 4-bit residuals are read from SSD on every prefill sweep and hot-set swap.

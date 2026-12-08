@@ -5,6 +5,7 @@
 
 """Anthropic Messages API serving handler."""
 
+import asyncio
 import json
 import logging
 import os
@@ -179,6 +180,50 @@ def _is_json(text: str) -> bool:
     except json.JSONDecodeError:
         return False
     return True
+
+
+# SSE keepalive while the parsers hold output back (e.g. tool-call arguments,
+# which the Ergo parser releases only at <ctrl4>). Clients such as Claude Code
+# abort a stream after ~300 s without bytes. 0 disables.
+_KEEPALIVE_S = float(os.environ.get("VLLM_ANTHROPIC_PING_INTERVAL", "15"))
+_PING_EVENT = 'event: ping\ndata: {"type": "ping"}\n\n'
+
+
+async def _with_keepalive(
+    events: AsyncGenerator[str, None], interval: float = _KEEPALIVE_S
+) -> AsyncGenerator[str, None]:
+    """Yield `events`, adding an SSE `ping` after every `interval` seconds
+    without an event (only after message_start, like the Anthropic API)."""
+    if interval <= 0:
+        async for event in events:
+            yield event
+        return
+    started = False
+    pending: asyncio.Task | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(anext(events))
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
+                if started:
+                    yield _PING_EVENT
+                continue
+            task, pending = pending, None
+            try:
+                event = task.result()
+            except StopAsyncIteration:
+                return
+            started = True
+            yield event
+    finally:
+        if pending is not None:
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+        await events.aclose()
 
 
 def wrap_data_with_event(data: str, event: str):
@@ -1007,8 +1052,10 @@ class AnthropicServingMessages(OpenAIServingChat):
     def chat_completion_stream_generator(
         self, *args: Any, **kwargs: Any
     ) -> AsyncGenerator[str, None]:
-        return self.message_stream_converter(
-            self.chat_completion_stream_generator_raw(*args, **kwargs)
+        return _with_keepalive(
+            self.message_stream_converter(
+                self.chat_completion_stream_generator_raw(*args, **kwargs)
+            )
         )
 
     def messages_full_converter(
@@ -1271,11 +1318,22 @@ class AnthropicServingMessages(OpenAIServingChat):
                 if origin_chunk.choices[0].delta.content is not None:
                     if origin_chunk.choices[0].delta.content == "":
                         pass
-                    elif state.block_type == "tool_use":
+                    elif state.block_type == "tool_use" and not (
+                        "".join(state.pending_content)
+                        + origin_chunk.choices[0].delta.content
+                    ).strip():
+                        # Whitespace between tool calls stays held, as before.
                         state.pending_content.append(
                             origin_chunk.choices[0].delta.content
                         )
                     else:
+                        text_delta = origin_chunk.choices[0].delta.content
+                        if state.block_type == "tool_use":
+                            # Text after a tool call used to be buffered until
+                            # the end of generation (no bytes for minutes on a
+                            # long tail). Close the call and stream it now.
+                            text_delta = "".join(state.pending_content) + text_delta
+                            state.pending_content.clear()
                         if state.block_type != "text":
                             for event in stop_and_flush():
                                 yield event
@@ -1292,7 +1350,7 @@ class AnthropicServingMessages(OpenAIServingChat):
                             type="content_block_delta",
                             delta=AnthropicDelta(
                                 type="text_delta",
-                                text=origin_chunk.choices[0].delta.content,
+                                text=text_delta,
                             ),
                         )
                         data = chunk.model_dump_json(exclude_unset=True)
