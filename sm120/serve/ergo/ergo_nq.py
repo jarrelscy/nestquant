@@ -1768,7 +1768,10 @@ def moe(L, x, gate_kernel, router_bias, norm_scale, shared, top_k, scale, eps):
     shovl = _MK_SHOVL and (not _MK_TOGGLE or torch.cuda.is_current_stream_capturing() or _knob("mk_shovl", 1) == 1)
     if shovl and mk:                                # shared expert starts before the router logits
         return _mk_moe(L, ly, x, None, router_bias, norm_scale, None, scale, eps, shmod=SHMOD[L], gate_kernel=gate_kernel)
-    if _MK_SHOVL:
+    if _MK_SHOVL and _WIN[0] is None:
+        # window-level call (ergo_lmpfw wmoe_layer): the caller already ran the shared expert per sub-chunk and
+        # reduce-scattered it into _WIN[0]["sh_cols"]; the window branch never reads `shared`. Running it here over
+        # all W window rows wasted ~1.5 GiB of unbudgeted transients at W = 65536 (2026-12-09 06:21Z OOM, all ranks).
         shared = SHMOD[L]._shared_expert(x)
     logits = torch.mm(x, gate_kernel.t(), out_dtype=torch.float32)
     if mk:                                          # decode megakernel path (mk_decode.py)
