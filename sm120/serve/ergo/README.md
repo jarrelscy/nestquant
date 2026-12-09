@@ -146,6 +146,25 @@ Requirements:
 Gates: probes, tool-call stress (`gates/tool_stress.py`, 20 calls PASS), auth (401 without/with a wrong key), the
 teacher-forced decode quality gate for the megakernel (dNLL +0.0017 +- 0.0044 vs the NCCL path, inside the cross-boot control).
 
+## SSD KV tier (optional, `KV_SSD=1`, default off; not yet GPU-validated)
+
+`KV_SSD=1 ./serve_ergo.sh` keeps prompt KV on a local SSD so a long context survives GPU-cache eviction and server
+restarts without a cold re-prefill. `ergo_kvssd.py` plugs a file backend into vLLM's native `OffloadingConnector`. That
+connector already handles the hybrid groups: full-attention chunks are looked up as a prefix, SWA tails at the prefix-cache
+replay points (including `PC_LOOKBACK`), and loads run asynchronously. There is no host-RAM KV tier.
+
+- Knobs: `KV_SSD_DIR` (default `/data/Jarrel/ergo-nq/kvssd`; `/pool` and `/nvme*` are refused because the expert
+  stripes stream from them), `KV_SSD_GB` (cap, 256), `KV_SSD_RESERVE_GB` (free space kept on the disk, 20),
+  `KV_SSD_THREADS` (8 load threads per rank), `KV_SSD_DIO`, `KV_SSD_CRC`, `KV_SSD_NS` (namespace salt; change it when
+  the weights change), `KV_SSD_KEEP_ON_RESET`.
+- Each file holds one GPU block of one KV group on one rank, with a 4 KiB header (key, page layout and FP8-scale
+  fingerprint, CRC). Files are written through a temp name and renamed. A missing or bad file fails only that load: the
+  request recomputes and the file is dropped.
+- Eviction takes the oldest request first and the deepest chunk first, so a prefix keeps its head. In-flight chunks are
+  never evicted. Deletes run on a background thread that ignores errors.
+- The DSpark draft pool stays GPU-only. A restored request therefore recomputes the last ~33K tokens (the draft window).
+- Tests: `test_kvssd_cpu.py` (image python, no GPU) and `test_kvssd_serve.sh` (flags-off parity of the docker command).
+
 ## Known open items
 
 - 1M needle fails (coherent miss); KV-capped windows slow 1M prefill to ~595 tok/s overall (TTFT ~28 min).
@@ -170,7 +189,8 @@ teacher-forced decode quality gate for the megakernel (dNLL +0.0017 +- 0.0044 vs
 | `ergo_moe.cu`, `mk_*.cu/py` | decode kernels and the decode megakernel |
 | `dspark_fp8.py` | DSpark draft -> block-FP8 checkpoint |
 | `shard_nvme.py`, `stripe_nvme.py`, `bench_nvme.py` | shard placement, stripe copy (+ `--verify`), O_DIRECT benchmark |
-| `test_*.py` | GPU and CPU tests (kernels, runtime, LMPFW, megakernel, prefix-cache hold) |
+| `ergo_kvssd.py`, `ergo_kvssd_hooks.py` | optional SSD KV tier (`KV_SSD=1`): connector, file index / eviction, GPU <-> file worker, planner hook |
+| `test_*.py` | GPU and CPU tests (kernels, runtime, LMPFW, megakernel, prefix-cache hold, SSD KV tier) |
 | `gates/`, `drivers/` | bench (decode/prefill), KLD vs native, needle, probes, tool stress, quality gates |
 | `hf_release.py`, `hf_card.md` | HF staging (`plan`) + upload (`upload --workers N`), model card |
 

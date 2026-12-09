@@ -209,6 +209,7 @@ class LMW:
         s.st = dict(wait=0.0, sync=0, prep_s=0.0)
         s.last = {}; s.refill = {}; s.fail_logged = 0; s._grp = {}
         s.acc = None; s.tot = 0
+        s.kvc = None                                    # the runner's ActiveKVConnector when KV_SSD is on (else None)
 
     # ---------- setup ----------
     def _off(s, why):
@@ -228,7 +229,11 @@ class LMW:
         if getattr(R, "supports_mm_inputs", False) or getattr(R, "uses_inputs_embeds", False):
             return s._off("multimodal / inputs_embeds")
         if type(R.kv_connector).__name__ != "KVConnector":
-            return s._off(f"KV connector {type(R.kv_connector).__name__}")
+            # KV_SSD (ergo_kvssd.ErgoSSDConnector): the windowed steps bind its step metadata (kv_pre) and keep it off
+            # during the inline sub-chunk samples (sample_sub); any other connector: no LMPFW
+            if not getattr(type(getattr(R.kv_connector, "kv_connector", None)), "ERGO_LMPFW_OK", False):
+                return s._off(f"KV connector {type(R.kv_connector).__name__}")
+            s.kvc = R.kv_connector
         if getattr(R, "aux_output_connector", None) is not None:
             return s._off("aux output connector")
         if getattr(R, "ubatch_runner", None) is not None:
@@ -575,6 +580,7 @@ class LMW:
                     return orig(so, *a, **k)
                 finally:
                     s.end()
+            s.kv_pre(so)
             if info["m"] != "full":
                 s.n["plain"] += 1; return s.run_plain(so, info, prefixed=False)
             s.n["exec"] += 1
@@ -670,6 +676,14 @@ class LMW:
                                    cudagraph_runtime_mode=CUDAGraphMode.NONE, batch_descriptor=BatchDescriptor(num_tokens=nk),
                                    slot_mapping=P.slots, is_padding=P.ib.is_padding)
 
+    def kv_pre(s, so):
+        """KV_SSD: a multi-chunk window replaces the runner's forward, which is where the runner hands the step's
+        connector metadata to the connector (pre_forward: fenced store flushes, metadata bind). Do that once here; the
+        step's async loads start and its stores are queued by the final sample_tokens (post_forward / finalize_step), as
+        in a stock step. No connector (the default): nothing."""
+        if s.kvc is not None:
+            s.kvc.pre_forward(so)
+
     def sample_sub(s, P, hs, aux, final, so):
         from vllm.v1.worker.gpu.model_runner import ExecuteModelState
         R = s.R
@@ -680,7 +694,16 @@ class LMW:
             ec_connector_output=None, cudagraph_stats=None, num_spec_tokens_to_schedule=nst)
         if final:
             return None
-        R.sample_tokens(None)                          # inline (async output dropped; prompt logprobs accumulate)
+        if s.kvc is None:
+            R.sample_tokens(None)                      # inline (async output dropped; prompt logprobs accumulate)
+            return None
+        # KV_SSD: an inline sample would run the connector's post-step work once per sub-chunk (stores queued K times,
+        # job completions reported in an output that is dropped): keep the connector off until the final sample
+        s.kvc.set_disabled(True)
+        try:
+            R.sample_tokens(None)
+        finally:
+            s.kvc.set_disabled(False)
         return None
 
     def run_plain(s, so, info, prefixed):

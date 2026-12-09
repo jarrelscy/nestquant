@@ -11,6 +11,10 @@
 #      LMPF (1/0), LMPF_MIN, LMPFW (1: windowed layer-major prefill), HOT (float|static), GPUS (all), PORT, NAME, IMG, BUILD, EXTRA_ARGS, EXTRA_ENV ("-e K=V ..."),
 #      SPEC (speculative-config JSON; adds --draft-kv-pool) or SPEC_K (DSpark draft tokens; DRAFT, DRAFT_SAMPLE, REJECT,
 #      DRAFT_POOL_FRAC), CG (compilation-config JSON)
+#      KV_SSD (1: SSD-only KV-cache tier, ergo_kvssd.py; default 0 = off), KV_SSD_DIR (default /data/Jarrel/ergo-nq/kvssd),
+#      KV_SSD_GB (size cap, default 256), KV_SSD_RESERVE_GB (free space left on that disk, 20), KV_SSD_THREADS (load
+#      threads per rank, 8), KV_SSD_DIO (O_DIRECT, 1), KV_SSD_CRC (1), KV_SSD_NS (namespace salt; default the ART dir name:
+#      change it when the weights change), KV_SSD_KEEP_ON_RESET (1: /reset_prefix_cache leaves the SSD files; default 0)
 #      SSD layout: STRIPE (stripe dir pattern, {d} = drive id; stripe_nvme.py --out), STRIPE_W (drive:GiB/s list;
 #      stripe_nvme.py --w, also sizes the per-drive read threads unless DQ_THREADS is set), RING_RAM_GB (pinned RAM tier
 #      per rank for the prefill ring)
@@ -128,6 +132,34 @@ if [ -n "$SPEC" ]; then
   EXTRA_ARGS="--draft-kv-pool-cache-fraction $FRAC $EXTRA_ARGS"
   echo "DSpark: $SPEC | draft pool ~$((POOLB / 2**20)) MiB/GPU (KVMEM ${KVMEM:-unset}) | CG $CGDEF"
 fi
+# KV_SSD=1 (default 0): SSD-only KV-cache tier (ergo_kvssd.py: vLLM's OffloadingConnector + an on-disk file index).
+# Prompt KV chunks (one file per GPU block, KV group and TP rank) are written to KV_SSD_DIR as they are computed and
+# loaded back asynchronously on a prefix hit the GPU cache does not have, also after a restart. No host-RAM KV tier (the
+# RAM is the experts' tier). Size cap KV_SSD_GB with oldest-request / deepest-chunk-first eviction and a free-space reserve.
+# DSpark's private draft pool stays on the GPU (not offloaded): with --draft-kv-pool the planner needs
+# --max-num-inflight-kv-loads (the pool holds that many async loads at their cap), so KVMEM grows by one draft cap.
+# Not on /pool or /nvme1-5 (the expert stripes stream from those).
+KVSSD_ARGS=()
+if [ "${KV_SSD:-0}" = 1 ]; then
+  KV_SSD_DIR=${KV_SSD_DIR:-/data/Jarrel/ergo-nq/kvssd}
+  case "$(readlink -f "$KV_SSD_DIR" 2>/dev/null || echo "$KV_SSD_DIR")/" in
+    /pool/*|/nvme[0-9]*/*)
+      [ "${KV_SSD_FORCE:-0}" = 1 ] || { echo "ERROR: KV_SSD_DIR $KV_SSD_DIR is on an expert-stream drive (KV_SSD_FORCE=1 to override)" >&2; exit 1; } ;;
+  esac
+  mkdir -p "$KV_SSD_DIR"
+  NS=$(printf %s "${KV_SSD_NS:-$(basename "$(readlink -f "$ART")")}" | tr -c 'A-Za-z0-9._-' '_')
+  KVX="{\"kv_connector\":\"ErgoSSDConnector\",\"kv_connector_module_path\":\"ergo_kvssd\",\"kv_role\":\"kv_both\","
+  KVX="$KVX\"kv_load_failure_policy\":\"recompute\",\"kv_connector_extra_config\":{\"spec_name\":\"ErgoSSDSpec\","
+  KVX="$KVX\"spec_module_path\":\"ergo_kvssd\",\"root\":\"/kvssd\",\"cap_gb\":${KV_SSD_GB:-256},\"reserve_gb\":${KV_SSD_RESERVE_GB:-20},"
+  KVX="$KVX\"threads\":${KV_SSD_THREADS:-8},\"o_direct\":${KV_SSD_DIO:-1},\"crc\":${KV_SSD_CRC:-1},\"keep_on_reset\":${KV_SSD_KEEP_ON_RESET:-0},\"ns_salt\":\"$NS\"}}"
+  KVSSD_ARGS=( --kv-transfer-config "$KVX" )
+  if [ -n "$SPEC" ]; then
+    KVSSD_ARGS+=( --max-num-inflight-kv-loads 1 )
+    [ -n "$KVMEM" ] && KVMEM=$(python3 -c "print($KVMEM + int(5120*2*32800*1.1))")
+  fi
+  EXTRA_ENV="-e ERGO_KVSSD=1 -e PYTHONPATH=/nq/sm120/serve/ergo/site -v $KV_SSD_DIR:/kvssd $EXTRA_ENV"
+  echo "KV_SSD: $KV_SSD_DIR (cap ${KV_SSD_GB:-256} GB, namespace salt $NS)"
+fi
 [ -n "$KVMEM" ] && KV+=( --kv-cache-memory "$KVMEM" )
 # Prefill production defaults (PF_PROD=1, default; PF_PROD=0 = bare): windowed layer-major prefill, every prefill expert
 # at 4-bit (>= 2048 new tokens; /dev/shm/ergo_lmpfw_min_new), O_DIRECT ring reads from the speed-proportional stripes
@@ -191,6 +223,6 @@ docker run -d --name $NAME --gpus ${GPUS:-all} --ipc host --network host --shm-s
   --compilation-config "${CG:-$CGDEF}" \
   --enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo ${CUSTOM_AR:---disable-custom-all-reduce} \
   $( [ "${PROMPT_DETAILS:-1}" = 1 ] && echo --enable-prompt-tokens-details ) \
-  ${SPEC:+--speculative-config "$SPEC"} ${SPEC:+--draft-kv-pool} \
+  ${SPEC:+--speculative-config "$SPEC"} ${SPEC:+--draft-kv-pool} "${KVSSD_ARGS[@]}" \
   ${EXTRA_ARGS}
 echo "started $NAME (logs: docker logs -f $NAME)"
