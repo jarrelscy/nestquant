@@ -527,6 +527,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             merge_inline_system=merge_inline_system,
         )
         cls._move_volatile_system_tail(openai_messages)
+        cls._tool_references_to_text(anthropic_request, openai_messages)
         req = cls._build_base_request(anthropic_request, openai_messages)
         cls._handle_streaming_options(req, anthropic_request)
         cls._handle_output_config(req, anthropic_request)
@@ -567,6 +568,62 @@ class AnthropicServingMessages(OpenAIServingChat):
             last["content"] = last_content + "\n\n" + latest
         elif isinstance(last_content, list):
             last_content.append({"type": "text", "text": latest})
+
+    # Claude Code (deferred tools, `defer_loading`) answers a ToolSearch call
+    # with a tool_result whose content is `[{"type": "tool_reference",
+    # "tool_name": "X"}]`. Chat templates that only take text parts (Ergo)
+    # reject that part with a 400, and the client's retry in another form
+    # changes the prompt and forces a cold re-prefill. Render each reference as
+    # a text part with the tool's name, description and input schema, taken
+    # from the request's `tools` (which carries deferred tools in full). The
+    # tool list at the top of the prompt is left as it is: the Ergo renderer
+    # already declares deferred tools there and ignores `defer_loading`, and
+    # the tool-call grammar is built from the same list, so the tool is
+    # callable. Only the tool_result turn changes, which keeps the prefix
+    # stable. VLLM_ANTHROPIC_TOOL_REF_AS_TEXT=0 restores the passthrough.
+    @classmethod
+    def _tool_references_to_text(
+        cls,
+        anthropic_request: AnthropicMessagesRequest | AnthropicCountTokensRequest,
+        openai_messages: list[dict[str, Any]],
+    ) -> None:
+        if os.environ.get("VLLM_ANTHROPIC_TOOL_REF_AS_TEXT", "1") == "0":
+            return
+        definitions: dict[str, AnthropicTool] | None = None
+        for msg in openai_messages:
+            content = msg.get("content")
+            if not isinstance(content, list) or not any(
+                isinstance(part, dict) and part.get("type") == "tool_reference"
+                for part in content
+            ):
+                continue
+            if definitions is None:
+                definitions = {t.name: t for t in anthropic_request.tools or []}
+                for t in cls._resolve_tools(anthropic_request) or []:
+                    definitions.setdefault(t.name, t)
+            texts: list[str] = []
+            for part in content:
+                if part.get("type") == "tool_reference":
+                    texts.append(
+                        cls._tool_reference_text(
+                            part.get("name") or part.get("tool_name") or "",
+                            definitions,
+                        )
+                    )
+                else:
+                    texts.append(part.get("text", ""))
+            msg["content"] = "\n\n".join(texts)
+
+    @staticmethod
+    def _tool_reference_text(name: str, definitions: dict[str, AnthropicTool]) -> str:
+        tool = definitions.get(name)
+        if tool is None:
+            return f"Tool loaded: {name}"
+        text = f"Tool loaded: {name}"
+        if tool.description:
+            text += f"\nDescription: {tool.description}"
+        schema = json.dumps(tool.input_schema, ensure_ascii=False, separators=(",", ":"))
+        return text + f"\nInput schema: {schema}"
 
     @classmethod
     def _convert_system_message(

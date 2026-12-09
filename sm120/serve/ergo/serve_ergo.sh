@@ -198,7 +198,9 @@ if [ "${GDS:-0}" = 1 ]; then
 fi
 # Anthropic /v1/messages prefix-cache fix (default on): moves the per-turn "<total_tokens>N tokens left</total_tokens>"
 # line out of the system prompt so multi-turn prefixes match (VLLM_ANTHROPIC_MOVE_VOLATILE_SYSTEM=0 in EXTRA_ENV = off;
-# ANTH=0 = image's stock file)
+# ANTH=0 = image's stock file). It also renders Claude Code's tool_reference parts (ToolSearch results for deferred
+# tools) as text with the tool's description and schema, which the Ergo renderer otherwise rejects with a 400
+# (VLLM_ANTHROPIC_TOOL_REF_AS_TEXT=0 in EXTRA_ENV = old passthrough; test: test_toolref_cpu.py)
 ANTH_OV=""
 [ "${ANTH:-1}" = 1 ] && ANTH_OV="-v $HERE/overlays/anthropic/serving.py:/usr/local/lib/python3.14/dist-packages/vllm/entrypoints/anthropic/serving.py:ro"
 # auth middleware that also accepts "x-api-key" (Anthropic clients) next to "Authorization: Bearer"
