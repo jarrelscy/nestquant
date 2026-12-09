@@ -14,6 +14,8 @@
      the group filter keeps pool-0 groups; ergo_lmpfw with the no-op connector = unchanged code path
   E  ergo_lmpfw glue: windowed steps bind the connector once and keep it off during inline sub-chunk samples
   F  factories: the serve_ergo.sh kv-transfer-config resolves to ErgoSSDConnector / ErgoSSDSpec (HMA, layout kept)
+  G  draft-bounded restore (2026-12-09 live miss): with the DSpark draft bounding loads at P - 32767, the stock SWA tails
+     (all near P) give a ~0 hit after a GPU reset; the connector's reach-shifted replay boundaries make it hit there
 
 Run inside the serving image:
   docker run --rm --network none -v <ergo dir>:/t:ro --entrypoint python3 vllm/vllm-openai:amazon-fmr-ergo -I /t/test_kvssd_cpu.py
@@ -509,6 +511,104 @@ def test_factories(root):
     mgr.jan.flush(); mgr.shutdown()
     print("F factories (connector / spec / HMA / layout kept / recompute policy), prefix touch keys OK")
 
+# ------------------------------------------------------------------------------------------------------------------ G
+def test_draft_bound_restore(root):
+    """2026-12-09 live bug: KV_SSD wrote 22 GB but a resend after /reset_prefix_cache recomputed in full (122.8 s vs cold
+    122.4 s, 32 cached tokens). Real vLLM pieces of the image: the DSpark draft group (DFlashSlidingWindowManager, window
+    32768, private pool, not offloaded) bounds the load (OffloadingConnector._max_loadable_tokens = its GPU hit, which
+    with an empty cache is P - reach rounded to the 64-token alignment); the store trigger keeps the 512-token SWA tails
+    only at replay_boundaries (candidates._reachable_store_block_mask); the scheduler's lookup
+    (OffloadingConnectorScheduler._lookup_complete_chunks) needs a full SWA tail ending at the hit. Stock boundaries
+    (+ the Ergo LMPF lookback) are all near P -> hit ~0. With the fix (reach-shifted boundaries installed by the
+    connector) the resend hits at the bound, and a longer next turn hits at the previous prompt's bound."""
+    import functools
+    from vllm.v1.core import kv_cache_coordinator as KCC
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.single_type_kv_cache_manager import (DFlashSlidingWindowManager as DFM, FullAttentionManager as FAM,
+                                                           SlidingWindowManager as SWM)
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import GroupOffloadConfig, SchedulerOffloadConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import candidates as CAND
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import OffloadingConnectorScheduler as OCS
+    os.environ["ERGO_LMPFW"] = "1"
+    import ergo_lmpf_engine as EG
+    import hashlib
+
+    P = 227785                                                   # the live test prompt (usage.prompt_tokens)
+    BS, ALIGN = 32, 64
+    swa_mc, full_mc = SWM.config(sliding_window=512), FAM.config()
+    draft_mc = DFM.config(sliding_window=32768, num_speculative_tokens=3)
+    kc = types.SimpleNamespace(kv_cache_groups=[types.SimpleNamespace(manager_config=m)
+                                                for m in (swa_mc, swa_mc, swa_mc, full_mc, draft_mc)])
+    reach = K.draft_reach(kc, (4,))
+    assert reach == 32767, reach
+    assert K.draft_reach(kc, (3,)) is None and K.draft_reach(kc, ()) is None
+    gc_swa = GroupOffloadConfig(group_idx=G_SWA, tokens_per_block=BS, tokens_per_chunk=BS, hashes_per_chunk=1,
+                                kv_event_group_spec=None, sliding_window_size_in_chunks=16, block_size=BS,
+                                manager_config=swa_mc)
+    gc_full = GroupOffloadConfig(group_idx=G_FULL, tokens_per_block=64, tokens_per_chunk=64, hashes_per_chunk=2,
+                                 kv_event_group_spec=None, sliding_window_size_in_chunks=None, block_size=64,
+                                 manager_config=full_mc)
+    oc = SchedulerOffloadConfig(kv_group_configs=(gc_swa, gc_full), blocks_per_chunk=1, tokens_per_hash=BS, num_workers=1,
+                                offload_prompt_only=True, supports_partial_tail=False, alignment_tokens=ALIGN,
+                                retention_interval=0)
+
+    def block_hashes(n_tokens, tag="p"):
+        return [hashlib.sha256(f"{tag}-{i}".encode()).digest() for i in range(n_tokens // BS)]
+
+    def offload_keys(bh):
+        return ([make_offload_key(h, G_SWA) for h in bh], [make_offload_key(h, G_FULL) for h in bh[1::2]])
+
+    def draft_bound(bh, n):                                      # = OffloadingConnector._max_loadable_tokens, empty pool
+        pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=BS)
+        return DFM.find_longest_cache_hit(block_hashes=bh, max_length=n - 1, kv_cache_group_ids=[4], block_pool=pool,
+                                          block_size=BS, manager_config=draft_mc, alignment_tokens=ALIGN,
+                                          num_request_tokens=n)[1]
+
+    def run(rb, tag):
+        """cold prompt P stored -> GPU cache reset -> resend P and a 3000-token longer next turn: SSD hit tokens"""
+        mgr = K.SSDManager(os.path.join(root, tag), 1, 2**40, {G_SWA: 4096, G_FULL: 4096})
+        bh = block_hashes(P); swa, full = offload_keys(bh)
+        mask = CAND._reachable_store_block_mask(oc, gc_swa, 0, len(swa), None, tuple(rb(P, 0)))
+        stored = [k for i, k in enumerate(swa) if mask is None or mask[i]] + full
+        ctx = ctx_for("cold", [], 1.0)
+        mgr.prepare_store(stored, ctx, trigger=ON); mgr.complete_store(stored, ctx, trigger=ON)
+        hits = []
+        for n in (P, P + 3000):
+            bh2 = bh + block_hashes(n - P, "next") if n > P else bh
+            swa2, full2 = offload_keys(bh2[:n // BS])
+            st = types.SimpleNamespace(config=oc, manager=mgr, _chunks_being_loaded=set(), _mamba_align_size=None,
+                                       _events_tracker=types.SimpleNamespace(record_lookup=lambda *a: None),
+                                       _full_attention_groups=(1,), _sliding_window_groups=(0,), _lookup_groups=(1, 0))
+            st._maximal_prefix_lookup = functools.partial(OCS._maximal_prefix_lookup, st)
+            st._sliding_window_lookup = functools.partial(OCS._sliding_window_lookup, st)
+            rs = types.SimpleNamespace(num_locally_computed_tokens=0, max_load_tokens=None, req_context=ctx_for("s", []),
+                                       req=types.SimpleNamespace(num_tokens=n, block_hashes=bh2, request_id="s"),
+                                       group_states=[types.SimpleNamespace(offload_keys=swa2, lookup_hit_end_chunk_idx=0),
+                                                     types.SimpleNamespace(offload_keys=full2, lookup_hit_end_chunk_idx=0)])
+            bound = draft_bound(bh2, n)
+            hits.append((OCS._lookup_complete_chunks(st, rs, bound)[0] or 0, bound))
+        mgr.jan.flush(); mgr.shutdown()
+        return hits
+
+    want = (P - reach) // ALIGN * ALIGN                          # 195008 (the SWA junction tail the live S run stored)
+    prod_rb = EG.lookback_boundaries(KCC.replay_boundaries, 256, 32)     # serve_ergo.sh ERGO_PC_LOOKBACK=256
+    (h0, b0), (h1, b1) = run(prod_rb, "stock")
+    assert b0 == want, (b0, want)
+    assert h0 < 1024 and h1 < 1024, (h0, h1)                     # the bug: bounded at ~195K, no SWA tail there -> ~0
+    stock = (h0, h1)
+    # the fix: the connector installs reach-shifted boundaries in kv_cache_coordinator and candidates
+    mods = (types.SimpleNamespace(replay_boundaries=prod_rb), types.SimpleNamespace(replay_boundaries=prod_rb))
+    assert K.patch_reach_boundaries(reach, mods) and K.patch_reach_boundaries(reach, mods)
+    rb = mods[1].replay_boundaries
+    assert rb._ergo_kvssd_reach == reach and rb._orig is prod_rb                 # idempotent: wrapped once
+    assert set(prod_rb(P, 0)) <= set(rb(P, 0)) and (P - reach) in rb(P, 0)
+    assert K.patch_reach_boundaries(None, mods) is False
+    (h0, b0), (h1, b1) = run(rb, "fixed")
+    assert h0 == want, (h0, want)                                # resend: hit at the draft bound, 32.8K recomputed
+    assert b1 > want and h1 == want, (h1, b1, want)              # next turn: hit at the previous prompt's bound
+    print(f"G draft-bounded SSD restore: stock boundaries hit {stock}, reach-shifted hit {h0} of {P} (resend) / {h1} of "
+          f"{P + 3000} (next turn) OK")
+
 
 if __name__ == "__main__":
     root = tempfile.mkdtemp(prefix="kvssd_test_")
@@ -519,6 +619,7 @@ if __name__ == "__main__":
         test_parity()
         test_lmpfw_glue()
         test_factories(os.path.join(root, "f"))
+        test_draft_bound_restore(os.path.join(root, "g"))
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("ALL OK")

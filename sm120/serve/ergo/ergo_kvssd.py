@@ -40,7 +40,7 @@ WAITING_FOR_REMOTE_KVS, other requests keep decoding), stores prompt blocks only
   are renamed, so a crash never leaves a half file under a real name.
 
 CPU tests: test_kvssd_cpu.py. Site hook (draft-pool gate): ergo_kvssd_hooks.py."""
-import os, re, json, time, zlib, fcntl, heapq, struct, ctypes, hashlib, logging, threading, queue
+import os, re, json, time, zlib, fcntl, heapq, struct, ctypes, hashlib, logging, threading, queue, functools
 from concurrent.futures import ThreadPoolExecutor, wait as _fwait
 
 import numpy as np
@@ -859,6 +859,66 @@ def patch_group_filter():
             m.get_offloading_group_ids = g
 
 
+def draft_reach(kv_cache_config, bounding_group_ids):
+    """Tokens a load must leave for recompute because of the groups this connector does not offload (the DSpark draft's
+    private pool), or None when there is no such group or one of them is not a context-KV drafter.
+
+    OffloadingConnector._max_loadable_tokens bounds every load at those groups' own GPU hit. A DFlash/DSpark drafter
+    (DFlashSlidingWindowManager) hits at h when its blocks in [L - reach, h) are cached, so with none cached (after a
+    restart or a prefix-cache reset) the bound is L - reach rounded down to the hit alignment: the last ~32K tokens are
+    recomputed and refill the draft window."""
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+    reach = None
+    for g in bounding_group_ids:
+        mc = kv_cache_config.kv_cache_groups[g].manager_config
+        if not issubclass(mc.manager_cls, DFlashSlidingWindowManager):
+            return None
+        r = int(mc.manager_cls.sliding_window_reach(mc))
+        reach = r if reach is None else max(reach, r)
+    return reach
+
+
+def reach_boundaries(f0, reach):
+    """replay_boundaries wrapper: every boundary b also gets b - reach.
+
+    The bug this fixes (2026-12-09 live test: cold 122 s, reset, resend 122.8 s with 32 cached tokens): the draft bound
+    caps an SSD hit at ~P - reach, and a hit needs the sliding-window layers' 512-token tail ending exactly there. The
+    GPU prefix cache, and hence the store trigger (offloading/store_triggers/candidates.py), keeps SWA tails only at
+    replay_boundaries (the resend point / full prompt / LMPF lookback points, all within 256 tokens of P), so no stored
+    tail ends at or below the bound; the SWA lookup scans down to the first chunks of the prompt and the hit collapses to
+    ~0. With b - reach as a boundary too, the tail at P - reach is kept and stored: a resend of the same prompt hits at
+    its bound, and a longer next turn (bound P2 - reach > P - reach) hits at P - reach. Cost: the SWA tails of the shifted
+    boundaries overlap like the unshifted ones (~P - reach - 256 .. P - reach): about 24 chunks x 3 SWA groups x 516 KiB
+    = ~36 MiB per rank (~145 MB on disk) per prompt."""
+    @functools.wraps(f0)
+    def replay_boundaries(num_prompt_tokens, num_hash_lookahead_tokens=0, *a, **k):
+        b = tuple(f0(num_prompt_tokens, num_hash_lookahead_tokens, *a, **k))
+        return b + tuple(x - reach for x in b if x - reach > 0)
+    replay_boundaries._ergo_kvssd_reach = reach
+    replay_boundaries._orig = f0
+    return replay_boundaries
+
+
+def patch_reach_boundaries(reach, mods=None):
+    """install reach_boundaries in kv_cache_coordinator (GPU retention: KVCacheCoordinator.cache_blocks) and in the
+    offloading store trigger (candidates.py imported the name). Scheduler process only; idempotent."""
+    if not reach:
+        return False
+    if mods is None:
+        from vllm.v1.core import kv_cache_coordinator as kcc
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import candidates as cand
+        mods = (kcc, cand)
+    done = False
+    for m in mods:
+        f = getattr(m, "replay_boundaries", None)
+        if f is None:
+            continue
+        if getattr(f, "_ergo_kvssd_reach", None) is not None:
+            done = True; continue
+        m.replay_boundaries = reach_boundaries(f, reach); done = True
+    return done
+
+
 class ErgoSSDConnector(OffloadingConnector):
     ERGO_LMPFW_OK = True          # ergo_lmpfw.py: binds this connector's step metadata around its windowed prefill
 
@@ -869,6 +929,16 @@ class ErgoSSDConnector(OffloadingConnector):
             super().__init__(vllm_config, role, kv_cache_config)
         finally:
             _CTX.clear()
+        self.draft_reach = None
+        if self.connector_scheduler is not None:
+            try:
+                self.draft_reach = draft_reach(kv_cache_config, self._bounding_group_ids)
+                if patch_reach_boundaries(self.draft_reach):
+                    log.info("Ergo KV_SSD: groups %s bound loads at P - %d tokens: SWA tails kept and stored there too",
+                             list(self._bounding_group_ids), self.draft_reach)
+            except Exception:
+                log.exception("Ergo KV_SSD: draft-bound replay boundaries not installed (SSD hits stay near 0 with "
+                              "DSpark after a restart or reset)")
         log.info("Ergo KV_SSD: connector (%s) on, groups %s", role,
                  list(_ocfg.get_offloading_group_ids(kv_cache_config)))
 
@@ -880,6 +950,13 @@ class ErgoSSDConnector(OffloadingConnector):
             if not getattr(self, "_touch_warned", False):
                 self._touch_warned = True
                 log.exception("Ergo KV_SSD: prefix touch failed (eviction age only; ignored from here)")
+        try:
+            n = out[0]
+            if n is not None and request.num_tokens >= 4096:
+                log.info("Ergo KV_SSD: lookup %s: %d tokens, GPU hit %d, SSD hit %d", request.request_id,
+                         request.num_tokens, num_computed_tokens, n)
+        except Exception:
+            pass
         return out
 
     def _touch_prefix(self, request, num_computed_tokens):
