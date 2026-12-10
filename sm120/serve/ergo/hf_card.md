@@ -50,7 +50,13 @@ export API_TIMEOUT_MS=3600000
 The window and the compaction point need a gap: with both at 700K a failed compaction leaves 10K before the client
 stops with "Prompt is too long". The server sends an SSE `ping` every 15 s while a response is silent
 (`VLLM_ANTHROPIC_PING_INTERVAL`), because the Ergo tool parser releases tool-call arguments only when the call
-closes; text after a tool call streams at once.
+closes; text after a tool call streams at once. Claude Code's deferred-tool `tool_reference` blocks are rendered as text
+(`VLLM_ANTHROPIC_TOOL_REF_AS_TEXT`, default on), so ToolSearch no longer returns a 400 or breaks the prefix cache.
+
+**SSD KV cache (`KV_SSD=1`).** Prompt KV is also written to an SSD directory (`KV_SSD_DIR`, size cap `KV_SSD_GB`, default
+256), with no host-RAM tier. After a restart or a GPU cache eviction, a long prefix is loaded back instead of prefilled:
+a 228K-token prompt resumes in ~25 s instead of ~121 s (195K tokens loaded, 6.5 GB in 3.7 s; the last ~32K tokens, the
+DSpark draft window, are recomputed). Keep the directory off the drives that hold the expert residuals.
 
 ## Tune for your SSDs
 
@@ -173,7 +179,7 @@ It runs the official `vllm/vllm-openai:amazon-fmr-ergo` image (Ergo chat templat
 thinking) with a bind-mounted overlay that swaps in the NestQuant expert kernels, and DSpark speculative decoding with
 the FP8 draft in `draft/`. An optional speed-proportional stripe copy of the residuals (`stripe_nvme.py`, ~360 GB)
 speeds up short prefills; see "Tune for your SSDs" above. Knobs (env): `NHOT` (4-bit slots per layer), `MAXLEN`, `MNBT` (prefill chunk),
-`LMPFW_MIN` (smallest chunk that runs at 4 bits), `SPEC_K` (draft tokens; empty = no draft), `RING_RAM_GB`, `JT2` / `HM` (hot-set refresh; default on, hysteresis 2), `STREAM_FAST` (decode-ranked RAM tier + pipelined SSD reads; default on), `SEQS`
+`LMPFW_MIN` (smallest chunk that runs at 4 bits), `SPEC_K` (draft tokens; empty = no draft), `RING_RAM_GB`, `JT2` / `HM` (hot-set refresh; default on, hysteresis 2), `STREAM_FAST` (decode-ranked RAM tier + pipelined SSD reads; default on), `KV_SSD` / `KV_SSD_DIR` / `KV_SSD_GB` (SSD KV cache), `SEQS`
 (default 1), `SWAP_CAP`, `NET` (predictor checkpoint), `PORT`; see
 `serve_ergo.sh` and the [README](https://github.com/jarrelscy/nestquant/tree/ergo/sm120/serve/ergo) (final config, open
 items).
