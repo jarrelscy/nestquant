@@ -76,3 +76,5 @@ python -u spark_bench.py eval --endpoint http://127.0.0.1:18975/v1 \
 This runs all 80 scenarios with repeat seeds 43 and 44. Generated trajectories can differ despite matched settings. The published evidence includes the exact scorer outputs and per-repeat transcripts, so 87.5 is an observed result, not a promised score for every rerun.
 
 The local SM120 reference scored TrueScore 87.03197 and quality 84.01199 with a 35-token/s cap; it is a different hardware/pacing comparison. The accepted sampled-ahead runtime now has a completed four-window decode KLD measurement; see the linked recipe above. Its SparkBench rerun remains pending.
+
+An experimental, **untested on Spark** variant without the MTP head, using the Inco AI DFlash2 drafter (K=5), 65,536 context and 3,161 expert slots (33% fixed), is in [`dflash2/`](dflash2/README.md) on branch `spark-flash-dflash2`.
