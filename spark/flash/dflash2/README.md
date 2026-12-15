@@ -1,0 +1,296 @@
+# GLM-5.3-Flash NestQuant + DFlash2 on one DGX Spark (experimental)
+
+> **Untested on Spark hardware.** Nothing in this directory has run on a GPU. No
+> speed, acceptance, KLD or SparkBench result is claimed. The checks that were
+> done are listed under [What was checked](#what-was-checked). The accepted
+> sampled-ahead KLD result (0.0901) and the readfirst SparkBench score (87.5) do
+> **not** apply to this variant.
+
+This variant takes the accepted [sampled-ahead runtime](../sampled_ahead_sentinel/README.md)
+(branch `spark-flash-sampled-ahead`, 08f51c9) and changes four things:
+
+1. **No MTP head.** The GLM-5.3-Flash MTP layer (layer 45: 288 FP8 routed
+   experts, attention, shared expert, projections, 6.98 GiB) is not fetched,
+   indexed, loaded or run.
+2. **Inco AI DFlash2 drafter** (`incoai/GLM-5.3-Flash-DFlash2`) does the
+   speculative decoding, through vLLM's `dflash` method. Default K=5 drafts per step.
+3. **65,536-token context** (was 262,144 in the accepted run).
+4. **More 4-bit expert slots with a larger fixed share**: 3,161 active slots
+   (was 2,630), of which 1,054 are fixed (33.3%, was 20%).
+
+## Run on a DGX Spark
+
+**Prerequisites:**
+- a native ARM64 DGX Spark (GB10) with CUDA 13-capable drivers and Docker GPU
+  support (`docker run --gpus all` works);
+- host ZFS memory telemetry at `/proc/spl/kstat/zfs/arcstats`, which the memory
+  guard requires (the recipe fails closed without it);
+- an idle machine with no other running containers, and at least 5 GiB of free
+  host memory at `up`;
+- at least 400 GB of free disk. Downloads are about 184 GB (checkpoint without
+  the MTP experts and evaluation files, plus the 2.3 GB drafter). The packed
+  record file is about 100.5 GB and the FP8 backbone about 14 GB, plus caches;
+- the image `docker.io/jarrelscy/nestquant@sha256:3859a4e0018ec915ca0d4a3f9488158026fc2525534051433e2b37a729102364`
+  (linux/arm64, 12 GB compressed). The DFlash2 vLLM support is bind-mounted
+  over this unchanged image, so no image build is needed;
+- `python3` (3.10 or later) on the host, and `VLLM_API_KEY` set privately.
+  `HF_TOKEN` is optional, since both repositories are public.
+
+**Timing:** neither step was timed in this repository. `fetch` takes about
+184 GB / your bandwidth, roughly 25 minutes at 1 Gbit/s. `prepare` runs on CPU,
+one layer at a time, and writes about 115 GB; plan on 1 to 2 hours. If an MTP
+recipe already prepared this data directory, skip both steps: run `fetch` only
+for the drafter (it re-checks the checkpoint) and then `prepare-nomtp`, which
+takes seconds.
+
+```bash
+git clone --branch spark-flash-dflash2 https://github.com/jarrelscy/nestquant.git
+cd nestquant
+export NQ_FLASH_DATA="$HOME/nq-flash"
+export NQ_FLASH_IMAGE='docker.io/jarrelscy/nestquant@sha256:3859a4e0018ec915ca0d4a3f9488158026fc2525534051433e2b37a729102364'
+export NQ_FLASH_CONTAINER=nq-spark-flash-dflash2
+: "${VLLM_API_KEY:?Set your serving API key privately (not in shell history)}"
+docker pull "$NQ_FLASH_IMAGE"
+bash spark/flash/dflash2/run_spark_dflash2.sh fetch      # checkpoint without mtp_experts-*, drafter @ bf582e4e (sha256 checked)
+bash spark/flash/dflash2/run_spark_dflash2.sh prepare    # CPU repack + FP8 backbone + MTP-free index (/data/fp8-backbone-nomtp)
+python3 spark/flash/dflash2/recipe.py stage              # hash-check and copy the exact overlays to $NQ_FLASH_DATA/dflash2-runtime
+python3 spark/flash/dflash2/recipe.py up                 # idle check, memory guard, start (NUM_SPEC=5 by default)
+docker logs -f "$NQ_FLASH_CONTAINER"                     # wait for "Application startup complete" and the nq_flash ready line
+bash spark/flash/dflash2/smoke.sh                        # writes $NQ_FLASH_DATA/dflash2-runtime/smoke-<UTC>.json
+python3 spark/flash/dflash2/recipe.py down               # stop; keeps serving.log and container state
+```
+
+The endpoint is `http://127.0.0.1:8001/v1`, model `glm-5.3-flash-nq`. Keep it
+local or reach it through an authenticated tunnel. Before running `up` again,
+archive or remove `$NQ_FLASH_DATA/dflash2-runtime/{portable-launch-receipt.json,serving.log}`
+and the stopped container. The wrapper will not overwrite a previous run.
+
+**Knobs:**
+- `NUM_SPEC`: drafts per step (1 to 7, default 5). Each extra draft costs 4 KV
+  pool blocks (0.204 GiB) of KDA speculative state. The launcher sizes the pool
+  for the chosen K, but the slot budget below assumes K=5, so K=6 or 7 removes
+  0.2 or 0.4 GiB of headroom. K=8 is refused: a verify step must fit in the MoE
+  decode kernel's eight rows.
+- `NQ_MAXLEN`: context length (default 65,536). The pool is sized from this
+  value. Any length up to 70,400 uses the same 5 attention blocks.
+- `NQ_FLASH_FIXED_FRACTION` (default 0.3333), `NQ_THINKING=on|off`, `NQ_PORT`.
+- `DFLASH2_REVISION`: drafter revision. Hash checks apply only to the default revision.
+
+### Smoke test
+
+`smoke.sh` (equivalent to `recipe.py smoke`, which runs `smoke.py`) uses only
+the Python standard library on the host. It reads `VLLM_API_KEY` from the
+environment and never prints it. It checks:
+
+- `/health` and the model id;
+- a one-word Paris answer at temperature 0;
+- a short code generation (`is_prime`, checked by parsing the code);
+- c1 decode tok/s for prose and for code at the server's default sampling
+  (512 tokens each), computed as (completion_tokens - 1) / streamed span;
+- DFlash2 acceptance from `/metrics` deltas: mean accepted length per verify
+  step (1 + accepted/steps), draft acceptance rate, and per-position
+  acceptance, for each speed run and for the whole smoke run;
+- a needle in a haystack of about 60,000 tokens (calibrated with `/tokenize`,
+  kept within 65,536);
+- a tool-call round trip (`get_current_weather`, `glm47` parser);
+- peak host memory and headroom above the guard's 5 GiB and 4 GiB thresholds,
+  from the guard's `host-memory.jsonl`, over the smoke window and the whole
+  run, plus `docker stats` and the routing hit rates.
+
+It writes one JSON summary and exits non-zero if any check fails. Use
+`--skip needle,tool` to skip checks.
+
+## Final configuration and memory budget
+
+| | Accepted MTP2 runs (readfirst / sampled-ahead) | This variant |
+|---|---|---|
+| Speculative decoding | MTP head, K=2 | DFlash2, K=5 (no MTP head) |
+| Context | 262,144 | **65,536** |
+| KV pool (`--kv-cache-memory-bytes`) | 2.000 GiB (36 blocks x 59.6 MB) | **1.935 GiB** (2,077,560,320 B = 38 blocks x 54.7 MB) |
+| MTP layer weights | 6.979 GiB | **0** |
+| Drafter weights (BF16) | 0 | **2.181 GiB**, plus a 0.25 GiB runtime allowance |
+| Active expert slots | 2,630 | **3,161** (+531, +4.11 GiB) |
+| Fixed / floating | 526 / 2,104 (20.0%) | **1,054 / 2,107 (33.3%)** |
+| Slots per layer (min / max / mean) | 48 / 114 / 62.6 | **57 / 137 / 75.3** |
+| Fixed per layer (min / max) | 9 / 23 | 19 / 45 |
+| Spare slots | 8 | 8 |
+| Memory left over vs the MTP2 runs | measured steady state ≈ 6.0 to 6.1 GiB free | **+0.50 GiB** by design (estimate, unmeasured) |
+
+`budget.py report` prints these numbers.
+
+**Freed memory** is 6.979 GiB of MTP weights plus 0.065 GiB of KV, a total of
+7.044 GiB. The MTP figure is the sum of the layer-45 tensor sizes in the
+pinned checkpoint's safetensors headers. The readfirst-era `kld-nomtp` Spark run
+showed more host memory free than the matched MTP run: 7.2 GiB more at the 5th
+percentile and 8.4 GiB more at the median. That suggests MTP's runtime buffers
+free some memory on top of the weights. This extra is **not** counted.
+
+**Spent memory** is 2.181 GiB of drafter weights, a 0.25 GiB drafter runtime
+allowance (activations, the aux hidden states of 5 target layers, draft logits)
+and a 0.5 GiB safety margin for the untested path. The remaining 4.113 GiB buys
+531 more 8,310,784-byte expert records. The memory guard is unchanged: it stops
+serving immediately below 4 GiB of available memory, or after 15 seconds below
+5 GiB or above 50% full PSI. The accepted sampled-ahead run's steady state was
+about 1.0 to 1.1 GiB above the 5 GiB line. This variant aims to leave about
+0.5 GiB more than that. Verify this with the smoke summary's `memory` block
+before using the variant for anything else. The branch head's untested
+sampled-ahead default (1 GiB KV at 110,592 tokens) is not the baseline, because
+it never ran on Spark.
+
+**Why the KV pool barely shrinks.** Cutting the context from 262,144 to 65,536
+tokens drops the attention blocks from 19 to 5. In this hybrid layout, each of
+the 4 KDA groups needs 1 + K state blocks during speculative decoding. That is
+24 blocks at K=5, against 9 for MTP2. Removing the MTP MLA layer also raises
+the group count from 3 to 4. The drafter's 2,048-token sliding window costs 7
+blocks. The count is attention 5 + KDA 24 + kpool tail 1 + drafter 7 + null 1
+= 38 blocks. A pool block id is 11 MLA pages (14,080 x 320 B) plus 11 indexer
+pages (3,520 x 132 B), which is 54,672,640 B.
+
+**Drafter KV block.** The upstream drafter-group patch shares the MLA tensors
+and pads each drafter page to an MLA page, using 64-token drafter blocks. Here
+the MLA manager block is 14,080 tokens, so one block id is about 52 MiB, and the
+drafter window would take 49 ids (2.5 GiB). `DFLASH2-NQ-BLOCK` instead picks the
+largest multiple of 64 that divides 14,080 and fits one MLA page: 704 tokens, or
+7 ids. The page is still padded and strided, so the drafter backend must use the
+704-token block unsplit. The launcher pins `attention_backend=FLASH_ATTN`.
+FLASH_ATTN and TRITON_ATTN accept multiples of 16; FlashInfer on SM12x splits
+pages larger than 64 and would corrupt the view. You can override the block
+with `NQ_DFLASH2_DRAFT_BLOCK`.
+
+**Fixed share.** The only fixed-share evidence in this repository is the
+2026-10-09 local SM120 screen (U050 shape, frequency-ranked fixed IDs, ten
+tasks, one seed, 35 tok/s cap). Its ranking was F20 0.782 > F00 0.677 > F05 0.612
+> F10 0.597. The salience-ranked F20 then became the accepted default. Nothing
+above 20% was measured. The 33.3% used here is a reasoned, **unmeasured**
+choice: every added slot becomes a fixed salience-ranked expert, and the
+floating (predictor-driven) pool keeps its validated size (2,107 vs 2,104). Four
+layers end up with one fewer floating slot than before (layers 10, 12, 26, 37).
+The per-layer shape is the U050 flat50 allocation, rescaled to 3,161 by the
+same 0.5 x U + 0.5 x uniform largest-remainder formula. `gen_u_distribution.py`
+reproduces the shipped 2,630 file exactly before rescaling. The fixed fraction
+is applied per layer before rounding, as in [FIXED_EXPERIMENT.md](../FIXED_EXPERIMENT.md).
+
+## How DFlash2 is wired into the pinned vLLM
+
+The image's vLLM (487ecf187 plus `glm5next.patch`) already has the DFlash v1
+speculator on the V2 model runner (`method: dflash`, `DFlashDraftModel`). It
+lacks three things:
+- the DFlash2 architecture (`DFlash2DraftModel`: grouped dynamic convs and a
+  top-16 candidate-path selector);
+- the EAGLE3 aux-hidden-state interface on Glm5Next, which supplies target
+  layers 5/14/24/33/42 with the mHC streams contracted;
+- a KV group for the drafter's five sliding-window layers in the GLM-5-Next
+  hybrid layout.
+
+`vllm_overlay/` adds these as nine files bind-mounted over `/opt/vllm/vllm`.
+They are generated by `vllm_overlay/build.py` from byte-identical image files
+and the MIT-licensed patches of the
+[GLM-5.3 One-Spark](https://github.com/gitcommit90/glm-5.3-one-spark) recipe
+(ddc28b11, which derives from Mia's AI Lab's recipe and upstream vLLM's
+`qwen3_dflash2.py`). Local changes: parameterised paths and the
+`DFLASH2-NQ-BLOCK` drafter block. `sitecustomize.py` refuses to start if any
+mounted file's hash differs.
+
+The drafter shares the target's FP8 LM head and embeddings. Its own KV stays
+BF16. Probabilistic draft sampling and standard rejection sampling are used,
+as in the One-Spark recipe.
+
+## Interaction with the jT predictor and residual streaming
+
+- **jT/EMA advance only on committed tokens.** A verify step stages K+1 rows
+  (the guaranteed first token and K drafts) in `RowLedger`. After rejection
+  sampling, `sampled()` commits `K + 1 - num_rejected` rows. Rejected drafts
+  never reach the predictor, because they are dropped from the ledger. The next
+  step must start at the committed position, or the runtime raises.
+- **Sampled-ahead stays correct for any K.** `commit(rows, next_token)` takes
+  the last emitted token, which is the bonus or corrected token after the
+  accepted prefix. It is the first input row of the next verify block.
+  `preforward` advances jT on that one guaranteed row before the forward pass,
+  and on no draft row. If the next step's first token or position differs, it
+  raises.
+- **Verify shape.** K+1 ≤ 8 rows stay on the MoE decode kernel
+  (`MoELayer(Bmax=8)`); prefill chunks above 8 rows use the prefill kernel, as
+  before. The plugin and the FP4 MLA spec allow MTP with 1 or 2 drafts, or
+  DFlash2 with 1 to 7 drafts. Under DFlash2 the DSA indexer runs its existing
+  flattened decode path (next_n = K+1, which MTP2's next_n = 3 already used).
+  The FP4 sparse attention processes queries in 16-row chunks.
+- **Residual streaming.** It is unchanged. A wider verify block activates up to
+  8 x (K+1) expert routes per layer per step. Cold routes run at the 1.5-bit
+  base, exactly as with MTP. Upgrades are selected from committed-token jT/EMA,
+  never from drafts.
+- **No MTP code path.** The speculator is DFlash, so the MTP model class is
+  never built. The target loader skips layer-45 tensors, as it did under MTP,
+  where only the MTP speculator read them. `prepare-nomtp` writes
+  `/data/fp8-backbone-nomtp`: symlinks into the unchanged backbone, plus an
+  index without layer 45. The MTP experts are then neither required nor read.
+  `config.json` keeps `num_nextn_predict_layers: 1`, because the loader's
+  layer-45 skip depends on it.
+
+## DFlash2 weights and licence
+
+The launcher downloads the drafter from Inco AI's repository at the pinned
+revision `bf582e4eacc1810f76656d1811693ff6c6737d2a` into `$NQ_FLASH_DATA/dflash2`
+and checks sha256 `b038e1d9…59dac` (weights) and `c4aeac01…12573` (config). The
+weights are never vendored or re-uploaded here. At that revision the model card
+states **CC BY-NC-ND 4.0** (research and evaluation; for commercial use,
+contact Inco AI). The repository's later head (6cc6c481, 2026-11-10) republished
+the same weight file under Apache-2.0. Check Inco's current terms yourself. This
+recipe makes no licensing claim on their behalf. The same pin is used by the
+One-Spark recipe, whose K sweep (structured / prose / code: K=4 48.6/28.8/37.7,
+K=5 53.5/29.9/40.1 tok/s on an EXL3 2.05-bpw target) is the only evidence for
+the K=5 default. That is a different target quantization and runtime, so the
+numbers will not transfer.
+
+## Files and provenance
+
+`tested-files.sha256.json` (`manifest.py write|check`) lists every staged file
+with its source and its status relative to the accepted sampled-ahead KLD run:
+
+- **unchanged** (byte-identical, from `../sampled_ahead_sentinel/`):
+  `runtime.py`, `startup_thp.py`, `startup_sentinel.py`, `packet_timing.py`,
+  `prewarm_mla.py`, `gdn_attn_initcheck.py`, `sparse_attn_indexer_kpool.py`,
+  `guard.py`, `resource_snapshot.py`, `thinking_on.jinja`;
+- **changed, so they differ from the accepted KLD run:**
+  - `sitecustomize.py`: new hashes, and no KLD capture hook;
+  - `nq_flash_plugin.py`: DFlash2 K ≤ 7;
+  - `jt_runtime.py`: the `spark_64K_U_3161_flat50` preset;
+  - `loader_memory_diagnostic.py`: the slot-total invariant comes from
+    `NQ_FLASH_EXPECTED_ACTIVE_SLOTS`, and the drafter's page cache is released;
+- **new:**
+  - `nq_flash_fp4_kv.py`: the image's file with the K limit widened;
+  - `u_distribution_3161_flat50.json`, `run_spark_dflash2.sh`, `budget.py`,
+    `prepare_nomtp.py` and `smoke.py`;
+  - the nine `vllm_overlay/files/**`.
+
+The runtime directory `$NQ_FLASH_DATA/dflash2-runtime` is mounted at the
+container path `/data/kld-sampled-ahead-sentinel`. Receipts from the unchanged
+modules land there without editing those modules. The MTP2-specific four-window
+KLD client, scorer and capture hook are not part of this variant.
+
+## What was checked
+
+All checks ran on an x86 host without GPUs:
+- **vLLM overlay.** `build.py` applied all three patchers cleanly to the files
+  extracted from the pinned arm64 image. The image's files are byte-identical to
+  upstream 487ecf187 plus `glm5next.patch`. The patched tree was imported on CPU
+  in an x86 vLLM container: the `DFlash2DraftModel` registry entry,
+  `DFlash2Speculator`, the Glm5Next `SupportsEagle3` mixin and the patched
+  `kv_cache_utils` all import.
+- **KV layout.** The patched grouping and memory functions ran on CPU. They
+  reproduce the accepted Spark log exactly (MTP2, 262,144 tokens: 12 x
+  162,201,600 + 12 x 16,727,040 B tensors, needed 1,729,643,520 B). With
+  DFlash2 at K=5 they give 38 blocks: drafter group at a 704-token block, padded
+  to the MLA page and riding MLA tensors 0 to 4; needed 2,022,887,680 B ≤ pool
+  2,077,560,320 B. The same holds for K=1 to 7.
+- **Drafter.** It downloaded at the pinned revision, the sha256 values match,
+  and the safetensors header has 1,171,080,448 BF16 parameters. Tensor names
+  match the model code (`fc`, `hidden_norm`, five layers with
+  `attention_conv`/`mlp_conv`, `candidate_selector`). It has no embedding or LM
+  head, so it shares the target's.
+- **Other.** Shell syntax and Python compilation; the jT preset, per-layer
+  allocation and fixed/floating split; `prepare_nomtp.py` on a stub backbone;
+  `smoke.py` against a local mock OpenAI server; stage plus manifest hash checks.
+
+Not checked: anything on a GPU. That includes FA2 for the drafter on SM121 (the
+image's FA2 has sm_80 SASS and PTX only, so it relies on PTX JIT), real
+acceptance on the NQ target, memory, speed and quality.

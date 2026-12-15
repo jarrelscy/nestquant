@@ -1,0 +1,147 @@
+{
+ "budget.py": {
+  "sha256": "baa050ed571364bdd7dd38c43bbbe174964312246a612c83be2ce5ab7b7967f6",
+  "source": "budget.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "gdn_attn_initcheck.py": {
+  "sha256": "13f45f77b6aefd801282cbe9300d8d292d520113599b6b7a2d6a60d6377f94f3",
+  "source": "../sampled_ahead_sentinel/gdn_attn_initcheck.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "guard.py": {
+  "sha256": "22a8e269193bde277168522cce08d4efc0967c13943f98b2a9aa02a9b304c49d",
+  "source": "../sampled_ahead_sentinel/guard.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "jt_runtime.py": {
+  "sha256": "6dcfcacf9fa82c4717d2ba92fbbd30bb4cb9bf13c9a4eafd64b8e44cf582ef16",
+  "source": "jt_runtime.py",
+  "vs_accepted_kld_run": "changed"
+ },
+ "loader_memory_diagnostic.py": {
+  "sha256": "bd524d0f217c5961af4b70cdaf701d6d953b6979b11588cd4c3e8e974a716782",
+  "source": "loader_memory_diagnostic.py",
+  "vs_accepted_kld_run": "changed"
+ },
+ "nq_flash_fp4_kv.py": {
+  "sha256": "b527c76074b7e8c9e5bef1f1d04d70f459d9c4b6ad79e3b8ffe87bc888101f1e",
+  "source": "nq_flash_fp4_kv.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "nq_flash_plugin.py": {
+  "sha256": "27a5c51389cd113f134139ae89fbcbcec033c9e004c61a4d7f6ee3cb97ee721d",
+  "source": "nq_flash_plugin.py",
+  "vs_accepted_kld_run": "changed"
+ },
+ "packet_timing.py": {
+  "sha256": "1119d77107272da87b3edcf335ac25dd77f522f0d770df5ad05bfa28bec1c3ec",
+  "source": "../sampled_ahead_sentinel/packet_timing.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "prepare_nomtp.py": {
+  "sha256": "2eca6249a8755850d2e201e5b014e63c65efeb9ef425f9b2b43a7d7d99ee93a4",
+  "source": "prepare_nomtp.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "prewarm_mla.py": {
+  "sha256": "c173bfd9c3a1d779f73a3254af66cb27288660875ffaa3cf7488360ad3aa56b0",
+  "source": "../sampled_ahead_sentinel/prewarm_mla.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "resource_snapshot.py": {
+  "sha256": "087cc6c901af5a1b6dbda82572e286b499638bb7b5b5e839fb41e9a0e72ebbd0",
+  "source": "../sampled_ahead_sentinel/resource_snapshot.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "run_spark_dflash2.sh": {
+  "sha256": "f41291f0249fbcfca703dc832a87964e47b7e3e14f38a845a97f3805a407e107",
+  "source": "run_spark_dflash2.sh",
+  "vs_accepted_kld_run": "new"
+ },
+ "runtime.py": {
+  "sha256": "49482ea7c50b0a1dd33f3867a6e01c0c98106f5fe650865e4f74146f880e8c24",
+  "source": "../sampled_ahead_sentinel/runtime.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "sitecustomize.py": {
+  "sha256": "18691ec654e50373755194fdbfa18168144adc5e1469b6cd1a7bf98956e3ccf4",
+  "source": "sitecustomize.py",
+  "vs_accepted_kld_run": "changed"
+ },
+ "smoke.py": {
+  "sha256": "bd76b618ac464a98fce0933b034a8b32d3a8731655ee0a3d87628f204a391512",
+  "source": "smoke.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "sparse_attn_indexer_kpool.py": {
+  "sha256": "62d88a567877c7f22e03dc2eaf860fbaed1b355486ae5c8d088a5cc6693b9758",
+  "source": "../sampled_ahead_sentinel/sparse_attn_indexer_kpool.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "startup_sentinel.py": {
+  "sha256": "20d2ab578bf7adf5cad6e12cd09d0d048dbd734c957001b8f3923733e83d13b5",
+  "source": "../sampled_ahead_sentinel/startup_sentinel.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "startup_thp.py": {
+  "sha256": "95978bb17276042589e0f0a5e354d961f0d5d79e19783235e6c0d56cff338bc9",
+  "source": "../sampled_ahead_sentinel/startup_thp.py",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "thinking_on.jinja": {
+  "sha256": "dc03a3da44f59706201531c4b88fa46bb7c8f141f4f98b67db870a42c1812eda",
+  "source": "../sampled_ahead_sentinel/thinking_on.jinja",
+  "vs_accepted_kld_run": "unchanged"
+ },
+ "u_distribution_3161_flat50.json": {
+  "sha256": "c6a7ddb1cf7287f41060f7838ef792d82b011b1a7b0946dcea68c2c3816b9467",
+  "source": "u_distribution_3161_flat50.json",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/model_executor/models/qwen3_dflash.py": {
+  "sha256": "40b3a4c7b8893fe92b9e291b566d763a2c6e29712f3a4d56d1a5b246d1815745",
+  "source": "vllm_overlay/files/model_executor/models/qwen3_dflash.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/model_executor/models/qwen3_dflash2.py": {
+  "sha256": "81e5294543d584644572e5de18a792a0987fc45d6b12df4be23941387beeba8b",
+  "source": "vllm_overlay/files/model_executor/models/qwen3_dflash2.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/model_executor/models/registry.py": {
+  "sha256": "72e2d1b1699726ee4570af28ef3f89b7afdb45bf138f122503298e5850044ad5",
+  "source": "vllm_overlay/files/model_executor/models/registry.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/models/glm5next/nvidia/model.py": {
+  "sha256": "1f85d17349573681a0d3b971bdb10bbd952898c8b3a2a1bf6fadbfaf092545db",
+  "source": "vllm_overlay/files/models/glm5next/nvidia/model.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/v1/core/kv_cache_utils.py": {
+  "sha256": "0bb6782b20767c96cb2f5606f41366db65f7e5055da53405c765055ce9dd7d40",
+  "source": "vllm_overlay/files/v1/core/kv_cache_utils.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/v1/worker/gpu/spec_decode/__init__.py": {
+  "sha256": "9d0949eb408f25e16d970c40aef8e921dbdace38dcc1e27d49587c841a63c230",
+  "source": "vllm_overlay/files/v1/worker/gpu/spec_decode/__init__.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash/utils.py": {
+  "sha256": "94106b29446769d71cd82297c7320715bcdefaea9b97341bc166ca3f14088690",
+  "source": "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash/utils.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash2/__init__.py": {
+  "sha256": "6c6ec57de9f82ef42d82760f144a4571cb16b3cd6de33aaa7aa9fd65e8ab1fa1",
+  "source": "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash2/__init__.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash2/speculator.py": {
+  "sha256": "d2f6662a4a27856c3331a598a12a44808c366a6317184441138aeeb99963ce48",
+  "source": "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash2/speculator.py",
+  "vs_accepted_kld_run": "new"
+ }
+}
