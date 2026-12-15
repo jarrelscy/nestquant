@@ -1,0 +1,38 @@
+{
+ "model_executor/models/qwen3_dflash.py": {
+  "pristine_sha256": "434246ec0423cb47035e5cde08eb398a6406a2f5ba3323fb45ed460926f270a5",
+  "sha256": "40b3a4c7b8893fe92b9e291b566d763a2c6e29712f3a4d56d1a5b246d1815745"
+ },
+ "model_executor/models/qwen3_dflash2.py": {
+  "pristine_sha256": null,
+  "sha256": "81e5294543d584644572e5de18a792a0987fc45d6b12df4be23941387beeba8b"
+ },
+ "model_executor/models/registry.py": {
+  "pristine_sha256": "396a63499bf71a5c316065a0b4f0b601dfceb3d4c40a195e6e3a1369928ddd90",
+  "sha256": "72e2d1b1699726ee4570af28ef3f89b7afdb45bf138f122503298e5850044ad5"
+ },
+ "models/glm5next/nvidia/model.py": {
+  "pristine_sha256": "40ac52d923e1c62de6e2344f9d5fdc9762bb49c71840f5fa7ee0f8b910ec9a7d",
+  "sha256": "1f85d17349573681a0d3b971bdb10bbd952898c8b3a2a1bf6fadbfaf092545db"
+ },
+ "v1/core/kv_cache_utils.py": {
+  "pristine_sha256": "f1c553daa9f214e03126fe30de9c89e764b0a5168464e66fd9f739e168ffffc7",
+  "sha256": "0bb6782b20767c96cb2f5606f41366db65f7e5055da53405c765055ce9dd7d40"
+ },
+ "v1/worker/gpu/spec_decode/__init__.py": {
+  "pristine_sha256": "5d53a1730458019f3f08b628194bd78ba09ecd697b40ba80d7b6f8f5f83a1879",
+  "sha256": "9d0949eb408f25e16d970c40aef8e921dbdace38dcc1e27d49587c841a63c230"
+ },
+ "v1/worker/gpu/spec_decode/dflash/utils.py": {
+  "pristine_sha256": "41a1f26c72f0f4c6150821a310632a09e0e76b252e24d4e1e0f47f62321f155d",
+  "sha256": "94106b29446769d71cd82297c7320715bcdefaea9b97341bc166ca3f14088690"
+ },
+ "v1/worker/gpu/spec_decode/dflash2/__init__.py": {
+  "pristine_sha256": null,
+  "sha256": "6c6ec57de9f82ef42d82760f144a4571cb16b3cd6de33aaa7aa9fd65e8ab1fa1"
+ },
+ "v1/worker/gpu/spec_decode/dflash2/speculator.py": {
+  "pristine_sha256": null,
+  "sha256": "d2f6662a4a27856c3331a598a12a44808c366a6317184441138aeeb99963ce48"
+ }
+}
