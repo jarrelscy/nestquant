@@ -1,8 +1,9 @@
 # GLM-5.3-Flash NestQuant + DFlash2 on one DGX Spark (experimental)
 
-> **Untested on Spark hardware.** Nothing in this directory has run on a GPU. No
-> speed, acceptance, KLD or SparkBench result is claimed. The first Spark attempt
-> (2026-12-18) has passed `fetch` and is in `prepare`; see [Spark attempts](#spark-attempts). The checks that were
+> **Experimental.** It has run on one DGX Spark (2026-12-18): it serves, passes
+> the short smoke checks and has measured decode speeds, but the memory guard can
+> stop it (see [Spark attempts](#spark-attempts)). No KLD or SparkBench result is
+> claimed. The checks that were
 > done are listed under [What was checked](#what-was-checked). The accepted
 > sampled-ahead KLD result (0.0901) and the readfirst SparkBench score (87.5) do
 > **not** apply to this variant.
@@ -38,7 +39,8 @@ This variant takes the accepted [sampled-ahead runtime](../sampled_ahead_sentine
   `HF_TOKEN` is optional, since both repositories are public.
 
 **Timing:** on an Enverge GB10 Spark, `docker pull` plus `fetch` took 30 minutes
-and left 171 GB in `$NQ_FLASH_DATA`. `prepare` has not been timed. `prepare` runs on CPU,
+and left 171 GB in `$NQ_FLASH_DATA`, `prepare` took 36 minutes, and `up` took
+7 to 10 minutes to "Application startup complete". `prepare` runs on CPU,
 one layer at a time, and writes about 115 GB; plan on 1 to 2 hours. If an MTP
 recipe already prepared this data directory, skip both steps: run `fetch` only
 for the drafter (it re-checks the checkpoint) and then `prepare-nomtp`, which
@@ -100,6 +102,10 @@ environment and never prints it. It checks:
 
 It writes one JSON summary and exits non-zero if any check fails. Use
 `--skip needle,tool` to skip checks.
+
+`tps.py` measures decode speed in more detail (prose, code and structured
+prompts, plus code after 16.8K tokens of context). It reads `VLLM_API_KEY`,
+appends each run to `tps_runs.jsonl` and resumes if rerun after a guard stop.
 
 ## Final configuration and memory budget
 
@@ -280,6 +286,29 @@ KLD client, scorer and capture hook are not part of this variant.
   write `REVISION` by hand, and continue with `prepare`.
 - `fetch` was rerun with the fix. It skipped the existing files, passed both
   hash checks, wrote `REVISION` and returned `dflash2/` to `user`.
+- Smoke test: health, Paris and `is_prime` pass. Speed at the server default
+  (temperature 0.7): prose 9.6 tok/s (mean accepted length 2.15 of 6), code
+  22.5 tok/s (5.15). The 60K needle and the tool call did not run: the memory
+  guard stopped the server during the needle prefill.
+- Decode speed (`tps.py`, c1, 512 tokens, `ignore_eos`, one server lifetime):
+
+  | Case | Prompt tokens | tok/s, temperature 0.7 (3 runs) | median | tok/s, temperature 0 | mean accepted length |
+  |---|---|---|---|---|---|
+  | Prose | 26 | 10.9, 13.4, 13.2 | 13.2 | 12.6 | 2.2 to 2.4 |
+  | Code | 29 | 17.9, 16.8, 18.1 | 17.9 | 19.4 | 3.0 to 3.4 |
+  | Structured JSON | 35 | 23.6, 27.0, 20.8 | 23.6 | 25.2 | 4.3 to 4.9 |
+  | Code after filler | 16,835 | 14.0, 15.4 | 14.7 | | 3.4 to 3.7 |
+
+  Prefill ran at about 115 tok/s (time to first token 145 s at 16.8K tokens).
+  Speed follows acceptance: structured output keeps most of the 5 drafts, prose
+  keeps about 1.3.
+- Memory guard: it stopped the server twice, both times on the pressure rule
+  (full PSI above 50% for 15 seconds), once during the 60K needle prefill and
+  once during a short code request. Available host memory stayed at 7.7 to
+  8.1 GiB, above both the 5 GiB and 4 GiB lines. The larger slot pool leaves
+  less page cache for streaming the remaining expert records, which is the
+  likely cause. Fewer slots or a lower `NQ_FLASH_FIXED_FRACTION` are the
+  levers to test next.
 
 ## What was checked
 
