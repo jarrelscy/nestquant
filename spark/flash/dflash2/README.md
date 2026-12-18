@@ -2,7 +2,7 @@
 
 > **Untested on Spark hardware.** Nothing in this directory has run on a GPU. No
 > speed, acceptance, KLD or SparkBench result is claimed. The first Spark attempt
-> (2026-12-18) got through `fetch` only; see [Spark attempts](#spark-attempts). The checks that were
+> (2026-12-18) has passed `fetch` and is in `prepare`; see [Spark attempts](#spark-attempts). The checks that were
 > done are listed under [What was checked](#what-was-checked). The accepted
 > sampled-ahead KLD result (0.0901) and the readfirst SparkBench score (87.5) do
 > **not** apply to this variant.
@@ -278,9 +278,13 @@ KLD client, scorer and capture hook are not part of this variant.
   `dflash2/` to the calling user. If you hit this on an older checkout, run
   `docker run --rm -v "$NQ_FLASH_DATA:/data" --entrypoint chown "$NQ_FLASH_IMAGE" -R "$(id -u):$(id -g)" /data/dflash2`,
   write `REVISION` by hand, and continue with `prepare`.
-- The instance stopped answering SSH soon after `prepare` was started, and two
-  reboots did not bring SSH back. The cause is unknown: there is no log from that
-  period. No GPU step has run yet.
+- The instance stopped answering SSH about one minute after the failed `fetch`,
+  before `prepare` started, and stayed unreachable until a second reboot from the
+  Enverge console (about two hours). The cause is unknown: there is no log from
+  that period. The 171 GB in `$NQ_FLASH_DATA` survived the reboots.
+- After the reboot, `fetch` was rerun with the fix. It skipped the existing files,
+  passed both hash checks, wrote `REVISION` and returned `dflash2/` to `user`.
+  `prepare` started at 21:44 UTC.
 
 ## What was checked
 
