@@ -1,7 +1,8 @@
 # GLM-5.3-Flash NestQuant + DFlash2 on one DGX Spark (experimental)
 
 > **Untested on Spark hardware.** Nothing in this directory has run on a GPU. No
-> speed, acceptance, KLD or SparkBench result is claimed. The checks that were
+> speed, acceptance, KLD or SparkBench result is claimed. The first Spark attempt
+> (2026-12-18) got through `fetch` only; see [Spark attempts](#spark-attempts). The checks that were
 > done are listed under [What was checked](#what-was-checked). The accepted
 > sampled-ahead KLD result (0.0901) and the readfirst SparkBench score (87.5) do
 > **not** apply to this variant.
@@ -36,8 +37,8 @@ This variant takes the accepted [sampled-ahead runtime](../sampled_ahead_sentine
 - `python3` (3.10 or later) on the host, and `VLLM_API_KEY` set privately.
   `HF_TOKEN` is optional, since both repositories are public.
 
-**Timing:** neither step was timed in this repository. `fetch` takes about
-184 GB / your bandwidth, roughly 25 minutes at 1 Gbit/s. `prepare` runs on CPU,
+**Timing:** on an Enverge GB10 Spark, `docker pull` plus `fetch` took 30 minutes
+and left 171 GB in `$NQ_FLASH_DATA`. `prepare` has not been timed. `prepare` runs on CPU,
 one layer at a time, and writes about 115 GB; plan on 1 to 2 hours. If an MTP
 recipe already prepared this data directory, skip both steps: run `fetch` only
 for the drafter (it re-checks the checkpoint) and then `prepare-nomtp`, which
@@ -266,6 +267,20 @@ The runtime directory `$NQ_FLASH_DATA/dflash2-runtime` is mounted at the
 container path `/data/kld-sampled-ahead-sentinel`. Receipts from the unchanged
 modules land there without editing those modules. The MTP2-specific four-window
 KLD client, scorer and capture hook are not part of this variant.
+
+## Spark attempts
+
+**2026-12-18, Enverge DGX Spark (GB10, aarch64, 116 GiB, 3.2 TB disk, ZFS ARC 4 GiB cap).**
+- `docker pull` and `fetch` finished in 30 minutes. Both drafter sha256 checks passed.
+- `fetch` then failed writing `dflash2/REVISION`. The download container runs as
+  root, so it created `dflash2/` as root, and the host shell could not write into
+  it. Fixed in 8b66a91: the file is now written by a container, which also returns
+  `dflash2/` to the calling user. If you hit this on an older checkout, run
+  `docker run --rm -v "$NQ_FLASH_DATA:/data" --entrypoint chown "$NQ_FLASH_IMAGE" -R "$(id -u):$(id -g)" /data/dflash2`,
+  write `REVISION` by hand, and continue with `prepare`.
+- The instance stopped answering SSH soon after `prepare` was started, and two
+  reboots did not bring SSH back. The cause is unknown: there is no log from that
+  period. No GPU step has run yet.
 
 ## What was checked
 
