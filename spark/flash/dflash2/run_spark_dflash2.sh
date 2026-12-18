@@ -33,7 +33,9 @@ case ${1:-help} in
    echo "$DFLASH2_WEIGHTS_SHA256  $DATA/dflash2/model.safetensors" | sha256sum -c -
    echo "$DFLASH2_CONFIG_SHA256  $DATA/dflash2/config.json" | sha256sum -c -
   fi
-  printf '%s@%s\n' "$DFLASH2_REPO" "$DFLASH2_REVISION" > "$DATA/dflash2/REVISION"
+  # The containers run as root, so /data/dflash2 is root-owned: write REVISION from a container and hand the
+  # drafter directory back to the calling user (a host-side write here fails under normal non-root Docker use).
+  docker run --rm "${common[@]}" -e REPO="$DFLASH2_REPO" -e REV="$DFLASH2_REVISION" -e OWNER="$(id -u):$(id -g)" --entrypoint bash "$IMAGE" -c 'printf "%s@%s\n" "$REPO" "$REV" > /data/dflash2/REVISION && chown -R "$OWNER" /data/dflash2'
   ;;
  prepare)
   # CPU-only, one layer at a time; do not run concurrently with serving on Spark.
