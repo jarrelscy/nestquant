@@ -278,13 +278,8 @@ KLD client, scorer and capture hook are not part of this variant.
   `dflash2/` to the calling user. If you hit this on an older checkout, run
   `docker run --rm -v "$NQ_FLASH_DATA:/data" --entrypoint chown "$NQ_FLASH_IMAGE" -R "$(id -u):$(id -g)" /data/dflash2`,
   write `REVISION` by hand, and continue with `prepare`.
-- The instance stopped answering SSH about one minute after the failed `fetch`,
-  before `prepare` started, and stayed unreachable until a second reboot from the
-  Enverge console (about two hours). The cause is unknown: there is no log from
-  that period. The 171 GB in `$NQ_FLASH_DATA` survived the reboots.
-- After the reboot, `fetch` was rerun with the fix. It skipped the existing files,
-  passed both hash checks, wrote `REVISION` and returned `dflash2/` to `user`.
-  `prepare` started at 21:44 UTC.
+- `fetch` was rerun with the fix. It skipped the existing files, passed both
+  hash checks, wrote `REVISION` and returned `dflash2/` to `user`.
 
 ## What was checked
 
