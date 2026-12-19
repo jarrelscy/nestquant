@@ -466,20 +466,40 @@ boot to boot (migration in 10 to 42% of samples), which is why tok/s moves
 between boots. The expert slot pool is ordinary shared memory (`VmPin: 0`), so
 compaction can move pages that the GPU is reading.
 
-On the Enverge Spark this cannot be fixed from inside the container: the host
-settings (`vm.compaction_proactiveness`, THP defrag, `vm.watermark_boost_factor`)
-are read-only in its LXC even with sudo, and pinning the slot pool with io_uring
-buffer registration fails because the locked-memory limit is 8 MiB.
-`NQ_CPP_PIN_SLOTS=1` (off) tries that pin and logs the failure; it is untested
-on a machine that allows it.
+The host settings (`vm.compaction_proactiveness`, THP defrag,
+`vm.watermark_boost_factor`) are read-only in the Enverge LXC even with sudo, and
+pinning the slot pool fails because the locked-memory limit is 8 MiB
+(`ENVERGE_REQUEST.md` at the repository root lists the settings and evidence).
+
+Fix (2026-12-19, default): `NQ_UNIFIED=0` keeps the slot pool in CUDA device
+memory, which compaction does not move. Records are read into 8 pinned staging
+buffers and copied to the slot (the executor's existing path). Same day, same
+sampler:
+
+| Slot pool | step p10 / p50 / p90 (ms) | steps > 220 ms | slow steps among steps with migration |
+|---|---|---|---|
+| host-mapped (`NQ_UNIFIED=1`, old default) | 145.2 / 157.7 / 234.8 | 202 of 733 | 271 of 384 |
+| device (`NQ_UNIFIED=0`) | 140.2 / 146.8 / 154.7 | 0 of 726 | 0 of 41 |
+
+KLD 0.0803 (baseline runs 0.0757 to 0.0802), smoke all pass.
 
 ### Limits
 
-- The 60K-token needle and the tool-call smoke check behave as before (the
-  needle does not fit; the tool-call answer lands in `reasoning_content`).
-- Boots: the memory guard stopped about one boot in three during the expert
-  pool fill (host available memory dips to 2 to 5 GiB for a few seconds). Retry
-  the boot. This happens with or without these changes.
+- The 60K-token needle does not fit in the 64K context.
+- Tool calls with thinking off: fixed. vLLM's glm45 reasoning parser treats a
+  request as thinking unless `chat_template_kwargs` says otherwise, so the answer
+  after a tool result landed in `reasoning_content`. The launcher now passes
+  `--default-chat-template-kwargs '{"enable_thinking":false}'` when
+  `NQ_THINKING=off` (`NQ_THINKING_OFF_KWARGS=0` drops it). Smoke passes the
+  tool-call case.
+- Boots: with the old host-mapped pool the memory guard stopped about one boot
+  in three during the pool fill. The container's page cache from mmap-reading
+  the resident layer files (~25 GB, not released by `POSIX_FADV_DONTNEED` on
+  ZFS) had to be reclaimed while the pool filled. Now: the layer files are read
+  without mmap (`NQ_CPP_LOAD_NOMMAP=1`), the container cap is 16g with the
+  device pool (40g with `NQ_UNIFIED=1`), and the device pool's memory is
+  committed 1 GiB at a time while waiting for host reclaim
+  (`NQ_CPP_POOL_PACE=1`). See the boot count below.
 - The first boot compiles the new kernels (about 2 to 3 minutes, cached in
   `$NQ_FLASH_DATA/build`).
 - Measured on one Spark with one prompt set; tok/s numbers are single runs.
