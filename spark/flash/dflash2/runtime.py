@@ -18,6 +18,12 @@ choices, same MoE inputs):
                          for the first n decode passes and fails on any difference beyond that.
   NQ_CPP_MAILBOX_SKIP=1  skip a layer's mailbox kernel when the executor has no operation in flight and no
                          row waiting to be applied for that layer (the kernel would be a no-op).
+  NQ_CPP_DROP_CACHE=1    a background thread calls posix_fadvise(DONTNEED) on the expert record file every
+                         NQ_CPP_DROP_CACHE_MS (default 20) ms. On the Spark's ZFS root, O_DIRECT record reads still
+                         fill the Linux page cache (~1.3 GB/s while decoding); inside the 40 GB container cap that
+                         drives continuous reclaim and periodic compaction, and page migration stalls the GPU
+                         (slow passes). Dropping the clean pages right away removes that churn. Data and timing
+                         of reads are unchanged (reads already miss the cache; re-reads go to the SSD).
   NQ_FLASH_DEFER_COMMIT=1  the sampler hook only starts non-blocking copies of the rejection-sampler
                          outputs; the committed-row predictor update runs after the drafter's proposal is
                          enqueued (plugin sample_tokens hook), or at the next begin(). Same rows, same next
@@ -116,10 +122,22 @@ class Runtime:
        lookahead_seconds=float(os.environ.get('NQ_FLASH_PREFETCH_SECONDS','0.1')))
   else:s.executor.apply(*s.pool.operations(),s.pool)
   s.started=True;s.drain();s.executor.io_stats("routing_metrics")
+  if _flag('NQ_CPP_DROP_CACHE'):s.start_cache_dropper()
   print(json.dumps({'nq_flash':'ready','active_slots':nactive,'spare_slots':spares,'fixed':s.predictor.n_fixed,'fixed_per_layer':s.predictor.fixed_counts,'fixed_ranking':'fixed_set.json:score','fixed_ids':{str(L):ids.tolist() for L,ids in zip(s.predictor.layers,s.predictor.fixed_ids)},'floating_slots':nactive-s.predictor.n_fixed,
         'record_bytes':s.executor.rb,'host_mapped_slots':s.executor.unified,
         'slot_bytes':(nactive+spares)*s.executor.rb,'predictor_bytes':sum(p.numel()*p.element_size() for p in s.predictor.net.model.parameters()),
         'cpp_hook':s.hook,'cpp_mailbox_skip':s.mb_skip,'defer_commit':s.defer}),flush=True)
+ def start_cache_dropper(s):
+  import threading
+  path=os.path.join(os.environ['NQ_REPACK'],'rank0.bin');fd=os.open(path,os.O_RDONLY);ms=float(os.environ.get('NQ_CPP_DROP_CACHE_MS','20'))
+  s.drop_stats={'calls':0,'seconds':0.}
+  def loop():
+   while True:
+    time.sleep(ms/1000.);t=time.perf_counter()
+    os.posix_fadvise(fd,0,0,os.POSIX_FADV_DONTNEED)
+    s.drop_stats['calls']+=1;s.drop_stats['seconds']+=time.perf_counter()-t
+  threading.Thread(target=loop,name='nq-cpp-drop-cache',daemon=True).start()
+  print(json.dumps({'nq_cpp_drop_cache':'started','file':path,'interval_ms':ms}),flush=True)
  def poll(s):
   s.executor.poll(s.pool)
   if s.prefetch is not None:s.prefetch.pump()
