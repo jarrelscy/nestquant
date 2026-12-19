@@ -135,7 +135,7 @@ alive || log "WARNING: container not running at end of tests (guard stop or cras
 cp "$RUN/guard/host-memory-guard.json" "$RD/" 2>/dev/null
 teardown; log "torn down"
 if ls "$RUN"/output/confirmation-*/decode.f32 >/dev/null 2>&1; then
-  docker run --rm --cpus 4 --memory 4g -v "$RUN/output:/o" -v "$HERE/pack_kld.py:/pack_kld.py:ro" --entrypoint python "$IMAGE" /pack_kld.py /o > "$RD/pack.out" 2>&1
+  docker run --rm --cpus 4 --memory 4g -v "$RUN/output:/o" -v "$HERE/pack_kld.py:/pack_kld.py:ro" --entrypoint python "$IMAGE" /pack_kld.py /o $(id -u) $(id -g) > "$RD/pack.out" 2>&1
   for f in "$RUN"/output/confirmation-*/decode.f16; do zstd -q -T8 -3 --rm "$f"; done
   cp "$RUN/kld-status.json" "$RD/" 2>/dev/null
 fi
