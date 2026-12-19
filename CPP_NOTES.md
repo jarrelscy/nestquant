@@ -106,6 +106,29 @@ still ~11 GB. e2e.sh retries guard-stopped boots (up to 3); `bench_serve.sh` doe
 (`NQ_CONTAINER_MEM=36g`, test runs mem36a/b) did not help: one boot bottomed out at 4.14 GiB (just above the kill
 line), the other was stopped at 2.04 GiB, so the launcher default (40g) is unchanged. This happens with and without the changes in this branch.
 
+## 3c. Fixes, round 2 (2026-12-19 evening)
+
+**Slow passes: fixed by moving the expert slot pool to device memory (`NQ_UNIFIED=0`, launcher default).**
+- Diagnosis: host compaction is proactive (`compact_daemon_migrate_scanned` 25.9 G of 29.8 G scanned;
+  `pgmigrate_success` 565 M, `pgmigrate_fail` 1.64 G). In the server process the 25.7 GB slot pool is the only large
+  movable region (shmem `/dev/zero` mapping, `VmPin 0`); anonymous memory is 4.7 GB, of which AnonHugePages 0.34 GB,
+  so THP (a/b of the task) has little to act on and was not pursued.
+- With `NQ_UNIFIED=0` the executor keeps the slots in a CUDA device allocation (driver-owned, not on the LRU, not
+  migratable by compaction) and reads each record through 8 pinned staging buffers plus one H2D copy (the
+  executor's existing non-unified path; no format, slot or policy change).
+- Same day, same sampler, final kernels: host-mapped pool (x0def) steps p10/p25/p50/p75/p90 145.2/149.3/157.7/221.8/
+  234.8 ms, 202 of 733 steps > 220 ms, 271 of the 384 steps with migration were slow; device pool (x1unif0)
+  140.2/143.0/146.8/150.6/154.7 ms, 0 of 726 steps > 220 ms, 41 steps with migration, none slow. Median step 146.8 ms
+  (vs 149.3 ms best host-mapped run): device memory also reads faster.
+- Gates (x1unif0): KLD 0.0803 (baseline 0.0757-0.0802); smoke all pass (tool call included, see below).
+- `ENVERGE_REQUEST.md` lists the host settings and evidence (no longer needed for the default configuration).
+
+**Tool-call smoke check: fixed in the launcher.** vLLM's glm45 parser (`Glm47MoeParser`) starts in reasoning state
+unless the request's `chat_template_kwargs` say `enable_thinking: false`; a request without kwargs (smoke's second
+turn after the tool result) put the whole answer in `reasoning`. With thinking off the launcher now passes
+`--default-chat-template-kwargs '{"enable_thinking":false}'` (`NQ_THINKING_OFF_KWARGS=1`). Checked on the live server
+(same answer moves to `content`) and in x0def/x1unif0: smoke `all_pass: true` (needle skipped).
+
 ## 4. Host-side items (`spark/flash/dflash2/runtime.py`, `jt_runtime.py`, `nq_flash_plugin.py`)
 
 - `NQ_CPP_HOOK=1`: decode passes (<= 8 rows) do the MoE input casts (x->fp16, weights->fp16, ids->int64) and the
