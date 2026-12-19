@@ -18,7 +18,7 @@ log "bench start $LABEL"
 PLAYWRIGHT_BROWSERS_PATH=/data/Jarrel/nq-flash-sparkbench/browsers /home/jarrelscy/spark-bench-venv/bin/python -u spark_bench.py eval --endpoint http://127.0.0.1:18975/v1 \
   --model glm-5.3-flash-nq --label "$LABEL" \
   --topology single-dgx-spark-gb10 --parallelism TP1 \
-  --spec-decode dflash2-k5-probabilistic --repeats 2 --temperature 0.7 \
+  --spec-decode "${SPEC_LABEL:-dflash2-k5-probabilistic}" --repeats 2 --temperature 0.7 \
   --thinking off --uncapped --tier challenge --skip-throughput \
   --timeout 7200 --out-dir $D/results_cpp \
   --notes "$NOTES" >> $D/sparkbench_challenge_cpp.log 2>&1
