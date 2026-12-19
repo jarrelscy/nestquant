@@ -99,4 +99,13 @@ def install():
   output=original_sample(self,*a,**kw)
   RT.sampled(num_rejected=output[2],num_sampled=output[1],sampled_token_ids=output[0].sampled_token_ids);return output
  GPUModelRunner.sample=sample
+ # NQ_FLASH_DEFER_COMMIT=1: committed-row predictor update after the drafter's proposal is enqueued
+ # (the next forward's begin() also flushes it first). A no-op when the flag is off.
+ original_sample_tokens=GPUModelRunner.sample_tokens
+ @functools.wraps(original_sample_tokens)
+ def sample_tokens(self,*a,**kw):
+  output=original_sample_tokens(self,*a,**kw)
+  if RT.defer:RT.flush_sampled()
+  return output
+ GPUModelRunner.sample_tokens=sample_tokens
  Fp8Config._nq_flash_installed=True

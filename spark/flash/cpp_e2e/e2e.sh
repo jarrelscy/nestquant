@@ -62,7 +62,7 @@ PY
 mkdir -p "$RUN/tokens" "$RUN/output" "$RUN/prof" "$RUN/guard"; cp "$HOME/cpp/lead/kld/tokens/"*.tokens.npy "$RUN/tokens/"
 # Server code from the snapshot: whole sm120 dir, and spark/flash modules not staged by the recipe.
 DOCK="-v $RD/src/sm120:/nq/sm120:ro -v $RUN/nq_spark_kld.py:/diag/nq_spark_kld.py:ro"
-for f in "$RD/src/spark/flash/"*.py; do b=$(basename "$f")
+for f in "$RD/src/spark/flash/"*.py "$RD/src/spark/flash/"*.cu; do [[ -f $f ]] || continue; b=$(basename "$f")
   case $b in nq_flash_runtime.py|jt_runtime.py|nq_flash_plugin.py|nq_flash_fp4_kv.py) ;; *) DOCK+=" -v $f:/nq/spark/flash/$b:ro";; esac; done
 [[ ${E2E_MOUNT_STREAMING:-0} == 1 ]] && DOCK+=" -v $RD/src/streaming:/nq/streaming:ro"
 if [[ ${E2E_BUILD:-} == served ]]; then BUILD=served; else
@@ -109,6 +109,14 @@ if [[ $STEPS == *,smoke,* ]] && alive; then log smoke
   cp "$RUN"/smoke-*.json "$RD/" 2>/dev/null; fi
 if [[ $STEPS == *,kld,* ]] && alive; then log kld
   timeout 5400 docker exec "$NAME" python /data/kld-sampled-ahead-sentinel/kld_client.py > "$RD/kld.out" 2>&1; log "kld exit $?"; fi
+if [[ $STEPS == *,hold,* ]] && alive; then
+  # Keep serving (e.g. for SparkBench from gpu-host through a tunnel) until ~/cpp/lead/hold.release exists or
+  # E2E_HOLD_MAX seconds pass; log the routing stats every 2 s meanwhile.
+  log "hold start (release: touch ~/cpp/lead/hold.release)"; rm -f "$HOME/cpp/lead/hold.release"; touch "$RD/HOLDING"; H0=$(date +%s)
+  while alive && [[ ! -f $HOME/cpp/lead/hold.release ]] && (( $(date +%s) - H0 < ${E2E_HOLD_MAX:-21600} )); do
+    [[ -f $RUN/routing.json ]] && python3 -c 'import json,sys,time;d=json.load(open(sys.argv[1]));print(json.dumps({"t":time.time(),"routing":d}))' "$RUN/routing.json" >> "$RD/routing-log.jsonl" 2>/dev/null
+    sleep 2; done
+  rm -f "$RD/HOLDING"; log "hold end"; fi
 alive || log "WARNING: container not running at end of tests (guard stop or crash)"
 cp "$RUN/guard/host-memory-guard.json" "$RD/" 2>/dev/null
 teardown; log "torn down"

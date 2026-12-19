@@ -182,6 +182,48 @@ def initial_expert_pools(manifest, layers, budgets, fixed_counts):
     return defaults, fixed_ids
 
 
+class BatchedFloatingSets:
+    """The release FloatingSet / FixedSetPolicy of all 42 MoE layers as [42,288] arrays.
+
+    Same float64 arithmetic as the per-layer policies, and the same pool: the
+    reference keeps the first quota non-fixed experts of
+    lexsort((~cur, -priority)) (priority descending, then already-loaded, then
+    lower expert id); here the quota-th best priority is a threshold, everything
+    above it is kept and ties at it are filled in that same order. Checked
+    bitwise against the per-layer policies (cur and EMA state every row,
+    including forced ties). NQ_FLASH_BATCHED_POLICY=1 enables it (default 0 keeps the
+    per-layer objects).
+    """
+    def __init__(self,budgets,defaults,fixed_ids,mix=.5,hm=4.,G=8,half_life=64.):
+        L=len(budgets);self.mix,self.hm,self.G=mix,hm,G
+        self.a=0.5**(1.0/half_life)
+        self.cur=np.zeros((L,288),bool);self.fixed=np.zeros((L,288),bool)
+        for i,(n,d,f) in enumerate(zip(budgets,defaults,fixed_ids)):
+            f=np.asarray(f,np.int64);d=np.asarray(d[:n],np.int64)
+            if f.ndim!=1 or len(np.unique(f))!=len(f) or np.any((f<0)|(f>=288)):raise ValueError('Invalid fixed expert IDs')
+            if not 0<=len(f)<n<=288:raise ValueError('Fixed experts must leave at least one floating slot')
+            self.cur[i,d]=True;self.fixed[i,f]=True
+            if not np.all(self.cur[i,f]):raise ValueError('Initial pool must contain all fixed experts')
+        self.quota=np.asarray(budgets,np.int64)-self.fixed.sum(1)
+        self.state=np.zeros((L,288));self.t=0;self.rows=np.arange(L)[:,None]
+    def before_row(self,block_prev):
+        if not (self.t and self.t%self.G==0):return
+        score=(1-self.mix)*self.state/np.maximum(self.state.sum(-1,keepdims=True),1e-30)+self.mix*np.asarray(block_prev,np.float64)
+        priority=score*np.where(self.cur,1+self.hm,1.0)
+        cand=np.where(self.fixed,-np.inf,priority)   # priorities are >= 0; fixed IDs are never candidates
+        thr=-np.take_along_axis(np.sort(-cand,axis=-1),(self.quota-1)[:,None],axis=-1)
+        above=cand>thr;eq=(cand==thr)&~self.fixed
+        need=(self.quota-above.sum(1))[:,None]
+        eq_cur=eq&self.cur;eq_new=eq&~self.cur
+        rank=np.where(eq_cur,np.cumsum(eq_cur,1),np.cumsum(eq_new,1)+eq_cur.sum(1,keepdims=True))
+        self.cur=self.fixed|above|(eq&(rank<=need))
+    def after_row(self,ids,w,xn):
+        st=np.zeros_like(self.state)
+        np.add.at(st,(np.broadcast_to(self.rows,np.shape(ids)),np.asarray(ids,np.int64)),
+                  np.asarray(w,np.float64)**2*np.asarray(xn,np.float64)[:,None])
+        self.state*=self.a;self.state+=st;self.t+=1
+
+
 class CommittedPredictor:
     def __init__(self,root,preset='spark_128K',device='cuda',dtype=torch.float16,n_fixed=0,fixed_fraction=None):
         root=Path(root);pd=root/'serving/predictor'
@@ -211,18 +253,31 @@ class CommittedPredictor:
         self.trace_request=getattr(self,"trace_request",-1)+1
         self.net.reset();self.t=0;self.prepared_t=-1;self.block=None;self.ahead=None;self.ahead_started=False
         self.previous_ids=np.zeros((42,8),np.int64);self.previous_q=np.zeros((42,8),np.float32)
-        if getattr(self,'n_fixed',0):
+        if os.environ.get('NQ_FLASH_BATCHED_POLICY','0')=='1':
+            self.batched=BatchedFloatingSets([self.budgets[L] for L in self.layers],self.defaults,
+                                             self.fixed_ids if getattr(self,'n_fixed',0) else [np.empty(0,np.int64)]*len(self.layers),**self.parameters)
+            self.policies=None
+        elif getattr(self,'n_fixed',0):
             from fixed_policy import FixedSetPolicy
+            self.batched=None
             self.policies=[FixedSetPolicy(self.policy_cls,self.budgets[L],d,f) for L,d,f in zip(self.layers,self.defaults,self.fixed_ids)]
         else:
+            self.batched=None
             self.policies=[self.policy_cls(self.budgets[L],d) for L,d in zip(self.layers,self.defaults)]
         self.prepare()
 
+    def pool(self):
+        return self.batched.cur.copy() if self.batched is not None else np.stack([p.cur for p in self.policies])
+
     def prepare(self):
         if self.prepared_t!=self.t:
-            for i,p in enumerate(self.policies):p.before_row(None if self.block is None else self.block[i])
+            if self.batched is not None:
+                if self.block is not None:self.batched.before_row(self.block)
+                elif self.batched.t and self.batched.t%self.batched.G==0:raise ValueError('Missing jT block for refresh')
+            else:
+                for i,p in enumerate(self.policies):p.before_row(None if self.block is None else self.block[i])
             self.prepared_t=self.t
-        return np.stack([p.cur for p in self.policies])
+        return self.pool()
 
     def preforward(self, token, position):
         """Advance only the guaranteed first target row, never draft rows."""
@@ -243,7 +298,7 @@ class CommittedPredictor:
 
         Does not apply a second hysteresis or change FloatingSet membership.
         """
-        ema=np.stack([p.state for p in self.policies])
+        ema=self.batched.state if self.batched is not None else np.stack([p.state for p in self.policies])
         shares=ema/np.maximum(ema.sum(-1,keepdims=True),1e-30)
         block=np.zeros_like(shares) if self.block is None else self.block
         mix=getattr(self,"parameters",{}).get("mix",.5)
@@ -252,7 +307,7 @@ class CommittedPredictor:
     def commit(self,rows,next_token=None):
         if not rows:
             if self.ahead is not None or next_token is not None:raise ValueError('No committed first row')
-            return np.stack([p.cur for p in self.policies])
+            return self.pool()
         next_block=None
         for start in range(0,len(rows),128):
             chunk=rows[start:start+128]
@@ -283,10 +338,12 @@ class CommittedPredictor:
                 pos,token,ids,w,xn=row
                 if pos!=self.t:raise ValueError(f'Predictor row {pos} != committed clock {self.t}')
                 self.prepare()
-                for i,p in enumerate(self.policies):p.after_row(ids[i],w[i],xn[i])
+                if self.batched is not None:self.batched.after_row(ids,w,xn)
+                else:
+                    for i,p in enumerate(self.policies):p.after_row(ids[i],w[i],xn[i])
                 self.block=block;self.t+=1
         if next_block is not None:
             self.block=next_block;self.ahead=(self.t,int(next_token),next_block)
             self.ahead_started=False
             return self.prepare()
-        return np.stack([p.cur for p in self.policies])
+        return self.pool()

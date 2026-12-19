@@ -12,8 +12,8 @@ import hashlib,json,pathlib,re,sys
 HERE=pathlib.Path(__file__).resolve().parent
 SA=HERE.parent/'sampled_ahead_sentinel'
 UNCHANGED=['startup_thp.py','startup_sentinel.py','packet_timing.py','prewarm_mla.py','gdn_attn_initcheck.py',
-           'runtime.py','guard.py','resource_snapshot.py','thinking_on.jinja']
-CHANGED=['sitecustomize.py','sparse_attn_indexer_kpool.py','nq_flash_plugin.py','jt_runtime.py','loader_memory_diagnostic.py']
+           'guard.py','resource_snapshot.py','thinking_on.jinja']
+CHANGED=['sitecustomize.py','sparse_attn_indexer_kpool.py','nq_flash_plugin.py','jt_runtime.py','loader_memory_diagnostic.py','runtime.py']
 NEW=['nq_flash_fp4_kv.py','u_distribution_3161_flat50.json','run_spark_dflash2.sh','budget.py','prepare_nomtp.py','smoke.py']
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 
