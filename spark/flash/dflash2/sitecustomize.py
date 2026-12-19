@@ -40,6 +40,10 @@ def _patch_runner(module):
     for name,m in [('nq_flash_runtime',nq_flash_runtime),('jt_runtime',jt_runtime),('nq_flash_plugin',nq_flash_plugin)]:
         if hashlib.sha256(pathlib.Path(m.__file__).read_bytes()).hexdigest()!=expected[name]:os._exit(78)
     _original_patch_runner(module)
+    if os.environ.get('NQ_BF16_SMALLM')=='1':
+        # small-M BF16 GEMM kernels for decode (default off; spark/flash/bf16_smallm/CPP_NOTES.md)
+        from bf16_smallm import nq_bf16_smallm
+        nq_bf16_smallm.install()
     import packet_timing
     packet_timing.install(nq_flash_runtime,jt_runtime,str(out))
 loader_memory_diagnostic.patch_runner=_patch_runner

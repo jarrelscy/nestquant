@@ -55,7 +55,7 @@
   "vs_accepted_kld_run": "unchanged"
  },
  "run_spark_dflash2.sh": {
-  "sha256": "615a562e00cabb0ce892df5ea2bc793dfa08098697aa29ca679ae75365507686",
+  "sha256": "25dee4e278d1255ccbce2907ea77a28b625b73e7a3cd64573b553858fe4296ad",
   "source": "run_spark_dflash2.sh",
   "vs_accepted_kld_run": "new"
  },
@@ -65,7 +65,7 @@
   "vs_accepted_kld_run": "unchanged"
  },
  "sitecustomize.py": {
-  "sha256": "2600faf49a76a822613145974f6cefcd708d37392fa16babb0e195e02e5fbbea",
+  "sha256": "710aeae70c102b486385b8594e80c23d68b729ad3f4b01613a06426a6ded790f",
   "source": "sitecustomize.py",
   "vs_accepted_kld_run": "changed"
  },
@@ -142,6 +142,21 @@
  "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash2/speculator.py": {
   "sha256": "2c55b4f7ee982869bee76c1d7dbb92534ecae06bf441e45129af3f58647f46ec",
   "source": "vllm_overlay/files/v1/worker/gpu/spec_decode/dflash2/speculator.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "bf16_smallm/smallm.cu": {
+  "sha256": "1b52b56dced69425b325d2d35f1b57ecfab36f99ec3c7c5ce8b0d21a3c07fef6",
+  "source": "../bf16_smallm/smallm.cu",
+  "vs_accepted_kld_run": "new"
+ },
+ "bf16_smallm/smallm.py": {
+  "sha256": "7649befeb7a493c7250c4bcad4b6179872f89fd4330ea65da88ef9eaedacccd6",
+  "source": "../bf16_smallm/smallm.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "bf16_smallm/nq_bf16_smallm.py": {
+  "sha256": "0d206df9acafa9cdb8459d69c17f65f416249409afbd5dc3a7b9107061934164",
+  "source": "../bf16_smallm/nq_bf16_smallm.py",
   "vs_accepted_kld_run": "new"
  }
 }
