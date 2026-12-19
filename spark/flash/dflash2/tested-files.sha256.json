@@ -80,7 +80,7 @@
   "vs_accepted_kld_run": "unchanged"
  },
  "run_spark_dflash2.sh": {
-  "sha256": "6b65060d7cf2be19c2751d45ac8c5e762bb3cda9b011a50504fa0bbfdc610138",
+  "sha256": "e9693db17031a9614db7df9928fef91da9bc884d02748d7d3d3b3588c6586023",
   "source": "run_spark_dflash2.sh",
   "vs_accepted_kld_run": "new"
  },
@@ -93,6 +93,26 @@
   "sha256": "5280d2fda233ca71798cea386fdb65bbc03eb1e992ea84816b7f490cd771fac3",
   "source": "sitecustomize.py",
   "vs_accepted_kld_run": "changed"
+ },
+ "sm120/moe.py": {
+  "sha256": "a2362c6428cb9452dcf9b5c7797e713413548c0b93821e205f830a2f007e34f9",
+  "source": "../../../sm120/moe.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "sm120/moeb/build_b.py": {
+  "sha256": "c916386945e9aa9e9e027f5aa1c1ab9387c905766cb5e036d47585260df323f1",
+  "source": "../../../sm120/moeb/build_b.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "sm120/moeb/moe_b.py": {
+  "sha256": "a860727104aefb8f95fbeadfbe588c3add41e370480c9891315aed051ba05236",
+  "source": "../../../sm120/moeb/moe_b.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "sm120/moeb/nqmoe_b.cu": {
+  "sha256": "4443d2015a1a3276f50d73bc2ede5c79d9f5161ddcc1791b571fce2f69d2512d",
+  "source": "../../../sm120/moeb/nqmoe_b.cu",
+  "vs_accepted_kld_run": "new"
  },
  "smoke.py": {
   "sha256": "b16cf3d298f10e177b31fd17acc1d045ce3f38089a223f9449891c20abc7301b",
