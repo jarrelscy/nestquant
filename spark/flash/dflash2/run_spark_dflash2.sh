@@ -77,11 +77,16 @@ CHECK_MEMORY
   vmounts=()
   while IFS= read -r rel; do vmounts+=(-v "$RUN/vllm_overlay/files/$rel:/opt/vllm/vllm/$rel:ro"); done < <(cd "$RUN/vllm_overlay/files" && find . -type f -name '*.py' | sed 's#^\./##' | sort)
   mkdir -p "$DATA/cache" "$DATA/dflash2-startup-cache/torchinductor_root"
-  # Cap the container's host memory (not GPU allocations, which memcg does not charge) so its page cache
-  # (~24 GB of weight/expert file reads) is reclaimed inside the cgroup while the ~27 GB expert shmem pool
-  # fills. Without it host available memory fell below guard.py's 4 GiB kill threshold during boot
-  # (two of three DFlash2 boots killed); with 40g the boot bottomed out near 8 GiB. NQ_CONTAINER_MEM= disables.
-  cmem=${NQ_CONTAINER_MEM-40g}; memargs=(); [[ -n $cmem ]] && memargs=(--memory "$cmem" --memory-swap "$cmem")
+  # Expert slot pool placement (2026-12-19): NQ_UNIFIED=0 (default) puts the 26 GB slot pool in CUDA device memory
+  # and reads records through 8 pinned staging buffers. With NQ_UNIFIED=1 (previous default) the pool is host-mapped
+  # shared memory that the host's memory compaction migrates while the GPU reads it, which made some decode steps
+  # 2-3x slower. Device memory is not charged to the container's memory cgroup, so the cap below only has to hold the
+  # process (~6-8 GB) plus page cache: 16g keeps the weight-file page cache small, which is what the pool fill had
+  # to reclaim under the memory guard (it was ~24 GB with 40g). Use NQ_CONTAINER_MEM=40g with NQ_UNIFIED=1.
+  # NQ_CONTAINER_MEM= disables the cap.
+  unified=${NQ_UNIFIED:-0}; [[ $unified =~ ^[01]$ ]] || { echo 'NQ_UNIFIED must be 0 or 1.' >&2; exit 1; }
+  if [[ $unified == 1 ]]; then cdef=40g; else cdef=16g; fi
+  cmem=${NQ_CONTAINER_MEM-$cdef}; memargs=(); [[ -n $cmem ]] && memargs=(--memory "$cmem" --memory-swap "$cmem")
   docker run -d --name "$NAME" "${memargs[@]}" "${thinking_mount[@]}" "${vmounts[@]}" \
    -v "$RUN:/data/kld-sampled-ahead-sentinel" \
    -v "$RUN/startup_sentinel.py:/diag/startup_sentinel.py:ro" -v "$RUN/sparse_attn_indexer_kpool.py:/opt/vllm/vllm/model_executor/layers/sparse_attn_indexer_kpool.py:ro" -v "$RUN/packet_timing.py:/diag/packet_timing.py:ro" -v "$RUN/loader_memory_diagnostic.py:/diag/loader_memory_diagnostic.py:ro" -v "$RUN/prewarm_mla.py:/diag/prewarm_mla.py:ro" -v "$RUN/startup_thp.py:/diag/startup_thp.py:ro" -v "$RUN/sitecustomize.py:/diag/sitecustomize.py:ro" \
@@ -94,7 +99,7 @@ CHECK_MEMORY
    -v "$DATA/dflash2-startup-cache/torchinductor_root:/tmp/torchinductor_root" -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_root "${common[@]}" --gpus all -p "127.0.0.1:${NQ_PORT:-8001}:8000" \
    -e PYTHONPATH=/diag:/nq/spark/flash -v /proc/spl/kstat/zfs/arcstats:/diag-host-arcstats:ro -e NQ_PUBLICATION_OBSERVER=/data/kld-sampled-ahead-sentinel/publication.jsonl -e VLLM_API_KEY -e TORCH_CUDA_ARCH_LIST=12.1a -e MAX_JOBS=2 -e OMP_NUM_THREADS=4 \
    -e NQ_FLASH_MODEL=/data/fp8-backbone-nomtp -e NQ_REPACK=/data/repack-tp1 -e NQ_BUILD=/data/build -e NQ_DFLASH2_DIR=/data/dflash2 \
-   -e NQ_FLASH_PRESET="$PRESET" -e NQ_FLASH_EXPECTED_ACTIVE_SLOTS="$ACTIVE_SLOTS" -e NQ_UNIFIED=1 -e NQ_FLASH_SPARE_SLOTS=8 \
+   -e NQ_FLASH_PRESET="$PRESET" -e NQ_FLASH_EXPECTED_ACTIVE_SLOTS="$ACTIVE_SLOTS" -e NQ_UNIFIED="$unified" -e NQ_CPP_LOAD_NOMMAP="${NQ_CPP_LOAD_NOMMAP:-1}" -e NQ_FLASH_SPARE_SLOTS=8 \
    -e NQ_FLASH_PREFETCH=throughput -e NQ_FLASH_PREFETCH_MAX_PENDING=64 \
    -e NQ_FLASH_PREFETCH_MAX_DEMOTIONS=32 -e NQ_FLASH_PREFETCH_SECONDS=0.1 \
    -e NQ_FLASH_WAIT_FOR_UPGRADES=0 \
