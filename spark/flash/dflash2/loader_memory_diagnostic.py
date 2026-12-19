@@ -75,6 +75,43 @@ def release_loaded_file_cache():
         finally:os.close(fd)
     print(json.dumps({'nq_loaded_file_cache_release':True,'files':count,'file_bytes':total,'before':before,'after':snapshot(),'time':time.time()}),flush=True)
 
+def _host_available():
+    """Host available memory as the memory guard reads it (ZFS arcstats), else MemAvailable."""
+    try:
+        for line in open('/proc/spl/kstat/zfs/arcstats'):
+            f=line.split()
+            if len(f)==3 and f[0]=='memory_available_bytes':return int(f[2])
+    except OSError:pass
+    for line in open('/proc/meminfo'):
+        if line.startswith('MemAvailable:'):return int(line.split()[1])*1024
+    return None
+
+
+def pace_pool_reclaim(device):
+    """NQ_CPP_POOL_PACE=1 (device slot pool only): before the ~26 GB pool allocation, commit the same amount of device
+    memory 1 GiB at a time, waiting after each GiB until host available memory is back above NQ_CPP_POOL_PACE_FLOOR_GB
+    (default 7), then free it. On GB10 device memory comes from host RAM, so a single 26 GB allocation makes the kernel
+    reclaim page cache faster than it can and host available memory dipped to 4.9 GiB (guard kills below 4). Pacing
+    lets reclaim keep up; the pool allocation that follows finds the memory free. No effect on what is allocated."""
+    import os,torch
+    if os.environ.get('NQ_CPP_POOL_PACE','0')!='1' or os.environ.get('NQ_UNIFIED','1')!='0':return
+    total=int(float(os.environ.get('NQ_CPP_POOL_PACE_GB','26.5'))*2**30);floor=float(os.environ.get('NQ_CPP_POOL_PACE_FLOOR_GB','7'))*2**30
+    chunk=1<<30;held=[];waited=0.0;low=None;t0=time.time()
+    try:
+        while len(held)*chunk<total:
+            b=torch.empty(chunk,dtype=torch.uint8,device=device);b.zero_();torch.cuda.synchronize();held.append(b)
+            for _ in range(100):
+                a=_host_available()
+                if a is None:break
+                low=a if low is None else min(low,a)
+                if a>=floor:break
+                time.sleep(0.1);waited+=0.1
+    finally:
+        del held;torch.cuda.empty_cache()
+    print(json.dumps({'nq_pool_pace':'done','time':time.time(),'seconds':round(time.time()-t0,2),'waited_s':round(waited,1),
+                      'min_available_gib':None if low is None else round(low/2**30,2),'after_free_available_gib':(lambda a:None if a is None else round(a/2**30,2))(_host_available())}),flush=True)
+
+
 def patch_runtime(module):
     original=module.Runtime.start
     @functools.wraps(original)
@@ -118,6 +155,7 @@ def patch_runtime(module):
             torch.cuda.synchronize()
             print(json.dumps({'nq_prescratch':'ready','time':time.time(),'allocated_bytes':torch.cuda.memory_allocated()}),flush=True)
             release_loaded_file_cache()
+            pace_pool_reclaim(x.device)
             runtime,start,start_args,start_kwargs=_pending.pop()
             start(runtime,*start_args,**start_kwargs)
             # DFlash2 variant: the active-slot total comes from the launcher (3,161 for spark_64K_U_3161_flat50).

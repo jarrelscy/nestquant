@@ -27,7 +27,7 @@ try:
   actual=hashlib.sha256(pathlib.Path("/diag",name).read_bytes()).hexdigest();assert actual==want;proof[name]={"origin":"/diag/"+name,"sha256":actual}
  for name,want in {'packet_timing.py': '1119d77107272da87b3edcf335ac25dd77f522f0d770df5ad05bfa28bec1c3ec'}.items():
   actual=hashlib.sha256(pathlib.Path("/diag",name).read_bytes()).hexdigest();assert actual==want;proof[name]={"origin":"/diag/"+name,"sha256":actual}
- for name,want in {'prewarm_mla.py': 'c173bfd9c3a1d779f73a3254af66cb27288660875ffaa3cf7488360ad3aa56b0', 'loader_memory_diagnostic.py': '3bb6944ba0a0d2b9a19f999719d08aa752f16dd598407fa1830e1983f7e4c7ec'}.items():
+ for name,want in {'prewarm_mla.py': 'c173bfd9c3a1d779f73a3254af66cb27288660875ffaa3cf7488360ad3aa56b0', 'loader_memory_diagnostic.py': '447ff137a21c4f073381e6b91c0f905ec7beec4496c651ea5ff1b5335ef30ec2'}.items():
   actual=hashlib.sha256(pathlib.Path('/diag',name).read_bytes()).hexdigest();assert actual==want,(name,actual);proof[name]={'origin':'/diag/'+name,'sha256':actual}
  indexer_path=pathlib.Path("/opt/vllm/vllm/model_executor/layers/sparse_attn_indexer_kpool.py");indexer_sha=hashlib.sha256(indexer_path.read_bytes()).hexdigest();assert indexer_sha=="e14eac4a55a21658ea0d70243b472fa491b6f6786e1ea692be2801333acde61e";proof["indexer"]={"origin":str(indexer_path),"sha256":indexer_sha}
  out=pathlib.Path('/data/kld-sampled-ahead-sentinel');out.mkdir(exist_ok=True);(out/f'module-provenance-{os.getpid()}.json').write_text(json.dumps(proof))
