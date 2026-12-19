@@ -48,6 +48,22 @@ def cgloop():
         except Exception:pass
         time.sleep(1)
 if CG:threading.Thread(target=cgloop,daemon=True).start()
+def procloop():
+    """EngineCore memory by kind (smaps_rollup via sudo -n) every 1 s: anon / file / shmem / AnonHugePages."""
+    pid=None
+    while True:
+        try:
+            if pid is None:
+                o=subprocess.run(['pgrep','-f','VLLM::EngineCore'],capture_output=True,text=True).stdout.split()
+                pid=o[0] if o else None
+            if pid:
+                t=subprocess.run(['sudo','-n','cat',f'/proc/{pid}/smaps_rollup'],capture_output=True,text=True,timeout=5).stdout
+                d={l.split(':')[0]:int(l.split()[1]) for l in t.splitlines()[1:] if l.split()[1:2] and l.split()[1].isdigit()}
+                if d:out.write(json.dumps(dict(t=time.time(),k='proc',pid=pid,**{k:d.get(k) for k in ('Rss','Pss_Anon','Pss_File','Pss_Shmem','AnonHugePages','Locked')}))+'\n')
+                else:pid=None
+        except Exception:pid=None
+        time.sleep(1)
+threading.Thread(target=procloop,daemon=True).start()
 t0,i0=cpu();v0=vm();d0=disk()
 while True:
     time.sleep(0.1);t1,i1=cpu();v1=vm();d1=disk()
