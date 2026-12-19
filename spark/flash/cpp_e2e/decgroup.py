@@ -4,7 +4,7 @@ A verify pass = union of the GPU annotations 'execute_context_0(0)_generation_1(
 Kernels (and memcpy/memset) are attributed to the pass whose window contains their start; work between passes
 (drafter, sampling, host gaps) is reported separately per step."""
 import gzip,json,sys,collections,re,statistics
-GROUPS=[('cpp_hook',r'^k$'),('moe_b',r'\bk_(prep|gemv|mid|combine|gu2|dn2)\b'),('moe_gateup',r'nq_moe<\d+, ?\d+, ?0>'),('moe_down',r'nq_moe<\d+, ?\d+, ?1>'),('moe_other',r'nq_moe|nq_pf_'),
+GROUPS=[('cpp_hook',r'^k$'),('moe_b',r'\bk_(prep|gemv|mid|combine|gu2|dn2)\b'),('moe_a',r'nq_moe_a|nq_route_a|nq_dn_f'),('moe_gateup',r'nq_moe<\d+, ?\d+, ?0>'),('moe_down',r'nq_moe<\d+, ?\d+, ?1>'),('moe_other',r'nq_moe|nq_pf_'),
  ('mailbox',r'nq_mailbox'),('fp8_gemm',r'deep_gemm|fp8_fp4|per_token_group_quant|fp8_smallm'),('bf16_gemm',r'cutlass.*bf16|wmma|gemmSN|splitKreduce|cublas|gemv|nk_kernel|kn_kernel'),
  ('kda',r'gated_delta|causal_conv1d|layer_norm_gated'),('mhc',r'mhc_'),('attention',r'_attention|flash|mla|sparse|indexer|topk_|_fwd_'),
  ('router_topk',r'single_group_topk|grouped_topk|topk'),('copy',r'direct_copy|copy_kernel|CatArrayBatched|Memcpy|memcpy|Memset|memset'),
