@@ -19,8 +19,10 @@ choices, same MoE inputs):
   NQ_CPP_PIN_SLOTS=1     long-term pin the host-mapped expert slot pool (cudaHostAlloc memory; on GB10 these
                          are ordinary shared-memory pages, VmPin 0, so kernel compaction may migrate them while
                          the GPU reads them) by registering it as io_uring fixed buffers (FOLL_LONGTERM). Pinned
-                         pages are skipped by compaction. Same memory, same contents; needs CAP_IPC_LOCK (the
-                         launcher grants it).
+                         pages are skipped by compaction. Same memory, same contents. Needs RLIMIT_MEMLOCK >= the
+                         pool size or CAP_IPC_LOCK in the initial user namespace: on the Enverge Spark (LXC, memlock
+                         hard limit 8 MiB) registration fails with ENOMEM, which is logged and serving continues
+                         unpinned. Untested where it is allowed.
   NQ_FLASH_DEFER_COMMIT=1  the sampler hook only starts non-blocking copies of the rejection-sampler
                          outputs; the committed-row predictor update runs after the drafter's proposal is
                          enqueued (plugin sample_tokens hook), or at the next begin(). Same rows, same next
@@ -118,7 +120,9 @@ class Runtime:
        max_demotions=int(os.environ.get('NQ_FLASH_PREFETCH_MAX_DEMOTIONS','32')),
        lookahead_seconds=float(os.environ.get('NQ_FLASH_PREFETCH_SECONDS','0.1')))
   else:s.executor.apply(*s.pool.operations(),s.pool)
-  if _flag('NQ_CPP_PIN_SLOTS'):s.pin_slots()
+  if _flag('NQ_CPP_PIN_SLOTS'):
+   try:s.pin_slots()
+   except OSError as e:print(json.dumps({'nq_cpp_pin_slots':'failed','error':str(e),'note':'needs RLIMIT_MEMLOCK >= pool size (or CAP_IPC_LOCK in the initial user namespace); serving continues unpinned'}),flush=True)
   s.started=True;s.drain();s.executor.io_stats("routing_metrics")
   print(json.dumps({'nq_flash':'ready','active_slots':nactive,'spare_slots':spares,'fixed':s.predictor.n_fixed,'fixed_per_layer':s.predictor.fixed_counts,'fixed_ranking':'fixed_set.json:score','fixed_ids':{str(L):ids.tolist() for L,ids in zip(s.predictor.layers,s.predictor.fixed_ids)},'floating_slots':nactive-s.predictor.n_fixed,
         'record_bytes':s.executor.rb,'host_mapped_slots':s.executor.unified,
