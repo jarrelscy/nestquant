@@ -282,3 +282,20 @@ a per-layer host sync and extra slot churn. Step 2 was not implemented: the meas
 but the SSD bandwidth per layer window and the eager pipeline limit the achievable part to about the +3 point
 threshold, with a speed cost. It becomes attractive if the prediction is made two layers ahead (more time per read)
 or the per-layer host work moves off the critical path; the stats hook can measure the L+2 recall directly.
+
+## 9. Final state
+
+- Branch cpp/lead, committed, not pushed. Final configuration = launcher defaults: `NQ_MOE_KERNEL=b NQ_FP8_SMALLM=1
+  NQ_BF16_SMALLM=1 NQ_CPP_HOOK=1 NQ_FLASH_BATCHED_POLICY=1 NQ_FLASH_DEFER_COMMIT=1` (all set by
+  `spark/flash/dflash2/run_spark_dflash2.sh`; to reproduce the old build set them to 0 and `NQ_MOE_KERNEL=`).
+- Left serving on the Spark since 17:45Z: container `nq-spark-flash-dflash2`, started with the official recipe
+  (`recipe.py up` from `~/cpp/lead/wt/lead` at cpp/lead 4f21650; the commits after it change only notes/README),
+  memory guard running (`~/nq-flash/dflash2-runtime/guard.py`), endpoint `127.0.0.1:8001`, model `glm-5.3-flash-nq`.
+  The exclusive lock is released. The previous runtime dir was archived as `~/nq-flash/dflash2-runtime.prev-*`.
+- Official smoke on it (`recipe.py smoke --skip needle`): health, Paris, is_prime code, prose 14.3 tok/s, code 31.0 tok/s
+  pass; tool_call fails as in the baseline; smoke-window minimum available memory 7.76 GiB (2.76 GiB above the 5 GiB
+  stop line).
+- Results of every run: `/data/Jarrel/nq-cpp/lead/e2e-results/<label>-<UTC>/` (summary.json, tps, greedy, stepcorr,
+  prof, smoke, kld, sampler); SparkBench: `/data/Jarrel/nq-flash-sparkbench/dflash2/results_cpp/`, routing log summary
+  `e2e-results/bench-cpp/`.
+- Pending / not integrated: lmpf (layer-major prefill) had not reported a passing gate.
