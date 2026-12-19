@@ -32,16 +32,5 @@ RD=$("${SSH[@]}" $HOSTS "tail -1 ~/$LOGF"); echo "remote run dir: $RD"
 [[ $RD == /home/user/cpp/lead/runs/* ]] || { "${SSH[@]}" $HOSTS "tail -30 ~/$LOGF"; exit 1; }
 L=/data/Jarrel/nq-cpp/lead/e2e-results/$(basename "$RD"); mkdir -p "$L"
 rsync -a -e "$SSHC" --exclude src --exclude 'rt/output' --exclude 'rt/prof' --exclude 'rt/vllm_overlay' --exclude 'rt/tokens' $HOSTS:"$RD/" "$L/"
-rsync -a -e "$SSHC" --include '*/' --include 'decode.json' --exclude '*' $HOSTS:"$RD/rt/output/" "$L/output/"
-# parallel ranged fetch of the zstd fp16 logits (the tunnel is ~1.3 MB/s per stream)
-for z in $("${SSH[@]}" $HOSTS "ls $RD/rt/output/confirmation-*/decode.f16.zst 2>/dev/null"); do
-  w=$(basename "$(dirname "$z")"); sz=$("${SSH[@]}" $HOSTS "stat -c %s $z"); n=12; ch=$(( (sz + n - 1) / n )); pids=()
-  for i in $(seq 0 $((n-1))); do "${SSH[@]}" $HOSTS "tail -c +$((i*ch+1)) $z | head -c $ch" > "$L/output/$w/part$i" & pids+=($!); done
-  wait "${pids[@]}"; cat $(for i in $(seq 0 $((n-1))); do echo "$L/output/$w/part$i"; done) > "$L/output/$w/decode.f16.zst"; rm "$L/output/$w"/part*
-  [[ $(stat -c %s "$L/output/$w/decode.f16.zst") == "$sz" ]] || echo "SIZE MISMATCH $w"
-done
-if ls "$L"/output/confirmation-*/decode.f16.zst >/dev/null 2>&1; then
-  /home/jarrelscy/enverge-spark-watch/kld-spark/venv/bin/python "$HERE/kld_score.py" "$L" && rm -f "$L"/output/confirmation-*/decode.f16.zst \
-    && "${SSH[@]}" $HOSTS "rm -f $RD/rt/output/confirmation-*/decode.f16.zst"
-fi
+"$HERE/fetch_kld.sh" "$RD" "$L"
 echo "$L"
