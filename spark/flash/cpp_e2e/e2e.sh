@@ -23,7 +23,7 @@ for f in "${FLAGS[@]}"; do [[ $f =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*$ ]] ||
 WTN=$(basename "$WT")
 LABEL=${E2E_LABEL:-$WTN$(printf '_%s' "${FLAGS[@]}" | tr -c 'A-Za-z0-9_=.\n-' '-' | cut -c1-80)}
 [[ ${#FLAGS[@]} -eq 0 ]] && LABEL=${E2E_LABEL:-$WTN}
-STEPS=",${E2E_STEPS:-tps,greedy,prof,smoke,kld},"
+STEPS=",${E2E_STEPS:-tps,greedy,stepcorr,prof,smoke,kld},"
 RD=$HOME/cpp/lead/runs/$LABEL-$(date -u +%Y%m%dT%H%M%SZ); RUN=$RD/rt; mkdir -p "$RUN"
 exec > >(tee -a "$RD/e2e.log") 2>&1
 log(){ echo "[$(date -u +%FT%TZ)] $*"; }
@@ -70,7 +70,7 @@ if [[ ${E2E_BUILD:-} == served ]]; then BUILD=served; else
 DOCK+=" -e NQ_KLD_DIR=/data/kld-sampled-ahead-sentinel/output -e NQ_KLD_FKNOB=/data/kld-sampled-ahead-sentinel/force -e NQ_KLD_RING=64"
 for f in "${FLAGS[@]}"; do DOCK+=" -e $f"; done
 export NQ_EXP_DOCKER=$DOCK NQ_EXP_RUN=$RUN NQ_FLASH_DATA=$DATA NQ_FLASH_IMAGE=$IMAGE NQ_FLASH_CONTAINER=$NAME
-export NQ_EXP_SERVE='--profiler-config {"profiler":"torch","torch_profiler_dir":"/data/kld-sampled-ahead-sentinel/prof","torch_profiler_with_stack":false}'
+export NQ_EXP_SERVE='--profiler-config {"profiler":"torch","torch_profiler_dir":"/data/kld-sampled-ahead-sentinel/prof","torch_profiler_with_stack":false,"torch_profiler_dump_cuda_time_total":false}'
 printf '%s\n' "${FLAGS[@]}" > "$RD/flags.txt"; echo "$BUILD" > "$RD/build.txt"
 
 # ---- guard + boot ----
@@ -81,6 +81,7 @@ teardown(){
     docker inspect --format '{{json .State}}' "$NAME" > "$RD/final-container-state.json" 2>/dev/null; docker rm "$NAME" >/dev/null 2>&1
   fi
   [[ -n $GUARD ]] && kill "$GUARD" 2>/dev/null; GUARD=
+  [[ -n ${SAMPLER:-} ]] && pkill -P "$SAMPLER" 2>/dev/null; [[ -n ${SAMPLER:-} ]] && kill "$SAMPLER" 2>/dev/null; SAMPLER=
 }
 trap 'teardown' EXIT
 trap 'log "interrupted"; exit 130' INT TERM
@@ -97,18 +98,20 @@ done
 BOOT_S=$(( $(date +%s) - T0 )); echo "$BOOT_S" > "$RD/boot_seconds"
 if [[ $READY != 1 ]]; then log "server not ready after ${BOOT_S}s"; docker logs --tail 60 "$NAME" 2>&1; python3 "$HERE/summarize.py" "$RD"; echo "$RD"; exit 6; fi
 log "server ready after ${BOOT_S}s"
+python3 "$HERE/sampler.py" "$RD/sampler.jsonl" > /dev/null 2>&1 & SAMPLER=$!
 alive(){ docker ps --format '{{.Names}}' | grep -qx "$NAME"; }
 # warm-up (first request JIT/caches)
 curl -s -o /dev/null -H "Authorization: Bearer $VLLM_API_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"glm-5.3-flash-nq","messages":[{"role":"user","content":"Say hello."}],"max_tokens":32}' http://127.0.0.1:$NQ_PORT/v1/chat/completions
 if [[ $STEPS == *,tps,* ]] && alive; then log tps; NQ_TPS_OUT=$RD/tps.jsonl python3 "$HERE/tps.py" > "$RD/tps.out" 2>&1; log "tps exit $?"; fi
 if [[ $STEPS == *,greedy,* ]] && alive; then log greedy; python3 "$HERE/greedy.py" "$RD/greedy.json" > "$RD/greedy.out" 2>&1; log "greedy exit $?"; fi
-if [[ $STEPS == *,prof,* ]] && alive; then log prof; python3 "$HERE/prof.py" "$RUN" "$RD/prof.json" > "$RD/prof.out" 2>&1; log "prof exit $?"; fi
+if [[ $STEPS == *,stepcorr,* ]] && alive; then log stepcorr; python3 "$HERE/stepcorr.py" "$RD/sampler.jsonl" "$RD/stepcorr.json" 4 > "$RD/stepcorr.out" 2>&1; log "stepcorr exit $?"; fi
 if [[ $STEPS == *,smoke,* ]] && alive; then log smoke
   python3 "$HERE/smoke.py" --runtime-dir "$RUN" --container "$NAME" --skip needle > "$RD/smoke.out" 2>&1; log "smoke exit $?"
   cp "$RUN"/smoke-*.json "$RD/" 2>/dev/null; fi
 if [[ $STEPS == *,kld,* ]] && alive; then log kld
   timeout 5400 docker exec "$NAME" python /data/kld-sampled-ahead-sentinel/kld_client.py > "$RD/kld.out" 2>&1; log "kld exit $?"; fi
+if [[ $STEPS == *,prof,* ]] && alive; then log prof; python3 "$HERE/prof.py" "$RUN" "$RD/prof.json" > "$RD/prof.out" 2>&1; log "prof exit $?"; fi
 if [[ $STEPS == *,hold,* ]] && alive; then
   # Keep serving (e.g. for SparkBench from gpu-host through a tunnel) until ~/cpp/lead/hold.release exists or
   # E2E_HOLD_MAX seconds pass; log the routing stats every 2 s meanwhile.
