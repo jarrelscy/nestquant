@@ -5,7 +5,7 @@
 set -uo pipefail
 # Run from a private copy so edits to this file during a run cannot corrupt the running wrapper.
 if [[ -z ${E2E_RUN_COPY:-} ]]; then
-  t=$(mktemp /tmp/e2e_run.XXXXXX.sh); cp "${BASH_SOURCE[0]}" "$t"
+  t=$(mktemp "$(dirname "${BASH_SOURCE[0]}")/.e2e_run.XXXXXX.sh"); cp "${BASH_SOURCE[0]}" "$t"; trap "rm -f $t" EXIT
   E2E_RUN_COPY=1 E2E_RUN_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) exec bash "$t" "$@"
 fi
 HERE=$E2E_RUN_HERE
