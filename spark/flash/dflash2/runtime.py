@@ -16,8 +16,6 @@ choices, same MoE inputs):
                          the ids/weights/hot/active row fields are bit-identical; |x|^2 is an fp32 sum in a
                          different order (a few ulp). NQ_CPP_HOOK_CHECK=<n> recomputes the torch reference
                          for the first n decode passes and fails on any difference beyond that.
-  NQ_CPP_MAILBOX_SKIP=1  skip a layer's mailbox kernel when the executor has no operation in flight and no
-                         row waiting to be applied for that layer (the kernel would be a no-op).
   NQ_CPP_PIN_SLOTS=1     long-term pin the host-mapped expert slot pool (cudaHostAlloc memory; on GB10 these
                          are ordinary shared-memory pages, VmPin 0, so kernel compaction may migrate them while
                          the GPU reads them) by registering it as io_uring fixed buffers (FOLL_LONGTERM). Pinned
@@ -84,9 +82,8 @@ class Runtime:
   s.layers={};s.layer_ids=list(range(3,45));s.started=False;s.dummy=True;s.batch=None;s.rows={}
   s.ledger=RowLedger();s.pace_deadline=0.;s.tps=float(os.environ.get('NQ_FLASH_TPS','0'))
   s.hook=_flag('NQ_CPP_HOOK');s.hook_check=int(os.environ.get('NQ_CPP_HOOK_CHECK','0'))
-  s.mb_skip=_flag('NQ_CPP_MAILBOX_SKIP');s.defer=_flag('NQ_FLASH_DEFER_COMMIT')
+  s.defer=_flag('NQ_FLASH_DEFER_COMMIT')
   s.layer_index={L:i for i,L in enumerate(s.layer_ids)};s.rowbuf=None;s.fused_pass=False;s.pending_sample=None;s.pinned={}
-  s.mb_applied=0;s.mb_skipped=0
   s.early_pred={};s.early_stats=None;s.early_passes=0
  def add_layer(s,L,device):
   from resident import load
@@ -126,7 +123,7 @@ class Runtime:
   print(json.dumps({'nq_flash':'ready','active_slots':nactive,'spare_slots':spares,'fixed':s.predictor.n_fixed,'fixed_per_layer':s.predictor.fixed_counts,'fixed_ranking':'fixed_set.json:score','fixed_ids':{str(L):ids.tolist() for L,ids in zip(s.predictor.layers,s.predictor.fixed_ids)},'floating_slots':nactive-s.predictor.n_fixed,
         'record_bytes':s.executor.rb,'host_mapped_slots':s.executor.unified,
         'slot_bytes':(nactive+spares)*s.executor.rb,'predictor_bytes':sum(p.numel()*p.element_size() for p in s.predictor.net.model.parameters()),
-        'cpp_hook':s.hook,'cpp_mailbox_skip':s.mb_skip,'defer_commit':s.defer}),flush=True)
+        'cpp_hook':s.hook,'defer_commit':s.defer}),flush=True)
  def pin_slots(s):
   """Pin the slot pool with io_uring buffer registration (raw syscalls; aarch64 io_uring_setup=425, register=427)."""
   import ctypes
@@ -216,8 +213,7 @@ class Runtime:
  def forward(s,L,x,weights,ids):
   m,mb,_=s.layers[L];s.poll()
   if s.early_pred:s.early_account(L,m,x,weights,ids)
-  if not s.mb_skip or s.mailbox_needed(L):mb.apply();s.mb_applied+=1
-  else:s.mb_skipped+=1
+  mb.apply()
   if s.fused_pass and len(x)==len(s.tokens) and x.shape[1]==4096 and weights.shape[1]==8 and x.stride(1)==1 and weights.stride(1)==1 and ids.stride(1)==1:
    n=len(x);r=s.rowbuf[:,s.layer_index[L]]
    _hook_kernel()[(n,)](x,x.stride(0),weights,weights.stride(0),ids,ids.stride(0),m.table,m.table.stride(0),s.hx,s.hrw,s.hsel,r,r.stride(0),H=4096,K=8,BH=1024)
@@ -238,13 +234,6 @@ class Runtime:
                        x[:n].float().square().sum(-1,keepdim=True),
                        (m.table[sel[:n],0]==4).float(),(rw[:n]!=0).float()),dim=-1)
   return out.to(x.dtype)
- def mailbox_needed(s,L):
-  ex=s.executor
-  for k in ex.wait_apply:
-   if k[0]==L:return True
-  for v in ex.ops.values():
-   if v[0]==L:return True
-  return False
  def check_hook(s,L,m,x,weights,ids,xh,rw,sel,row):
   n=len(s.tokens)
   ref=torch.cat((ids[:n].detach().float(),weights[:n].detach().float(),x[:n].float().square().sum(-1,keepdim=True),
