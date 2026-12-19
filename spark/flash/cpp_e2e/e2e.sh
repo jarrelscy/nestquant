@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# One-command end-to-end check of a worktree build on the Spark (DFlash2 GLM-5.3-Flash NQ server).
+#   ~/cpp/lead/e2e.sh <worktree dir on Spark> [KEY=VAL ...]
+# Takes the EXCLUSIVE Spark lock for the whole boot -> tests -> teardown, then releases it.
+# The KEY=VAL flags become container env (-e KEY=VAL). Harness knobs (shell env, not flags):
+#   E2E_LABEL   run label (default: worktree basename + flags)
+#   E2E_STEPS   comma list of tps,greedy,prof,smoke,kld (default all)
+#   E2E_BUILD   served = use the served kernel build dir /data/build (only valid for unmodified sm120);
+#               default: per-label JIT build dir ~/cpp/builds/<worktree basename>
+#   NQ_TPS_LONG=1  add the 16.8K-token code case to tps
+# Output: ~/cpp/lead/runs/<label>-<UTC>/summary.json (+ tps.jsonl, greedy.json, prof.json, smoke-*.json, kld-status.json,
+# rt/output/confirmation-*/decode.f16 for KLD scoring on gpu-host, serving.log). Prints the run dir on the last line.
+set -uo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+LOCK=$HOME/cpp/locks/spark.lock
+if [[ -z ${E2E_LOCKED:-} ]]; then
+  mkdir -p "$(dirname "$LOCK")"; export E2E_LOCKED=1
+  exec flock -x "$LOCK" "$0" "$@"
+fi
+WT=$(cd "${1:?usage: e2e.sh <worktree> [KEY=VAL ...]}" && pwd); shift
+FLAGS=("$@")
+for f in "${FLAGS[@]}"; do [[ $f =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*$ ]] || { echo "bad flag '$f' (KEY=VAL, no spaces)"; exit 2; }; done
+WTN=$(basename "$WT")
+LABEL=${E2E_LABEL:-$WTN$(printf '_%s' "${FLAGS[@]}" | tr -c 'A-Za-z0-9_=.\n-' '-' | cut -c1-80)}
+[[ ${#FLAGS[@]} -eq 0 ]] && LABEL=${E2E_LABEL:-$WTN}
+STEPS=",${E2E_STEPS:-tps,greedy,prof,smoke,kld},"
+RD=$HOME/cpp/lead/runs/$LABEL-$(date -u +%Y%m%dT%H%M%SZ); RUN=$RD/rt; mkdir -p "$RUN"
+exec > >(tee -a "$RD/e2e.log") 2>&1
+log(){ echo "[$(date -u +%FT%TZ)] $*"; }
+DATA=$HOME/nq-flash
+IMAGE='docker.io/jarrelscy/nestquant@sha256:3859a4e0018ec915ca0d4a3f9488158026fc2525534051433e2b37a729102364'
+NAME=nq-cpp-e2e
+export NQ_PORT=8001 VLLM_API_KEY=$(cat ~/.nq_key)
+log "e2e label=$LABEL worktree=$WT flags=${FLAGS[*]:-none} steps=$STEPS"
+[[ -z $(docker ps -q) ]] || { log "ABORT: other containers are running"; docker ps; exit 3; }
+docker rm "$NAME" >/dev/null 2>&1 || true
+
+# ---- snapshot + stage (no hash pinning; record sha256 of everything staged) ----
+mkdir -p "$RD/src/spark"
+cp -a "$WT/sm120" "$RD/src/sm120"; cp -a "$WT/spark/flash" "$RD/src/spark/flash"; cp -a "$WT/streaming" "$RD/src/streaming"
+find "$RD/src" -name __pycache__ -prune -exec rm -rf {} +
+[[ -f $WT/GIT_REV ]] && cp "$WT/GIT_REV" "$RD/GIT_REV"
+SRC=$RD/src/spark/flash/dflash2
+python3 - "$SRC" "$RUN" "$HERE" <<'PY' || { log "stage failed"; exit 4; }
+import hashlib,json,pathlib,shutil,sys
+src,run,here=map(pathlib.Path,sys.argv[1:4])
+m=json.loads((src/'tested-files.sha256.json').read_text());rec={}
+for n,e in m.items():
+    if n.startswith('vllm_overlay/'):continue
+    s=(src/e['source']).resolve();t=run/n;t.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(s,t)
+shutil.copytree(src/'vllm_overlay'/'files',run/'vllm_overlay'/'files',dirs_exist_ok=True)
+for f in ('sitecustomize_e2e.py','nq_spark_kld.py','kld_client.py'):shutil.copyfile(here/f,run/(f if f!='sitecustomize_e2e.py' else 'sitecustomize.py'))
+for p in sorted(run.rglob('*')):
+    if p.is_file():rec[str(p.relative_to(run))]=hashlib.sha256(p.read_bytes()).hexdigest()
+(run/'staged-receipt.json').write_text(json.dumps(rec,indent=1))
+s=(run/'run_spark_dflash2.sh').read_text()
+for a,b in [('RUN=$DATA/dflash2-runtime','RUN=${NQ_EXP_RUN:?}'),('-v "$DATA/cache:/root/.cache" "$IMAGE" \\','-v "$DATA/cache:/root/.cache" ${NQ_EXP_DOCKER:-} "$IMAGE" \\'),
+            ("""--limit-mm-per-prompt '{"image":1,"video":0}'""","""--limit-mm-per-prompt '{"image":1,"video":0}' ${NQ_EXP_SERVE:-}""")]:
+    assert s.count(a)==1,a;s=s.replace(a,b)
+(run/'run_exp.sh').write_text(s);print('staged',len(rec),'files')
+PY
+mkdir -p "$RUN/tokens" "$RUN/output" "$RUN/prof" "$RUN/guard"; cp "$HOME/cpp/lead/kld/tokens/"*.tokens.npy "$RUN/tokens/"
+# Server code from the snapshot: whole sm120 dir, and spark/flash modules not staged by the recipe.
+DOCK="-v $RD/src/sm120:/nq/sm120:ro -v $RUN/nq_spark_kld.py:/diag/nq_spark_kld.py:ro"
+for f in "$RD/src/spark/flash/"*.py; do b=$(basename "$f")
+  case $b in nq_flash_runtime.py|jt_runtime.py|nq_flash_plugin.py|nq_flash_fp4_kv.py) ;; *) DOCK+=" -v $f:/nq/spark/flash/$b:ro";; esac; done
+[[ ${E2E_MOUNT_STREAMING:-0} == 1 ]] && DOCK+=" -v $RD/src/streaming:/nq/streaming:ro"
+if [[ ${E2E_BUILD:-} == served ]]; then BUILD=served; else
+  BUILD=$HOME/cpp/builds/$WTN; mkdir -p "$BUILD"; DOCK+=" -v $BUILD:/cppbuild -e NQ_BUILD=/cppbuild"; fi
+DOCK+=" -e NQ_KLD_DIR=/data/kld-sampled-ahead-sentinel/output -e NQ_KLD_FKNOB=/data/kld-sampled-ahead-sentinel/force -e NQ_KLD_RING=64"
+for f in "${FLAGS[@]}"; do DOCK+=" -e $f"; done
+export NQ_EXP_DOCKER=$DOCK NQ_EXP_RUN=$RUN NQ_FLASH_DATA=$DATA NQ_FLASH_IMAGE=$IMAGE NQ_FLASH_CONTAINER=$NAME
+export NQ_EXP_SERVE='--profiler-config {"profiler":"torch","torch_profiler_dir":"/data/kld-sampled-ahead-sentinel/prof","torch_profiler_with_stack":false}'
+printf '%s\n' "${FLAGS[@]}" > "$RD/flags.txt"; echo "$BUILD" > "$RD/build.txt"
+
+# ---- guard + boot ----
+GUARD=
+teardown(){
+  if docker ps -aq --filter "name=^/$NAME\$" | grep -q .; then
+    docker stop -t 10 "$NAME" >/dev/null 2>&1; docker logs "$NAME" > "$RD/serving.log" 2>&1
+    docker inspect --format '{{json .State}}' "$NAME" > "$RD/final-container-state.json" 2>/dev/null; docker rm "$NAME" >/dev/null 2>&1
+  fi
+  [[ -n $GUARD ]] && kill "$GUARD" 2>/dev/null; GUARD=
+}
+trap 'teardown' EXIT
+trap 'log "interrupted"; exit 130' INT TERM
+NQ_GUARD_LOG_DIR=$RUN/guard python3 "$RUN/guard.py" >> "$RUN/guard-supervisor.log" 2>&1 & GUARD=$!
+sleep 2
+T0=$(date +%s)
+bash "$RUN/run_exp.sh" up > "$RUN/launch.log" 2>&1 || { log "launch failed"; cat "$RUN/launch.log"; exit 5; }
+READY=0
+for i in $(seq 1 240); do
+  docker logs "$NAME" 2>&1 | grep -q 'Application startup complete' && { READY=1; break; }
+  docker ps --format '{{.Names}}' | grep -qx "$NAME" || { log "container exited during boot"; break; }
+  sleep 10
+done
+BOOT_S=$(( $(date +%s) - T0 )); echo "$BOOT_S" > "$RD/boot_seconds"
+if [[ $READY != 1 ]]; then log "server not ready after ${BOOT_S}s"; docker logs --tail 60 "$NAME" 2>&1; python3 "$HERE/summarize.py" "$RD"; echo "$RD"; exit 6; fi
+log "server ready after ${BOOT_S}s"
+alive(){ docker ps --format '{{.Names}}' | grep -qx "$NAME"; }
+# warm-up (first request JIT/caches)
+curl -s -o /dev/null -H "Authorization: Bearer $VLLM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"glm-5.3-flash-nq","messages":[{"role":"user","content":"Say hello."}],"max_tokens":32}' http://127.0.0.1:$NQ_PORT/v1/chat/completions
+if [[ $STEPS == *,tps,* ]] && alive; then log tps; NQ_TPS_OUT=$RD/tps.jsonl python3 "$HERE/tps.py" > "$RD/tps.out" 2>&1; log "tps exit $?"; fi
+if [[ $STEPS == *,greedy,* ]] && alive; then log greedy; python3 "$HERE/greedy.py" "$RD/greedy.json" > "$RD/greedy.out" 2>&1; log "greedy exit $?"; fi
+if [[ $STEPS == *,prof,* ]] && alive; then log prof; python3 "$HERE/prof.py" "$RUN" "$RD/prof.json" > "$RD/prof.out" 2>&1; log "prof exit $?"; fi
+if [[ $STEPS == *,smoke,* ]] && alive; then log smoke
+  python3 "$HERE/smoke.py" --runtime-dir "$RUN" --container "$NAME" --skip needle > "$RD/smoke.out" 2>&1; log "smoke exit $?"
+  cp "$RUN"/smoke-*.json "$RD/" 2>/dev/null; fi
+if [[ $STEPS == *,kld,* ]] && alive; then log kld
+  timeout 5400 docker exec "$NAME" python /data/kld-sampled-ahead-sentinel/kld_client.py > "$RD/kld.out" 2>&1; log "kld exit $?"; fi
+alive || log "WARNING: container not running at end of tests (guard stop or crash)"
+cp "$RUN/guard/host-memory-guard.json" "$RD/" 2>/dev/null
+teardown; log "torn down"
+if ls "$RUN"/output/confirmation-*/decode.f32 >/dev/null 2>&1; then
+  docker run --rm --cpus 4 --memory 4g -v "$RUN/output:/o" -v "$HERE/pack_kld.py:/pack_kld.py:ro" --entrypoint python "$IMAGE" /pack_kld.py /o > "$RD/pack.out" 2>&1
+  for f in "$RUN"/output/confirmation-*/decode.f16; do zstd -q -T8 -3 --rm "$f"; done
+  cp "$RUN/kld-status.json" "$RD/" 2>/dev/null
+fi
+python3 "$HERE/summarize.py" "$RD"
+log done
+echo "$RD"
