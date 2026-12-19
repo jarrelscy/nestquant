@@ -352,8 +352,8 @@ included but off: in the server it takes the same time per verify pass as `b`
 its output is not bitwise repeatable. On 74 captured real decode calls both are
 as close to an fp64 reference as the old kernel (mean relative L2 2.86e-4 for
 all three); per call, old 1,169 us, `a` 981 us, `b` 947 us (medians). The FP8
-kernel was checked on 477 captured calls: its max-abs error was below
-DeepGEMM's in all of them.
+kernel was checked on 477 captured calls: its max-abs error was not larger
+than DeepGEMM's in any of them.
 
 ### Measured on the Spark
 
