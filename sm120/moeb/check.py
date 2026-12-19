@@ -23,7 +23,7 @@ for L in layers:
             if it==0 and B==6:rw[1,3]=0    # an inactive pick (rw == 0) must contribute nothing
             xs,ss,ws=x.cuda(),sel.cuda(),rw.cuda()
             o_old=Ly.m(xs,ss,ws).clone()
-            o_b=moe_b.forward(Ly.m,xs,ss,ws).clone();moe_b.VARIANT="5";o_b5=moe_b.forward(Ly.m,xs,ss,ws).clone();moe_b.VARIANT=V0
+            o_b=moe_b.forward(Ly.m,xs,ss,ws).clone();moe_b.VARIANT="5" if moe_b.VARIANT!="5" else "2";o_b5=moe_b.forward(Ly.m,xs,ss,ws).clone();moe_b.VARIANT=V0
             o_b2=moe_b.forward(Ly.m,xs,ss,ws).clone()
             torch.cuda.synchronize()
             r=Ly.ref(xs,ss,ws)

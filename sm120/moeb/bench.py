@@ -12,7 +12,9 @@ for L in layers:Ls.append(Layer(L,gen.choice(288,48,replace=False),pinned=pinned
 GIB=222*2**30
 import subprocess
 def clocks():
-    try:return subprocess.run(['nvidia-smi','--query-gpu=clocks.sm,power.draw,clocks_event_reasons.active','--format=csv,noheader'],capture_output=True,text=True,timeout=10).stdout.strip()
+    try:
+        v={l.split()[0]:int(l.split()[1]) for l in open('/proc/vmstat') if l.startswith(('pgmigrate_success','compact_migrate_scanned'))}
+        return str(v.get('pgmigrate_success'))+' '+subprocess.run(['nvidia-smi','--query-gpu=clocks.sm,power.draw,clocks_event_reasons.active','--format=csv,noheader'],capture_output=True,text=True,timeout=10).stdout.strip()
     except Exception as e:return str(e)
 def run(fn,cases,reps=6):
     for c in cases:fn(*c)

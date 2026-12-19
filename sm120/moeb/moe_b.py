@@ -6,7 +6,9 @@ import os,torch
 from build_b import get
 
 KSG=int(os.environ.get('NQB_KSG','4'))   # gate|up K split (H/128 must be divisible)
-VARIANT=os.environ.get('NQB_VARIANT','2')   # '2': fused (2 launches / layer), '5': prep | gu | mid | dn | combine
+# '5': prep | gu | mid | dn | combine (fastest for verify rows, B >= 2); '2': fused 2-launch (fastest for B = 1);
+# 'auto' (default): '2' when B == 1 else '5'. Each variant is deterministic; they differ from each other by fp rounding.
+VARIANT=os.environ.get('NQB_VARIANT','auto')
 
 def _ws(layer,B,dev):
     w=getattr(layer,'_wsb',None)
@@ -38,7 +40,8 @@ def forward(layer,x,sel,rw,out=None,force_level=0,which=3,table=None):
     assert x.dtype==torch.float16 and rw.dtype==torch.float16 and sel.dtype==torch.int64
     out=layer.out[:x.shape[0]] if out is None else out
     w=_ws(layer,x.shape[0],x.device)
-    if VARIANT=='2':
+    v=VARIANT if VARIANT!='auto' else ('2' if x.shape[0]==1 else '5')
+    if v=='2':
         get().forward2(x.contiguous(),sel.contiguous(),rw.contiguous(),layer.table if table is None else table,out,
                        w['pg'],w['h'],w['zdp'],w['pd'],w['cnt_g'],w['cnt_d'],layer.I,KSG,force_level,layer.hits_ptr,which)
         return out
