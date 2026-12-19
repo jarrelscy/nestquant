@@ -78,6 +78,11 @@ and the stopped container. The wrapper will not overwrite a previous run.
   value. Any length up to 70,400 uses the same 5 attention blocks.
 - `NQ_FLASH_FIXED_FRACTION` (default 0.3333), `NQ_THINKING=on|off`, `NQ_PORT`.
 - `DFLASH2_REVISION`: drafter revision. Hash checks apply only to the default revision.
+- Faster decode (on by default, see [Faster decode](#faster-decode-2026-12-19)):
+  `NQ_MOE_KERNEL=b`, `NQ_FP8_SMALLM=1`, `NQ_BF16_SMALLM=1`, `NQ_CPP_HOOK=1`,
+  `NQ_FLASH_BATCHED_POLICY=1`, `NQ_FLASH_DEFER_COMMIT=1`. Set one to `0`
+  (`NQ_MOE_KERNEL=` for the MoE kernel) to turn it off. The first boot builds
+  the new kernels into `$NQ_FLASH_DATA/build` (2 to 3 minutes).
 
 ### Smoke test
 
@@ -268,6 +273,20 @@ with its source and its status relative to the accepted sampled-ahead KLD run:
   - `u_distribution_3161_flat50.json`, `run_spark_dflash2.sh`, `budget.py`,
     `prepare_nomtp.py` and `smoke.py`;
   - the nine `vllm_overlay/files/**`.
+- **faster decode (2026-12-19), all new or changed relative to the accepted run:**
+  - `runtime.py` (now in this directory, from `../sampled_ahead_sentinel/runtime.py`):
+    `NQ_CPP_HOOK`, `NQ_FLASH_DEFER_COMMIT`, `NQ_CPP_PIN_SLOTS` and the
+    measurement-only `NQ_CPP_EARLY_ROUTER_STATS`; identical behaviour with all
+    of them off;
+  - `jt_runtime.py`: `NQ_FLASH_BATCHED_POLICY`;
+  - `nq_flash_plugin.py`: calls the FP8 small-M installer and, for the deferred
+    commit, flushes after `sample_tokens`;
+  - `nq_fp8_smallm.py`, `fp8smallm.cu` (from `..`), `bf16_smallm/*` (from
+    `../bf16_smallm`), `sm120/moe.py` and `sm120/moeb/*` (from the repository's
+    `sm120/`, mounted over the image's `/nq/sm120`);
+  - `vllm_overlay/files/models/glm5next/nvidia/model.py`: the measurement-only
+    early-router hook (inactive unless `NQ_CPP_EARLY_ROUTER_STATS=1`).
+  The end-to-end harness used for the measurements is in `../cpp_e2e/`.
 
 The runtime directory `$NQ_FLASH_DATA/dflash2-runtime` is mounted at the
 container path `/data/kld-sampled-ahead-sentinel`. Receipts from the unchanged
