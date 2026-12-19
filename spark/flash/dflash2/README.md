@@ -346,6 +346,15 @@ the expert predictor, the slot counts or the quantization format.
 | Batched slot policy | `NQ_FLASH_BATCHED_POLICY=1` | The 42 per-layer slot policies as one array update. Checked equal to the per-layer objects on 3 x 3,000 rows. |
 | Deferred predictor commit | `NQ_FLASH_DEFER_COMMIT=1` | The committed-row predictor update runs while the GPU runs the drafter, instead of before it. |
 
+A second MoE kernel, `NQ_MOE_KERNEL=a` (`sm120/nqmoe.cu`, `moe_forward_a`), is
+included but off: in the server it takes the same time per verify pass as `b`
+(58.5 ms), and its fused down projection accumulates with float atomics, so
+its output is not bitwise repeatable. On 74 captured real decode calls both are
+as close to an fp64 reference as the old kernel (mean relative L2 2.86e-4 for
+all three); per call, old 1,169 us, `a` 981 us, `b` 947 us (medians). The FP8
+kernel was checked on 477 captured calls: its max-abs error was below
+DeepGEMM's in all of them.
+
 ### Measured on the Spark
 
 One boot per run, same Spark, same prompts. "Step" is the decode step time
