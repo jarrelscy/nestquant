@@ -291,8 +291,19 @@ def patch_resident(module):
     original=module.load
     @functools.wraps(original)
     def load(path,dev='cuda'):
-        import torch
-        experts,H,I=original(path,dev)
+        import torch,os
+        if os.environ.get('NQ_CPP_LOAD_NOMMAP','0')=='1':
+            # Read the layer file with read() instead of mmap. On the Spark's ZFS root an mmap read leaves the file's
+            # pages charged to the container as page cache that POSIX_FADV_DONTNEED does not drop (~28 GB over the
+            # 42 files), which the expert-pool fill must then reclaim under the memory guard. Same bytes, same tensors.
+            real=torch.load
+            def no_mmap(f,*a,**k):
+                k['mmap']=False
+                return real(f,*a,**k)
+            torch.load=no_mmap
+            try:experts,H,I=original(path,dev)
+            finally:torch.load=real
+        else:experts,H,I=original(path,dev)
         live=[(E,x.lr) for E,x in experts.items() if x.lr is not None]
         if not live:return experts,H,I
         old_storages={v.untyped_storage().data_ptr():v.untyped_storage().nbytes() for _,v in live}

@@ -40,7 +40,7 @@
   "vs_accepted_kld_run": "changed"
  },
  "loader_memory_diagnostic.py": {
-  "sha256": "bd524d0f217c5961af4b70cdaf701d6d953b6979b11588cd4c3e8e974a716782",
+  "sha256": "3bb6944ba0a0d2b9a19f999719d08aa752f16dd598407fa1830e1983f7e4c7ec",
   "source": "loader_memory_diagnostic.py",
   "vs_accepted_kld_run": "changed"
  },
@@ -90,7 +90,7 @@
   "vs_accepted_kld_run": "changed"
  },
  "sitecustomize.py": {
-  "sha256": "ca2bca4aac5854fa80b5931ce7a1ca7bfbb47374da54b523fe9539ca08e8443f",
+  "sha256": "a4eee9ecb8847b78af179c6ea0f82fc313137a2bae9322664f6ec44dff2aee2e",
   "source": "sitecustomize.py",
   "vs_accepted_kld_run": "changed"
  },

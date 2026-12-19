@@ -7,5 +7,7 @@ for mod,f in {'jt_runtime':'jt_runtime.py','nq_flash_plugin':'nq_flash_plugin.py
 for p in sorted((D/'vllm_overlay/files').rglob('*.py')):
     rel=p.relative_to(D/'vllm_overlay/files').as_posix()
     if f"'{rel}': '" in t:t=re.sub(rf"'{re.escape(rel)}': '[0-9a-f]{{64}}'",f"'{rel}': '{sha(p)}'",t,count=1)
+for f in ('loader_memory_diagnostic.py','sparse_attn_indexer_kpool.py'):
+    if (D/f).exists():t=re.sub(rf"'{re.escape(f)}': '[0-9a-f]{{64}}'",f"'{f}': '{sha(D/f)}'",t)
 (D/'sitecustomize.py').write_text(t)
 subprocess.run([sys.executable,str(D/'manifest.py'),'write'],check=True)
