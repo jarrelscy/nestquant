@@ -208,7 +208,7 @@ class Runtime:
   p=s.early_pred.pop(L,None)
   if p is None or s.dummy or not hasattr(s,'tokens'):return
   n=len(s.tokens);sel=ids[:n].long();pr=p[:n]
-  if s.early_stats is None:s.early_stats=torch.zeros(2,14,dtype=torch.float64,device=sel.device)
+  if s.early_stats is None:s.early_stats=torch.zeros(2,13,dtype=torch.float64,device=sel.device)
   w=weights[:n].float();act=(w!=0).double();cold=(m.table[sel,0]!=4).double()*act
   sal=(w.square()*x[:n].float().square().sum(-1,keepdim=True)).double()*act
   hit=[(sel[:,:,None]==pr[:,None,:k]).any(-1).double() for k in (8,12,16)]

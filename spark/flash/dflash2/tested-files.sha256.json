@@ -85,12 +85,12 @@
   "vs_accepted_kld_run": "new"
  },
  "runtime.py": {
-  "sha256": "1b8d8a8d3d18a52b456eb1ef18ff6a920223f4b2eb119dbd7019b9361aaa63a5",
+  "sha256": "2a9a0df7ca3c6a0d10ae97896521af3d8ceb602aa464120a9182d244f909c149",
   "source": "runtime.py",
   "vs_accepted_kld_run": "changed"
  },
  "sitecustomize.py": {
-  "sha256": "bcb1f1bf910f3d8d5c209651e9adbf399cce6d891f8848781a08db362676f25a",
+  "sha256": "45430e2c34901c8ef9bfd5de8317e642008b80ce28938ae40d095ca2e728ef6b",
   "source": "sitecustomize.py",
   "vs_accepted_kld_run": "changed"
  },
