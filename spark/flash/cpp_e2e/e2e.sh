@@ -109,7 +109,7 @@ echo "$ATTEMPTS" > "$RD/boot_attempts"
 BOOT_S=$(( $(date +%s) - T0 )); echo "$BOOT_S" > "$RD/boot_seconds"
 if [[ $READY != 1 ]]; then log "server not ready after ${BOOT_S}s"; docker logs --tail 60 "$NAME" 2>&1; python3 "$HERE/summarize.py" "$RD"; echo "$RD"; exit 6; fi
 log "server ready after ${BOOT_S}s"
-python3 "$HERE/sampler.py" "$RD/sampler.jsonl" > /dev/null 2>&1 & SAMPLER=$!
+python3 "$HERE/sampler.py" "$RD/sampler.jsonl" "$NAME" > /dev/null 2>&1 & SAMPLER=$!
 alive(){ docker ps --format '{{.Names}}' | grep -qx "$NAME"; }
 # warm-up (first request JIT/caches)
 curl -s -o /dev/null -H "Authorization: Bearer $VLLM_API_KEY" -H 'Content-Type: application/json' \

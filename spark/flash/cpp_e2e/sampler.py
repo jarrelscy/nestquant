@@ -1,6 +1,6 @@
 """Host-side sampler, JSON lines: GPU clocks/power/throttle reasons (nvidia-smi, 100 ms) and, every 100 ms, CPU busy
 fraction, /proc/vmstat deltas (reclaim, compaction, THP, TLB shootdowns, faults), NVMe read bytes and memory PSI.
-usage: sampler.py out.jsonl  (runs until killed)"""
+usage: sampler.py out.jsonl [container name]  (runs until killed; with a container: its cgroup memory.stat every 1 s)"""
 import subprocess,sys,time,json,threading
 out=open(sys.argv[1],'a',buffering=1)
 KEYS=('pgscan_kswapd','pgscan_direct','pgsteal_kswapd','pgsteal_direct','compact_migrate_scanned','compact_free_scanned','compact_stall',
@@ -27,6 +27,27 @@ def gpu():
         try:out.write(json.dumps(dict(t=time.time(),k='gpu',sm=int(f[0]),power=float(f[1]) if 'N/A' not in f[1] else None,reasons=f[2],temp=int(f[3]),util=f[4]))+'\n')
         except Exception:pass
 threading.Thread(target=gpu,daemon=True).start()
+CG=None
+if len(sys.argv)>2:
+    try:
+        cid=subprocess.check_output(['docker','inspect','-f','{{.Id}}',sys.argv[2]],text=True).strip();CG=f'/sys/fs/cgroup/system.slice/docker-{cid}.scope'
+    except Exception:CG=None
+CK=('anon','file','shmem','file_mapped','active_file','inactive_file','pgscan','pgsteal','workingset_refault_file','pgmajfault','thp_fault_alloc')
+def cgstat():
+    d={}
+    for l in open(CG+'/memory.stat'):
+        k,v=l.split()
+        if k in CK:d[k]=int(v)
+    d['current']=int(open(CG+'/memory.current').read());return d
+def cgloop():
+    p=None
+    while True:
+        try:
+            c=cgstat();out.write(json.dumps(dict(t=time.time(),k='cg',**{k:c[k] for k in ('anon','file','shmem','file_mapped','current','active_file','inactive_file') if k in c},
+                **({('d_'+k):c[k]-p.get(k,0) for k in ('pgscan','pgsteal','workingset_refault_file','pgmajfault') if k in c} if p else {})))+'\n');p=c
+        except Exception:pass
+        time.sleep(1)
+if CG:threading.Thread(target=cgloop,daemon=True).start()
 t0,i0=cpu();v0=vm();d0=disk()
 while True:
     time.sleep(0.1);t1,i1=cpu();v1=vm();d1=disk()
