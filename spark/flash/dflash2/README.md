@@ -4,9 +4,10 @@
 > the short smoke checks and has measured decode speeds. The first runs had two
 > speculative-decoding bugs that lowered output quality; both are fixed on this
 > branch (see [Two speculative-decoding bugs](#two-speculative-decoding-bugs-fixed-2026-12-19)).
-> No KLD or full SparkBench result is claimed. The accepted sampled-ahead KLD
-> result (0.0901) and the readfirst SparkBench score (87.5) do **not** apply to
-> this variant.
+> The accepted sampled-ahead KLD result (0.0901) and the readfirst SparkBench
+> score (87.5) do **not** apply to this variant. Its own decode KLD (same four
+> BF16 windows and scorer) and a SparkBench challenge-tier run are in
+> [Faster decode](#faster-decode-2026-12-19); no full-tier SparkBench result is claimed.
 
 This variant takes the accepted [sampled-ahead runtime](../sampled_ahead_sentinel/README.md)
 (branch `spark-flash-sampled-ahead`, 08f51c9) and changes four things:
