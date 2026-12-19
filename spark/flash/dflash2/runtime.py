@@ -23,6 +23,7 @@ choices, same MoE inputs):
                          pool size or CAP_IPC_LOCK in the initial user namespace: on the Enverge Spark (LXC, memlock
                          hard limit 8 MiB) registration fails with ENOMEM, which is logged and serving continues
                          unpinned. Untested where it is allowed.
+  NQ_CPP_POLL_US=<us>    rate-limit the per-layer executor/prefetch polls (default 0 = every call, as before).
   NQ_FLASH_DEFER_COMMIT=1  the sampler hook only starts non-blocking copies of the rejection-sampler
                          outputs; the committed-row predictor update runs after the drafter's proposal is
                          enqueued (plugin sample_tokens hook), or at the next begin(). Same rows, same next
@@ -84,7 +85,7 @@ class Runtime:
   s.layers={};s.layer_ids=list(range(3,45));s.started=False;s.dummy=True;s.batch=None;s.rows={}
   s.ledger=RowLedger();s.pace_deadline=0.;s.tps=float(os.environ.get('NQ_FLASH_TPS','0'))
   s.hook=_flag('NQ_CPP_HOOK');s.hook_check=int(os.environ.get('NQ_CPP_HOOK_CHECK','0'))
-  s.defer=_flag('NQ_FLASH_DEFER_COMMIT')
+  s.defer=_flag('NQ_FLASH_DEFER_COMMIT');s.poll_us=float(os.environ.get('NQ_CPP_POLL_US','0'))/1e6;s.last_poll=0.
   s.layer_index={L:i for i,L in enumerate(s.layer_ids)};s.rowbuf=None;s.fused_pass=False;s.pending_sample=None;s.pinned={}
   s.early_pred={};s.early_stats=None;s.early_passes=0
  def add_layer(s,L,device):
@@ -144,17 +145,24 @@ class Runtime:
   s._pin_ring=fd
   vmpin=[l for l in open('/proc/self/status') if l.startswith('VmPin')]
   print(json.dumps({'nq_cpp_pin_slots':'pinned','bytes':size,'buffers':n,'seconds':round(time.monotonic()-t0,2),'vmpin':vmpin[0].split(':')[1].strip() if vmpin else None}),flush=True)
- def poll(s):
+ def poll(s,force=False):
+  # NQ_CPP_POLL_US: per-layer polls (MoE hook and the post-layer publication wrapper, ~87 per decode step at ~88 us
+  # each) are skipped if the previous poll was less than this many microseconds ago. Forced polls (dispatch, drain)
+  # always run. Completions are observed up to that much later; nothing else changes.
+  if s.poll_us and not force:
+   now=time.perf_counter()
+   if now-s.last_poll<s.poll_us:return
+   s.last_poll=now
   s.executor.poll(s.pool)
   if s.prefetch is not None:s.prefetch.pump()
  def dispatch(s):
-  s.poll()
+  s.poll(force=True)
   if s.prefetch is None:s.executor.apply(*s.pool.operations(),s.pool)
   else:s.prefetch.pump(force=True)
  def drain(s):
   start=time.monotonic()
   while s.executor.busy() or np.any(s.pool.wanted & (s.pool.state!=2)):
-   s.poll()
+   s.poll(force=True)
    if s.prefetch is not None:s.prefetch.pump(force=True,bootstrap=True)
    for _,mb,_ in s.layers.values():mb.apply()
    torch.cuda.synchronize()
