@@ -355,8 +355,8 @@ taken from the streamed chunk arrival times over about 750 steps (4 requests x
 | Run | Step time p10 / p50 / p90 (ms) | Verify pass (ms) | KLD vs BF16 (4 windows) | Greedy, 5 prompts | Smoke |
 |---|---|---|---|---|---|
 | Baseline (79b7553), boot 1 | 167.8 / 175.2 / 183.4 | 148.8 | 0.0757 | reference | pass (tool call fails) |
-| Baseline (79b7553), boot 2 | | | 0.0802 | | |
-| All six changes | 142.1 / 149.3 / 156.0 | 129.2 | 0.0825 | 5/5 identical to baseline | pass (tool call fails) |
+| Baseline (79b7553), boots 2 and 3 | | | 0.0802, 0.0780 | | |
+| All six changes | 142.1 / 149.3 / 156.0 | 129.2 | 0.0825, 0.0780 | 5/5 identical to baseline | pass (tool call fails) |
 
 The median step is 14.8% shorter (175.2 to 149.3 ms) and the verify pass 13.2%
 shorter. Intermediate runs: host-side changes only (hook, batched policy,
@@ -386,11 +386,12 @@ prompt do not rank the builds. Ranges over the three runs: prose 12.2 to 14.2
 structured 20.3 to 26.2 vs 20.0 to 27.2. Greedy (one run each): prose
 11.9 / 12.9 vs 15.2, code 16.6 / 17.7 vs 19.3, structured 26.5 / 25.2 vs 30.7.
 
-**KLD.** Two boots of the unchanged baseline measured 0.0757 and 0.0802, so the
-run-to-run spread is about 0.005 (which experts happen to be loaded at 4 bits
-depends on load timing). The three runs with changes measured 0.0815 to 0.0832,
-within that spread of the baseline runs but all at its upper end; a shift of
-about +0.003 cannot be ruled out from these samples. The FP8 and BF16 kernels
+**KLD.** Three boots of the unchanged baseline measured 0.0757, 0.0802 and
+0.0780 (mean 0.0780); which experts happen to be loaded at 4 bits depends on
+load timing, so the value moves between boots. Four runs with changes measured
+0.0832, 0.0815, 0.0825 and 0.0780 (mean 0.0813; the last two are the final
+configuration). The difference of the means, +0.003, is within the run-to-run
+spread (t of about 1.8). The FP8 and BF16 kernels
 are closer to the exact products than the ones they replace (their notes), and
 greedy output on the five fixed prompts (256 tokens) did not change. This
 build's KLD is lower than the accepted MTP2 run's 0.0901 because it keeps more
