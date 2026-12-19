@@ -3,7 +3,7 @@ Run in the image with a GPU:  python test_hook.py /path/to/dflash2/runtime.py"""
 import sys,types,importlib.util,torch,time,json
 # runtime.py imports serving modules at top level; stub them (only _hook_kernel is under test).
 for n in ('nq_flash_layout','nq_flash_pool','jt_runtime','nq_flash_metrics','nq_flash_prefetch'):
-    m=types.ModuleType(n);m.validate_repack=m.tile_config=m.Pool=m.RowLedger=m.CommittedPredictor=m.RoutingMetrics=m.ThroughputPrefetch=None;sys.modules[n]=m
+    m=types.ModuleType(n);m.validate_repack=m.tile_config=m.Pool=m.RowLedger=m.CommittedPredictor=m.RoutingMetrics=m.ThroughputPrefetch=(lambda *a,**k:None);sys.modules[n]=m
 spec=importlib.util.spec_from_file_location('rt',sys.argv[1]);rt=importlib.util.module_from_spec(spec);spec.loader.exec_module(rt)
 k=rt._hook_kernel();dev='cuda';torch.manual_seed(0);res=[]
 def ref(x,w,ids,tab):
