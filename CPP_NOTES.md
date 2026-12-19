@@ -85,9 +85,21 @@ fused gate|up (dropped) 891-903. At 1 row every variant is 240-256 / 132-138: 1 
 
 Other measurements:
 - DRAM copy bandwidth on the GB10 (torch clone of 512 MB): 217 GiB/s.
-- Under a side stream doing back-to-back 8 MB D2D copies both kernels lose roughly the bandwidth the copies take
-  (an early build: old 1263/702, a 1373/862 us at 6 rows; noisy, both directions); H2D from pinned memory: see the
-  traffic rows below if present. CPU memory load (18 procs) slows old gate-up and down alike by ~1.25-1.5x.
+- Concurrent copy traffic (final build; a side stream issuing back-to-back 8 MB copies during graph replay,
+  `TRAFFIC=h2d|d2d`), us per layer gate-up / down / both:
+
+  | rows | traffic | old | a |
+  |---|---|---|---|
+  | 1 | none | 249 / 135 / 408 | 252 / 137 / 398 |
+  | 1 | H2D pinned -> device | 307 / 162 / 495 | 293 / 166 / **465** |
+  | 1 | D2D | 344 / 209 / **581** | 478 / 301 / 771 |
+  | 6 | none | 1007 / 516 / 1588 | 863 / 454 / **1342** |
+  | 6 | H2D pinned -> device | 1216 / 632 / 1913 | 997 / 548 / **1568** |
+  | 6 | D2D | 1089 / 594 / 1756 | 1117 / 656 / 1752 |
+
+  H2D (what a non-unified residual loader does): both slow ~20%, `a` keeps its 18% lead. D2D: `a` loses its lead
+  at 6 rows and is worse at 1 row (its blocks are fewer and longer, so a copy kernel holding SMs hurts it more).
+  CPU memory load (18 procs copying) slows old gate-up and down alike by ~1.25-1.5x.
 - Real unified-memory serving does not issue big copies: slots are written by io_uring straight into host-mapped
   memory at ~2.7 GB/s (1% of DRAM bandwidth), so copy contention cannot explain the slow passes.
 - No ncu: the Spark has GPU performance counters restricted to admin (ERR_NVGPUCTRPERM), even with SYS_ADMIN in the
