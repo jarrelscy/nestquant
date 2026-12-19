@@ -11,7 +11,7 @@ OUT=$HOME/cpp/lead/bench-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$OUT"; exec > >(t
 log(){ echo "[$(date -u +%FT%TZ)] $*"; }
 export NQ_FLASH_DATA=$HOME/nq-flash NQ_FLASH_CONTAINER=nq-spark-flash-dflash2 VLLM_API_KEY=$(cat ~/.nq_key)
 export NQ_FLASH_IMAGE='docker.io/jarrelscy/nestquant@sha256:3859a4e0018ec915ca0d4a3f9488158026fc2525534051433e2b37a729102364'
-RT=$NQ_FLASH_DATA/dflash2-runtime; rm -f "$HOME/cpp/lead/hold.release"
+RT=$NQ_FLASH_DATA/dflash2-runtime; rm -f "$HOME/cpp/lead/hold.release" "$HOME/cpp/lead/bench-current"
 log "bench serve worktree=$WT flags=$* rev=$(cat "$WT/GIT_REV" 2>/dev/null)"
 [[ -z $(docker ps -q) ]] || { log "ABORT: containers running"; docker ps; exit 3; }
 READY=0
