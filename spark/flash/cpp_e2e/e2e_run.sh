@@ -5,10 +5,10 @@
 set -uo pipefail
 # Run from a private copy so edits to this file during a run cannot corrupt the running wrapper.
 if [[ -z ${E2E_RUN_COPY:-} ]]; then
-  t=$(mktemp "$(dirname "${BASH_SOURCE[0]}")/.e2e_run.XXXXXX.sh"); cp "${BASH_SOURCE[0]}" "$t"; trap "rm -f $t" EXIT
+  t=$(mktemp "$(dirname "${BASH_SOURCE[0]}")/.e2e_run.XXXXXX.sh"); cp "${BASH_SOURCE[0]}" "$t"
   E2E_RUN_COPY=1 E2E_RUN_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) exec bash "$t" "$@"
 fi
-HERE=$E2E_RUN_HERE
+HERE=$E2E_RUN_HERE; trap 'rm -f "${BASH_SOURCE[0]}"' EXIT
 WT=$(cd "${1:?worktree}" && pwd); shift; NAME=$(basename "$WT")
 HOSTS=user@27949c5a15a04169.spark-33.ssh.enverge.dev
 SSH=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/enverge-spark-watch/known_hosts -i $HOME/.ssh/id_ed25519 -o ServerAliveInterval=30)
@@ -20,7 +20,7 @@ TMPD=$(mktemp -d); echo "$NAME $REV" > "$TMPD/GIT_REV"
 rsync_retry -a --delete --exclude __pycache__ --exclude results --exclude eval -e "$SSHC" "$WT/sm120" "$WT/streaming" "$TMPD/GIT_REV" $HOSTS:cpp/lead/wt/$NAME/
 "${SSH[@]}" $HOSTS "mkdir -p ~/cpp/lead/wt/$NAME/spark"
 rsync_retry -a --delete --exclude __pycache__ -e "$SSHC" "$WT/spark/flash" $HOSTS:cpp/lead/wt/$NAME/spark/
-rsync_retry -a --delete --exclude __pycache__ -e "$SSHC" "$HERE/" $HOSTS:cpp/lead/e2e/
+rsync_retry -a --delete --exclude __pycache__ --exclude ".e2e_run.*" -e "$SSHC" "$HERE/" $HOSTS:cpp/lead/e2e/
 "${SSH[@]}" $HOSTS "chmod +x ~/cpp/lead/e2e/e2e.sh; ln -sf ~/cpp/lead/e2e/e2e.sh ~/cpp/lead/e2e.sh"
 ENVS="E2E_BUILD=${E2E_BUILD:-} NQ_TPS_LONG=${NQ_TPS_LONG:-0}"
 [[ -n ${E2E_LABEL:-} ]] && ENVS+=" E2E_LABEL=$E2E_LABEL"
