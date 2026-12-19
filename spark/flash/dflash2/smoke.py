@@ -134,7 +134,7 @@ summary=dict(schema='nq-dflash2-smoke-v1',base=args.base,model=args.model,starte
 T0=time.time();m0=metrics();ok=True
 def check(name,fn):
     global ok
-    if name in skip:summary['checks'][name]={'skipped':True};return
+    if any(name==k or name.startswith(k+'_') for k in skip):summary['checks'][name]={'skipped':True};return  # 'needle' skips needle_60k, 'tool' skips tool_call
     t=time.time()
     try:res=fn();res.setdefault('pass',True)
     except Exception as e:res={'pass':False,'error':f'{type(e).__name__}: {str(e)[:300]}'}

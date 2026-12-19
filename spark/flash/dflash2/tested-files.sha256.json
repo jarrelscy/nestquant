@@ -70,7 +70,7 @@
   "vs_accepted_kld_run": "changed"
  },
  "smoke.py": {
-  "sha256": "bd76b618ac464a98fce0933b034a8b32d3a8731655ee0a3d87628f204a391512",
+  "sha256": "b16cf3d298f10e177b31fd17acc1d045ce3f38089a223f9449891c20abc7301b",
   "source": "smoke.py",
   "vs_accepted_kld_run": "new"
  },

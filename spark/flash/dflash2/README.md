@@ -363,9 +363,48 @@ on the fixed server, 19 used `ConnectionError`. Decode speed with the fixes
 (`tps.py`, temperature 0.7): prose 12.4 to 13.5 tok/s, code 15.9 to 17.4 tok/s,
 in line with the runs before the fix.
 
-The results above used the first version of the rollback fix. The version on
-this branch is a vectorized rewrite with the same behaviour in the CPU simulation;
-a Spark boot from these exact files is still to be done.
+The subset results above used the first version of the rollback fix. The version
+on this branch is a vectorized rewrite with the same behaviour in the CPU
+simulation. It was booted on the Spark from 37b1962 through `recipe.py stage/up`
+and gave the following.
+
+**Challenge tier with both fixes** (20 scenarios, seeds 43 and 44, 64K context,
+otherwise the readfirst settings): TrueScore 81.0, capability 84.6, Pass@1 100%.
+Mean per-scenario score:
+
+| Build | Mean of 20 scenarios (2 repeats) |
+|---|---|
+| DFlash2 before the fixes | 0.834 |
+| DFlash2 with the fixes | 0.842 |
+| Readfirst MTP2 (262K context) | 0.902 |
+
+CODE-12 now passes both repeats and SAH-03 one, as readfirst did. Other scenarios
+had single-repeat misses with no common pattern (RR-01 sent the wrong signal,
+VIS-05 scene structure, CODE-14 ordering). With 2 repeats of 20 scenarios at
+temperature 0.7, a 0.06 gap is within about one standard error, so this run
+neither shows parity with readfirst nor a remaining loss. More repeats are
+needed to settle it.
+
+Decode speed on the 37b1962 build (`tps.py`, temperature 0.7, 3 runs):
+prose 9.2, 12.1, 12.8 tok/s; code 18.3 to 19.1; structured JSON 24.9 to 27.3;
+code after 16,835 prompt tokens 13.0. Greedy prose/code/structured: 13.9, 17.6,
+26.1. The loop version of the rollback measured 14.9 and 13.9 on the long
+prompt, so the vectorized version may cost about 10% there.
+
+**Context limit.** A 60K-token prompt does not fit, before or after these fixes.
+During the 60K prefill, host available memory drops from about 7.9 GiB to under
+4 GiB within a second: either the memory guard stops the container, or the
+engine stalls on host-wide reclaim until the request is cancelled. A 16.8K
+prompt is fine. Treat the usable context as well below 60K until prefill memory
+is reduced.
+
+**Tool-call smoke check.** The model calls the tool and answers correctly
+("17°C, light rain"), but the `glm45` reasoning parser returns that answer in
+`reasoning_content`, leaving `content` empty, so `smoke.py` reports a failure.
+Not yet checked on the server without speculation.
+
+`smoke.py --skip` now matches check names by prefix: `needle` skips
+`needle_60k`, `tool` skips `tool_call`, `speed` skips both speed checks.
 
 The server is not deterministic at temperature 0, even on one server: whether an
 expert runs at 4 bit depends on load timing (`NQ_FLASH_WAIT_FOR_UPGRADES=0`), and
