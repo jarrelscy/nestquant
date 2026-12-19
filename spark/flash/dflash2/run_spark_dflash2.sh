@@ -8,6 +8,7 @@ DATA=${NQ_FLASH_DATA:-$HOME/nq-flash}
 IMAGE=${NQ_FLASH_IMAGE:?Set NQ_FLASH_IMAGE to the published immutable ARM64 digest}
 NAME=${NQ_FLASH_CONTAINER:-nq-spark-flash-dflash2}
 THINKING=${NQ_THINKING:-off}
+thinking_args=()
 # Drafter: downloaded from Inco AI's repository at a pinned revision, never vendored.
 DFLASH2_REPO=incoai/GLM-5.3-Flash-DFlash2
 DFLASH2_REVISION=${DFLASH2_REVISION:-bf582e4eacc1810f76656d1811693ff6c6737d2a}
@@ -21,7 +22,10 @@ RUN=$DATA/dflash2-runtime
 common=(--security-opt seccomp=unconfined --cap-add IPC_LOCK --ipc host -v "$DATA:/data")
 case "$THINKING" in
  on) thinking_mount=(-v "$RUN/thinking_on.jinja:/diag/thinking_on.jinja:ro"); chat_template=/diag/thinking_on.jinja ;;
- off) thinking_mount=(); chat_template=/nq/spark/flash/thinking_off.jinja ;;
+ off) thinking_mount=(); chat_template=/nq/spark/flash/thinking_off.jinja
+  # The glm45 parser assumes thinking unless the request says otherwise, so without this the answer of a request
+  # that sends no chat_template_kwargs (e.g. after a tool result) lands in reasoning_content (NQ_THINKING_OFF_KWARGS=0 to drop).
+  if [[ ${NQ_THINKING_OFF_KWARGS:-1} == 1 ]]; then thinking_args=(--default-chat-template-kwargs '{"enable_thinking":false}'); fi ;;
  *) echo 'NQ_THINKING must be on or off.' >&2; exit 2 ;;
 esac
 case ${1:-help} in
@@ -105,7 +109,7 @@ CHECK_MEMORY
    --gpu-memory-utilization 0.50 --kv-cache-memory-bytes "$kv" \
    --max-num-batched-tokens 1024 --enforce-eager --no-enable-prefix-caching --kv-cache-dtype fp8 \
    --speculative-config "$spec" \
-   --chat-template "$chat_template" \
+   --chat-template "$chat_template" "${thinking_args[@]}" \
    --override-generation-config '{"temperature":0.7,"top_p":0.95}' \
    --trust-remote-code --enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm45 \
    --limit-mm-per-prompt '{"image":1,"video":0}'
