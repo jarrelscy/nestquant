@@ -5,7 +5,9 @@
 D=/data/Jarrel/nq-flash-sparkbench/dflash2; O=$D/bench_challenge_cpp.log; LABEL=${1:?label}; NOTES=${2:-}
 S=(ssh -o BatchMode=yes -o UserKnownHostsFile=$HOME/enverge-spark-watch/known_hosts -o IdentitiesOnly=yes -o ConnectTimeout=25 -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -i $HOME/.ssh/id_ed25519 user@27949c5a15a04169.spark-33.ssh.enverge.dev)
 log(){ echo "[$(date -u +%FT%TZ)] $*" >> $O; }
-until "${S[@]}" 'test -f ~/cpp/lead/bench-current/READY && curl -sf -o /dev/null -H "Authorization: Bearer $(cat ~/.nq_key)" localhost:8001/v1/models'; do sleep 30; done
+START=$(date +%s)
+# only a server that bench_serve.sh started after this script (a stale READY once let a run hit an e2e test server)
+until "${S[@]}" "test -f ~/cpp/lead/bench-current/READY && [ \$(stat -c %Y ~/cpp/lead/bench-current/READY) -gt $START ] && docker ps --format '{{.Names}}' | grep -qx nq-spark-flash-dflash2 && curl -sf -o /dev/null -H \"Authorization: Bearer \$(cat ~/.nq_key)\" localhost:8001/v1/models"; do sleep 30; done
 log "server holding for bench"
 export SPARK_BENCH_API_KEY=$("${S[@]}" 'cat ~/.nq_key')
 ( while true; do "${S[@]}" -N -L 127.0.0.1:18975:127.0.0.1:8001; sleep 5; done ) & TUN=$!
