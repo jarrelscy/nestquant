@@ -3,7 +3,12 @@
 #   e2e_run.sh <gpu-host worktree> [KEY=VAL ...]        (shell env E2E_LABEL/E2E_STEPS/E2E_BUILD/NQ_TPS_LONG pass through)
 # Results: /data/Jarrel/nq-cpp/lead/e2e-results/<run name>/summary.json
 set -uo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Run from a private copy so edits to this file during a run cannot corrupt the running wrapper.
+if [[ -z ${E2E_RUN_COPY:-} ]]; then
+  t=$(mktemp /tmp/e2e_run.XXXXXX.sh); cp "${BASH_SOURCE[0]}" "$t"
+  E2E_RUN_COPY=1 E2E_RUN_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) exec bash "$t" "$@"
+fi
+HERE=$E2E_RUN_HERE
 WT=$(cd "${1:?worktree}" && pwd); shift; NAME=$(basename "$WT")
 HOSTS=user@27949c5a15a04169.spark-33.ssh.enverge.dev
 SSH=(ssh -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/enverge-spark-watch/known_hosts -i $HOME/.ssh/id_ed25519 -o ServerAliveInterval=30)
