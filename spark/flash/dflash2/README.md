@@ -388,10 +388,10 @@ structured 20.3 to 26.2 vs 20.0 to 27.2. Greedy (one run each): prose
 
 **KLD.** Three boots of the unchanged baseline measured 0.0757, 0.0802 and
 0.0780 (mean 0.0780); which experts happen to be loaded at 4 bits depends on
-load timing, so the value moves between boots. Four runs with changes measured
-0.0832, 0.0815, 0.0825 and 0.0780 (mean 0.0813; the last two are the final
-configuration). The difference of the means, +0.003, is within the run-to-run
-spread (t of about 1.8). The FP8 and BF16 kernels
+load timing, so the value moves between boots. Six runs with changes measured
+0.0780 to 0.0832 (mean 0.0806; the final configuration measured 0.0825 and
+0.0780). The difference of the means, +0.0026, is about one run-to-run standard
+deviation (0.0023). The FP8 and BF16 kernels
 are closer to the exact products than the ones they replace (their notes), and
 greedy output on the five fixed prompts (256 tokens) did not change. This
 build's KLD is lower than the accepted MTP2 run's 0.0901 because it keeps more
