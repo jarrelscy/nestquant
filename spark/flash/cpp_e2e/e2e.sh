@@ -63,6 +63,7 @@ mkdir -p "$RUN/tokens" "$RUN/output" "$RUN/prof" "$RUN/guard"; cp "$HOME/cpp/lea
 # Server code from the snapshot: whole sm120 dir, and spark/flash modules not staged by the recipe.
 DOCK="-v $RD/src/sm120:/nq/sm120:ro -v $RUN/nq_spark_kld.py:/diag/nq_spark_kld.py:ro"
 for f in "$RD/src/spark/flash/"*.py "$RD/src/spark/flash/"*.cu; do [[ -f $f ]] || continue; b=$(basename "$f")
+  [[ -e $RUN/$b ]] && continue   # staged by the recipe manifest and mounted by run_exp.sh itself
   case $b in nq_flash_runtime.py|jt_runtime.py|nq_flash_plugin.py|nq_flash_fp4_kv.py) ;; *) DOCK+=" -v $f:/nq/spark/flash/$b:ro";; esac; done
 [[ ${E2E_MOUNT_STREAMING:-0} == 1 ]] && DOCK+=" -v $RD/src/streaming:/nq/streaming:ro"
 if [[ ${E2E_BUILD:-} == served ]]; then BUILD=served; else

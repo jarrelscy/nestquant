@@ -15,6 +15,7 @@ UNCHANGED=['startup_thp.py','startup_sentinel.py','packet_timing.py','prewarm_ml
            'guard.py','resource_snapshot.py','thinking_on.jinja']
 CHANGED=['sitecustomize.py','sparse_attn_indexer_kpool.py','nq_flash_plugin.py','jt_runtime.py','loader_memory_diagnostic.py','runtime.py']
 NEW=['nq_flash_fp4_kv.py','u_distribution_3161_flat50.json','run_spark_dflash2.sh','budget.py','prepare_nomtp.py','smoke.py']
+PARENT_NEW=['nq_fp8_smallm.py','fp8smallm.cu']   # cpp/fp8 small-M FP8 decode kernel (NQ_FP8_SMALLM)
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 
 def build():
@@ -29,6 +30,7 @@ def build():
         if accepted.get(n)==h:raise SystemExit(f'{n} is listed as changed but is identical')
         out[n]=dict(source=n,sha256=h,vs_accepted_kld_run='changed')
     for n in NEW:out[n]=dict(source=n,sha256=sha(HERE/n),vs_accepted_kld_run='new')
+    for n in PARENT_NEW:out[n]=dict(source=f'../{n}',sha256=sha(HERE.parent/n),vs_accepted_kld_run='new')
     for p in sorted((HERE/'vllm_overlay/files').rglob('*.py')):
         rel=p.relative_to(HERE).as_posix();out[rel]=dict(source=rel,sha256=sha(p),vs_accepted_kld_run='new')
     return out

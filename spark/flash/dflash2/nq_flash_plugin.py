@@ -109,3 +109,6 @@ def install():
   return output
  GPUModelRunner.sample_tokens=sample_tokens
  Fp8Config._nq_flash_installed=True
+ # Opt-in small-M FP8 decode kernel (NQ_FP8_SMALLM=1, cpp/fp8); after the Fp8Config patch so it sees every FP8 linear.
+ from nq_fp8_smallm import install as install_fp8_smallm
+ install_fp8_smallm()
