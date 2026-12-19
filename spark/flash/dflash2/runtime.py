@@ -18,6 +18,11 @@ choices, same MoE inputs):
                          for the first n decode passes and fails on any difference beyond that.
   NQ_CPP_MAILBOX_SKIP=1  skip a layer's mailbox kernel when the executor has no operation in flight and no
                          row waiting to be applied for that layer (the kernel would be a no-op).
+  NQ_CPP_PIN_SLOTS=1     long-term pin the host-mapped expert slot pool (cudaHostAlloc memory; on GB10 these
+                         are ordinary shared-memory pages, VmPin 0, so kernel compaction may migrate them while
+                         the GPU reads them) by registering it as io_uring fixed buffers (FOLL_LONGTERM). Pinned
+                         pages are skipped by compaction. Same memory, same contents; needs CAP_IPC_LOCK (the
+                         launcher grants it).
   NQ_FLASH_DEFER_COMMIT=1  the sampler hook only starts non-blocking copies of the rejection-sampler
                          outputs; the committed-row predictor update runs after the drafter's proposal is
                          enqueued (plugin sample_tokens hook), or at the next begin(). Same rows, same next
@@ -116,11 +121,28 @@ class Runtime:
        max_demotions=int(os.environ.get('NQ_FLASH_PREFETCH_MAX_DEMOTIONS','32')),
        lookahead_seconds=float(os.environ.get('NQ_FLASH_PREFETCH_SECONDS','0.1')))
   else:s.executor.apply(*s.pool.operations(),s.pool)
+  if _flag('NQ_CPP_PIN_SLOTS'):s.pin_slots()
   s.started=True;s.drain();s.executor.io_stats("routing_metrics")
   print(json.dumps({'nq_flash':'ready','active_slots':nactive,'spare_slots':spares,'fixed':s.predictor.n_fixed,'fixed_per_layer':s.predictor.fixed_counts,'fixed_ranking':'fixed_set.json:score','fixed_ids':{str(L):ids.tolist() for L,ids in zip(s.predictor.layers,s.predictor.fixed_ids)},'floating_slots':nactive-s.predictor.n_fixed,
         'record_bytes':s.executor.rb,'host_mapped_slots':s.executor.unified,
         'slot_bytes':(nactive+spares)*s.executor.rb,'predictor_bytes':sum(p.numel()*p.element_size() for p in s.predictor.net.model.parameters()),
         'cpp_hook':s.hook,'cpp_mailbox_skip':s.mb_skip,'defer_commit':s.defer}),flush=True)
+ def pin_slots(s):
+  """Pin the slot pool with io_uring buffer registration (raw syscalls; aarch64 io_uring_setup=425, register=427)."""
+  import ctypes
+  t0=time.monotonic();sl=s.executor.slots;base=sl.data_ptr();size=sl.numel()*sl.element_size()
+  libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long
+  params=(ctypes.c_uint8*120)()
+  fd=libc.syscall(425,ctypes.c_uint(4),params)
+  if fd<0:raise OSError(ctypes.get_errno(),'io_uring_setup')
+  chunk=1<<30;n=(size+chunk-1)//chunk
+  class iovec(ctypes.Structure):_fields_=[('base',ctypes.c_void_p),('len',ctypes.c_size_t)]
+  iov=(iovec*n)(*[iovec(base+i*chunk,min(chunk,size-i*chunk)) for i in range(n)])
+  r=libc.syscall(427,ctypes.c_int(fd),ctypes.c_uint(0),iov,ctypes.c_uint(n))
+  if r<0:raise OSError(ctypes.get_errno(),'io_uring_register(IORING_REGISTER_BUFFERS)')
+  s._pin_ring=fd
+  vmpin=[l for l in open('/proc/self/status') if l.startswith('VmPin')]
+  print(json.dumps({'nq_cpp_pin_slots':'pinned','bytes':size,'buffers':n,'seconds':round(time.monotonic()-t0,2),'vmpin':vmpin[0].split(':')[1].strip() if vmpin else None}),flush=True)
  def poll(s):
   s.executor.poll(s.pool)
   if s.prefetch is not None:s.prefetch.pump()
