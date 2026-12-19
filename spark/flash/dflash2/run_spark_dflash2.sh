@@ -69,11 +69,13 @@ CHECK_MEMORY
   # Faster decode (2026-12-19, README "Faster decode kernels"): on unless set to 0 (NQ_MOE_KERNEL= to turn off):
   # NQ_MOE_KERNEL=b, NQ_FP8_SMALLM, NQ_BF16_SMALLM, NQ_CPP_HOOK, NQ_FLASH_BATCHED_POLICY, NQ_FLASH_DEFER_COMMIT.
   # K drafts per step; verify = K+1 rows, which must stay on the 8-row MoE decode kernel.
-  ns=${NUM_SPEC:-5}; [[ $ns =~ ^[1-7]$ ]] || { echo 'NUM_SPEC must be 1..7.' >&2; exit 1; }
+  # NUM_SPEC=0 (diagnostic only): no drafter, plain decode; the KV pool keeps the K=5 size.
+  ns=${NUM_SPEC:-5}; [[ $ns =~ ^[0-7]$ ]] || { echo 'NUM_SPEC must be 0..7.' >&2; exit 1; }
   maxlen=${NQ_MAXLEN:-65536}
   # Exact pool for this K and length (budget.py); extra K costs 4 pool blocks (~0.2 GiB) each.
-  kv=${NQ_KV_BYTES:-$(python3 -I "$RUN/budget.py" kv-bytes "$ns" "$maxlen")}
+  kv=${NQ_KV_BYTES:-$(python3 -I "$RUN/budget.py" kv-bytes "$(( ns > 0 ? ns : 5 ))" "$maxlen")}
   spec=$(printf '{"method":"dflash","model":"/data/dflash2","num_speculative_tokens":%d,"draft_sample_method":"probabilistic","rejection_sample_method":"standard","attention_backend":"FLASH_ATTN","kv_cache_dtype":"auto","draft_tensor_parallel_size":1}' "$ns")
+  specargs=(--speculative-config "$spec"); [[ $ns == 0 ]] && specargs=()
   vmounts=()
   while IFS= read -r rel; do vmounts+=(-v "$RUN/vllm_overlay/files/$rel:/opt/vllm/vllm/$rel:ro"); done < <(cd "$RUN/vllm_overlay/files" && find . -type f -name '*.py' | sed 's#^\./##' | sort)
   mkdir -p "$DATA/cache" "$DATA/dflash2-startup-cache/torchinductor_root"
@@ -113,7 +115,7 @@ CHECK_MEMORY
    --tensor-parallel-size 1 --max-num-seqs 1 --max-model-len "$maxlen" \
    --gpu-memory-utilization 0.50 --kv-cache-memory-bytes "$kv" \
    --max-num-batched-tokens 1024 --enforce-eager --no-enable-prefix-caching --kv-cache-dtype fp8 \
-   --speculative-config "$spec" \
+   "${specargs[@]}" \
    --chat-template "$chat_template" "${thinking_args[@]}" \
    --override-generation-config '{"temperature":0.7,"top_p":0.95}' \
    --trust-remote-code --enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm45 \
