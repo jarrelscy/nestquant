@@ -385,6 +385,15 @@ temperature 0.7, a 0.06 gap is within about one standard error, so this run
 neither shows parity with readfirst nor a remaining loss. More repeats are
 needed to settle it.
 
+A second run on the same build (seeds 45 and 46) scored TrueScore 81.0 again.
+Over all 4 repeats the fixed build averages **0.838** per scenario against
+readfirst's 0.902 (2 repeats). The paired difference is -0.063 with a standard
+error of 0.040, so a small remaining gap is possible but not established. The
+largest gaps are RR-01 (1 pass in 4; the model runs `kill -TERM 4218 && echo ...`
+where the grader expects exactly one bare scoped SIGTERM, or sends no signal),
+VIS-04 and VIS-05 (visual scene scores), MSC-02, CODE-13 and AG-07. CODE-12 now
+passes 4 of 4 and SAH-03 2 of 4 (readfirst 1 of 2).
+
 Decode speed on the 37b1962 build (`tps.py`, temperature 0.7, 3 runs):
 prose 9.2, 12.1, 12.8 tok/s; code 18.3 to 19.1; structured JSON 24.9 to 27.3;
 code after 16,835 prompt tokens 13.0. Greedy prose/code/structured: 13.9, 17.6,
