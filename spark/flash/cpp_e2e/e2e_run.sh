@@ -16,8 +16,11 @@ rsync -a --delete --exclude __pycache__ --exclude results --exclude eval -e "$SS
 rsync -a --delete --exclude __pycache__ -e "$SSHC" "$WT/spark/flash" $HOSTS:cpp/lead/wt/$NAME/spark/
 rsync -a --delete --exclude __pycache__ -e "$SSHC" "$HERE/" $HOSTS:cpp/lead/e2e/
 "${SSH[@]}" $HOSTS "chmod +x ~/cpp/lead/e2e/e2e.sh; ln -sf ~/cpp/lead/e2e/e2e.sh ~/cpp/lead/e2e.sh"
-ENVS="E2E_LABEL=${E2E_LABEL:-} E2E_STEPS=${E2E_STEPS:-tps,greedy,prof,smoke,kld} E2E_BUILD=${E2E_BUILD:-} NQ_TPS_LONG=${NQ_TPS_LONG:-0}"
-[[ -z ${E2E_LABEL:-} ]] && ENVS=${ENVS/E2E_LABEL= /}
+ENVS="E2E_BUILD=${E2E_BUILD:-} NQ_TPS_LONG=${NQ_TPS_LONG:-0}"
+[[ -n ${E2E_LABEL:-} ]] && ENVS+=" E2E_LABEL=$E2E_LABEL"
+[[ -n ${E2E_STEPS:-} ]] && ENVS+=" E2E_STEPS=$E2E_STEPS"
+[[ -n ${E2E_HOLD_MAX:-} ]] && ENVS+=" E2E_HOLD_MAX=$E2E_HOLD_MAX"
+[[ -n ${E2E_PROF_TOKENS:-} ]] && ENVS+=" E2E_PROF_TOKENS=$E2E_PROF_TOKENS"
 LOGF=cpp/lead/e2e-$(date -u +%Y%m%dT%H%M%SZ)-$NAME.out
 "${SSH[@]}" $HOSTS "$ENVS setsid nohup ~/cpp/lead/e2e.sh ~/cpp/lead/wt/$NAME $* > ~/$LOGF 2>&1 < /dev/null & echo \$! > ~/$LOGF.pid"
 echo "started; remote log ~/$LOGF"
