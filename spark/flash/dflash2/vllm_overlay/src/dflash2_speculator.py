@@ -17,6 +17,9 @@ from vllm.v1.worker.gpu.sample.gumbel import tl_rand32, tl_rand64
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 
+DRAFT_GUMBEL_SALT = tl.constexpr(0x2545F4914F6CDD1D)
+
+
 @triton.jit
 def gumbel_noised_argmax(
     logits,
@@ -70,6 +73,11 @@ def _selector_walk_kernel(
     valid = req_state >= 0
     temperature = tl.load(temperature_ptr + req_state, mask=valid, other=0.0)
     seed = tl.load(seeds_ptr + req_state, mask=valid, other=0)
+    # The draft must NOT reuse the Gumbel noise that _resample_kernel uses for the
+    # same (seed, pos, token): conditioning on the draft winning truncates the
+    # candidates' noise and biases the residual resample toward non-candidates.
+    # Use an independent Philox stream for the draft walk.
+    seed = seed ^ DRAFT_GUMBEL_SALT
     previous = 0
     for step in range(num_steps):
         flat = row * num_steps + step

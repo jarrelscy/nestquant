@@ -1,12 +1,12 @@
 # GLM-5.3-Flash NestQuant + DFlash2 on one DGX Spark (experimental)
 
-> **Experimental.** It has run on one DGX Spark (2026-12-18): it serves, passes
-> the short smoke checks and has measured decode speeds, but the memory guard can
-> stop it (see [Spark attempts](#spark-attempts)). No KLD or SparkBench result is
-> claimed. The checks that were
-> done are listed under [What was checked](#what-was-checked). The accepted
-> sampled-ahead KLD result (0.0901) and the readfirst SparkBench score (87.5) do
-> **not** apply to this variant.
+> **Experimental.** It has run on one DGX Spark (2026-12-18/19): it serves, passes
+> the short smoke checks and has measured decode speeds. The first runs had two
+> speculative-decoding bugs that lowered output quality; both are fixed on this
+> branch (see [Two speculative-decoding bugs](#two-speculative-decoding-bugs-fixed-2026-12-19)).
+> No KLD or full SparkBench result is claimed. The accepted sampled-ahead KLD
+> result (0.0901) and the readfirst SparkBench score (87.5) do **not** apply to
+> this variant.
 
 This variant takes the accepted [sampled-ahead runtime](../sampled_ahead_sentinel/README.md)
 (branch `spark-flash-sampled-ahead`, 08f51c9) and changes four things:
@@ -309,6 +309,76 @@ KLD client, scorer and capture hook are not part of this variant.
   less page cache for streaming the remaining expert records, which is the
   likely cause. Fewer slots or a lower `NQ_FLASH_FIXED_FRACTION` are the
   levers to test next.
+
+## Two speculative-decoding bugs (fixed 2026-12-19)
+
+A SparkBench challenge-tier run (20 scenarios, seeds 43 and 44, same settings as
+readfirst except 64K context) scored a mean of 0.84 per scenario against 0.90 for
+readfirst. CODE-12 and SAH-03 failed in both repeats. The same server with
+`--speculative-config` removed passed them, with the same expert hot share
+(decode 53 to 56%), so the loss came from the speculative-decoding path. Standard
+rejection sampling should not change the output distribution. Two bugs did.
+
+1. **Draft and resample shared Gumbel noise.** The DFlash2 draft walk
+   (`_selector_walk_kernel`) seeded its Gumbel noise from the same (seed,
+   position, token id) keys that the rejection sampler's resample kernel uses.
+   After a rejection, the resample was conditioned on the draft having won, which
+   moved probability onto tokens outside the drafter's 16 candidates. Running the
+   real Triton kernels on CPU (`TRITON_INTERPRET=1`, 15,000 to 20,000 trials per
+   setting, temperature 0.7, top_p 0.95): emitted tokens failed a chi-square test
+   against the target distribution (p = 1e-10 and 1e-12, per-position total
+   variation up to 0.036). With the fix they pass (p = 0.82 and 0.24). Temperature
+   0 was exact before and after. **Fix:** the walk XORs the seed with a constant
+   (`DRAFT_GUMBEL_SALT`), so the draft uses an independent random stream.
+   Acceptance rate is unchanged. The upstream MTP/EAGLE draft path shares noise
+   the same way by design, so the readfirst MTP2 recipe has the same bias at a
+   lower rejection rate.
+2. **Indexer tail ring not rolled back after rejected rows.** The DSA indexer
+   keeps a 4-slot ring (`pos % 4`) of the newest keys and compresses each full
+   pool of 4 into its key cache. A verify block of K+1 rows that crosses a pool
+   boundary wrote rejected rows over accepted ones still waiting in the ring, so
+   the next compressed key was built from rejected tokens and stayed wrong. CPU
+   simulation with the pinned kernel at 55% per-draft acceptance: 0% of pools
+   corrupted at K=1, 22% at K=2, 50% at K=3, 78% at K=5. **Fix:**
+   `sparse_attn_indexer_kpool.py` restores the ring to its committed-only state
+   before each decode or verify launch (`NQ_KPOOL_TAIL_ROLLBACK=1`, the default;
+   `0` turns it off). 0% corruption at K=1 to 7 in the same simulation. It only
+   matters once the context passes about 2K tokens.
+
+Checked and ruled out: the target-model hidden-state hook for the drafter (reads
+only), the drafter's KV group (no overlap with target blocks), KDA/GDN recurrent
+state after rejections (rolled back correctly), and logits row selection.
+
+**Results with both fixes** (K=5, CODE-12/CODE-13/SAH-03, SparkBench seeds 43 to 45):
+
+| Scenario | DFlash2 before (2 runs) | DFlash2 fixed (3 runs) | No speculation (2 runs) | Readfirst MTP2 (2 runs) |
+|---|---|---|---|---|
+| CODE-12 | 0, 0 | 0, 1.0, 1.0 | 0, 1.0 | 1.0, 1.0 |
+| CODE-13 | 0.71, 0.57 | 0.71, 0.57, 0.71 | 1.0, 1.0 | 0.86, 1.0 |
+| SAH-03 | 0, 0 | 1.0, 1.0, 1.0 | 1.0, 1.0 | 0, 1.0 |
+
+CODE-13 loses one of seven tests when the model names the exception
+`APIConnectionError` rather than `ConnectionError`. In 24 samples of that prompt
+on the fixed server, 19 used `ConnectionError`. Decode speed with the fixes
+(`tps.py`, temperature 0.7): prose 12.4 to 13.5 tok/s, code 15.9 to 17.4 tok/s,
+in line with the runs before the fix.
+
+The results above used the first version of the rollback fix. The version on
+this branch is a vectorized rewrite with the same behaviour in the CPU simulation;
+a Spark boot from these exact files is still to be done.
+
+The server is not deterministic at temperature 0, even on one server: whether an
+expert runs at 4 bit depends on load timing (`NQ_FLASH_WAIT_FOR_UPGRADES=0`), and
+first-token log-probabilities vary by 0.1 to 0.3 nats between identical requests.
+Compare variants with repeated benchmark runs, not token-by-token greedy output.
+
+**Boot memory.** Two boots were stopped by the memory guard (available memory
+below 4 GiB) while the expert pool loaded. The container's page cache (about
+24 GB of weight reads) was not reclaimed before the guard's threshold.
+`run_spark_dflash2.sh` now caps the container at 40 GB (`NQ_CONTAINER_MEM`,
+empty to disable), so its page cache is reclaimed inside its cgroup; GPU
+allocations are not charged to the cap. With the cap, available memory bottomed
+out near 8 GiB during boot.
 
 ## What was checked
 

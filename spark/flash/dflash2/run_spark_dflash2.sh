@@ -71,7 +71,12 @@ CHECK_MEMORY
   vmounts=()
   while IFS= read -r rel; do vmounts+=(-v "$RUN/vllm_overlay/files/$rel:/opt/vllm/vllm/$rel:ro"); done < <(cd "$RUN/vllm_overlay/files" && find . -type f -name '*.py' | sed 's#^\./##' | sort)
   mkdir -p "$DATA/cache" "$DATA/dflash2-startup-cache/torchinductor_root"
-  docker run -d --name "$NAME" "${thinking_mount[@]}" "${vmounts[@]}" \
+  # Cap the container's host memory (not GPU allocations, which memcg does not charge) so its page cache
+  # (~24 GB of weight/expert file reads) is reclaimed inside the cgroup while the ~27 GB expert shmem pool
+  # fills. Without it host available memory fell below guard.py's 4 GiB kill threshold during boot
+  # (two of three DFlash2 boots killed); with 40g the boot bottomed out near 8 GiB. NQ_CONTAINER_MEM= disables.
+  cmem=${NQ_CONTAINER_MEM-40g}; memargs=(); [[ -n $cmem ]] && memargs=(--memory "$cmem" --memory-swap "$cmem")
+  docker run -d --name "$NAME" "${memargs[@]}" "${thinking_mount[@]}" "${vmounts[@]}" \
    -v "$RUN:/data/kld-sampled-ahead-sentinel" \
    -v "$RUN/startup_sentinel.py:/diag/startup_sentinel.py:ro" -v "$RUN/sparse_attn_indexer_kpool.py:/opt/vllm/vllm/model_executor/layers/sparse_attn_indexer_kpool.py:ro" -v "$RUN/packet_timing.py:/diag/packet_timing.py:ro" -v "$RUN/loader_memory_diagnostic.py:/diag/loader_memory_diagnostic.py:ro" -v "$RUN/prewarm_mla.py:/diag/prewarm_mla.py:ro" -v "$RUN/startup_thp.py:/diag/startup_thp.py:ro" -v "$RUN/sitecustomize.py:/diag/sitecustomize.py:ro" \
    -v "$RUN/gdn_attn_initcheck.py:/opt/vllm/vllm/v1/attention/backends/gdn_attn.py:ro" \
