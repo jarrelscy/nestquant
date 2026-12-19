@@ -24,6 +24,10 @@ _original_patch_runner=loader_memory_diagnostic.patch_runner
 def _patch_runner(module):
     import nq_flash_runtime,jt_runtime
     _original_patch_runner(module)
+    if os.environ.get('NQ_BF16_SMALLM')=='1':
+        # cpp/bf16 small-M BF16 GEMM kernels (spark/flash/bf16_smallm/CPP_NOTES.md)
+        from bf16_smallm import nq_bf16_smallm
+        nq_bf16_smallm.install()
     import packet_timing
     packet_timing.install(nq_flash_runtime,jt_runtime,str(out))
     if os.environ.get('NQ_E2E_KLD','1')=='1':

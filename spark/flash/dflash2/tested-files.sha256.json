@@ -1,4 +1,19 @@
 {
+ "bf16_smallm/nq_bf16_smallm.py": {
+  "sha256": "0d206df9acafa9cdb8459d69c17f65f416249409afbd5dc3a7b9107061934164",
+  "source": "../bf16_smallm/nq_bf16_smallm.py",
+  "vs_accepted_kld_run": "new"
+ },
+ "bf16_smallm/smallm.cu": {
+  "sha256": "1b52b56dced69425b325d2d35f1b57ecfab36f99ec3c7c5ce8b0d21a3c07fef6",
+  "source": "../bf16_smallm/smallm.cu",
+  "vs_accepted_kld_run": "new"
+ },
+ "bf16_smallm/smallm.py": {
+  "sha256": "7649befeb7a493c7250c4bcad4b6179872f89fd4330ea65da88ef9eaedacccd6",
+  "source": "../bf16_smallm/smallm.py",
+  "vs_accepted_kld_run": "new"
+ },
  "budget.py": {
   "sha256": "baa050ed571364bdd7dd38c43bbbe174964312246a612c83be2ce5ab7b7967f6",
   "source": "budget.py",
@@ -65,7 +80,7 @@
   "vs_accepted_kld_run": "unchanged"
  },
  "run_spark_dflash2.sh": {
-  "sha256": "d80f72ec587559cadb1ecbfb748e5a095a7fe226068b77e9be5a6460e36087d6",
+  "sha256": "6b65060d7cf2be19c2751d45ac8c5e762bb3cda9b011a50504fa0bbfdc610138",
   "source": "run_spark_dflash2.sh",
   "vs_accepted_kld_run": "new"
  },
@@ -75,7 +90,7 @@
   "vs_accepted_kld_run": "changed"
  },
  "sitecustomize.py": {
-  "sha256": "a7fee960d18b3915906bab1140fde55472f04f51415f50d03504f339bdab4648",
+  "sha256": "f2c9c9b308d3d2b2ea965cf7328deb2f0834a24d8ea48bd124e33b612d6104c7",
   "source": "sitecustomize.py",
   "vs_accepted_kld_run": "changed"
  },

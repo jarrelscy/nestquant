@@ -15,7 +15,8 @@ UNCHANGED=['startup_thp.py','startup_sentinel.py','packet_timing.py','prewarm_ml
            'guard.py','resource_snapshot.py','thinking_on.jinja']
 CHANGED=['sitecustomize.py','sparse_attn_indexer_kpool.py','nq_flash_plugin.py','jt_runtime.py','loader_memory_diagnostic.py','runtime.py']
 NEW=['nq_flash_fp4_kv.py','u_distribution_3161_flat50.json','run_spark_dflash2.sh','budget.py','prepare_nomtp.py','smoke.py']
-PARENT_NEW=['nq_fp8_smallm.py','fp8smallm.cu']   # cpp/fp8 small-M FP8 decode kernel (NQ_FP8_SMALLM)
+PARENT_NEW=['nq_fp8_smallm.py','fp8smallm.cu',   # cpp/fp8 small-M FP8 decode kernel (NQ_FP8_SMALLM)
+            'bf16_smallm/nq_bf16_smallm.py','bf16_smallm/smallm.py','bf16_smallm/smallm.cu']   # cpp/bf16 (NQ_BF16_SMALLM)
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 
 def build():
