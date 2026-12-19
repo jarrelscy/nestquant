@@ -231,6 +231,7 @@ def entry(ex,level):
     return e
 
 class MoELayer:
+    cfg_gu_a=[1,8,16];cfg_dn_a=[1,8,16,2]   # moe-a tiles (cpw, sb, nst[, 2 = fused down]); tuned on GB10 for H=4096/I=2048
     """Device table [E,TBL_W] + workspace for up to Bmax tokens. Table entries are flipped in place (graph-safe)."""
     def __init__(s,E,H,I,nm_gu=0,nm_dn=0,Bmax=4,topk=8,G=4,dev='cuda',mod=None):
         """nm_*: flagged chunks per strip for experts in mask mode (ignored for dense experts)."""
@@ -242,6 +243,11 @@ class MoELayer:
         s.zd=torch.zeros(S*(I//128)*4,dtype=torch.float32,device=dev);s.cnt_h=torch.zeros(S*(I//128),dtype=torch.int32,device=dev)
         s.out=torch.zeros(Bmax,H,dtype=torch.float32,device=dev)
         s.cfg_gu=[1,8,3];s.cfg_dn=[1,8,2];s.hits_ptr=0   # set to a (host-mapped) int32 [E] pointer to export routing hits
+        # NQ_MOE_KERNEL=a (moe-a): routing/token rotation hoisted into one pre-kernel (moe_forward_a); default unchanged
+        s.kern=os.environ.get('NQ_MOE_KERNEL','')
+        if s.kern=='a':
+            s.rt=torch.zeros(8192,dtype=torch.uint8,device=dev);s.xsg=torch.zeros(S,2,H,dtype=torch.float16,device=dev)
+            s.zg=torch.zeros(S,4,dtype=torch.float32,device=dev)
     def set(s,e,ex,level):
         w=had_dn(ex);assert w in (128,512) and s.I%w==0,f'in_had_down {w} must be 128 or 512 and divide I={s.I}'
         if getattr(ex,'lr',None) is not None:assert ex.rg<=4 and ex.rd<=4 and ex.lr.dtype==torch.float16
@@ -257,6 +263,10 @@ class MoELayer:
         """table: optional [E,TBL_W] override (default s.table), e.g. NQ_LMPF ring rows"""
         assert x.dtype==torch.float16 and rw.dtype==torch.float16 and sel.dtype==torch.int64,(x.dtype,rw.dtype,sel.dtype)
         out=s.out[:x.shape[0]] if out is None else out
+        if s.kern=='a':
+            s.M.moe_forward_a(x,sel,rw,s.table if table is None else table,out,s.acc_gu,s.h,s.acc_d,s.cnt_gu,s.cnt_d,s.wq,s.I,s.nm_gu,s.nm_dn,
+                          cfg_gu or s.cfg_gu_a,cfg_dn or s.cfg_dn_a,s.G,force_level,which,s.hits_ptr,s.zd,s.cnt_h,s.rt,s.xsg,s.zg)
+            return out
         s.M.moe_forward(x,sel,rw,s.table if table is None else table,out,s.acc_gu,s.h,s.acc_d,s.cnt_gu,s.cnt_d,s.wq,s.I,s.nm_gu,s.nm_dn,
                       cfg_gu or s.cfg_gu,cfg_dn or s.cfg_dn,s.G,force_level,which,s.hits_ptr,s.zd,s.cnt_h)
         return out

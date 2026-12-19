@@ -514,6 +514,33 @@ __device__ __forceinline__ void gemv_body(const Planes& P, int strip, int C, int
         }
     }
 }
+// moe-a: gemv_body with the block prologue (token inputs -> smem) issued after the first weight loads
+template <int LV, int G, int CPW, int RC, class PRO>
+__device__ __forceinline__ void gemv_body_a(const Planes& P, int strip, int C, int nm, int nstrips, int chunk0, int NST, float* acc,
+                                          const half* xs, int kslice, int lane, int ntok, PRO pro WDP)
+{
+    Ctx X; X.strip = strip; X.C = C; X.nm = nm; X.fl = 0;
+    X.nrec_r = (size_t)nstrips * (LV == 5 ? nm : C) * 32; X.nrec_b = (size_t)nstrips * C * 32;
+    if constexpr (LV == 5) X.fl = __ldg((const unsigned long long*)P.flags + strip);
+    Stage<LV, CPW, RC> SA, SB_;
+    load_stage<LV, CPW, RC>(SA, P, X, chunk0, lane);
+    if (NST > 1) load_stage<LV, CPW, RC>(SB_, P, X, chunk0 + CPW, lane);
+    pro();            // token inputs -> smem while the first weight stages are in flight
+    __syncthreads();
+    const int kabs = chunk0 * 128;
+    for (int s = 0; s < NST; s += 2)
+    {
+        { float pa[4] = {0, 0, 0, 0}; compute_stage<LV, G, CPW, RC>(SA, pa, xs, kslice, s * CPW * 128, lane, ntok WDC(kabs));
+          acc[0] += pa[0]; acc[1] += pa[1]; acc[2] += pa[2]; acc[3] += pa[3]; }   // short MMA chains (see moe-a notes)
+        if (s + 2 < NST) load_stage<LV, CPW, RC>(SA, P, X, chunk0 + (s + 2) * CPW, lane);
+        if (s + 1 < NST)
+        {
+            { float pa[4] = {0, 0, 0, 0}; compute_stage<LV, G, CPW, RC>(SB_, pa, xs, kslice, (s + 1) * CPW * 128, lane, ntok WDC(kabs));
+              acc[0] += pa[0]; acc[1] += pa[1]; acc[2] += pa[2]; acc[3] += pa[3]; }
+            if (s + 3 < NST) load_stage<LV, CPW, RC>(SB_, P, X, chunk0 + (s + 3) * CPW, lane);
+        }
+    }
+}
 
 __device__ __forceinline__ Planes planes_of(const int64_t* ent, int off)
 {
@@ -1007,6 +1034,552 @@ double swiglu_limit() {
 }
 std::vector<int64_t> bk_codes() { return {(NQ_BK_GU & NQ_BK_CODES) | 1, (NQ_BK_DN & NQ_BK_CODES) | 1}; }
 
+// ============================== moe-a (NQ_MOE_KERNEL=a): routing + token rotation hoisted out of the GEMV blocks ======
+// Same decode, same GEMV/atomics/finisher/combine math as nq_moe (do_item), but
+//   nq_route_a (grid S blocks): dedups the routing ONCE (route(), identical run order) into a global RunTab, and per
+//       slot precomputes xs = fp16(WHT128(x * su_g|su_u)) [S][2][H] and z_gu = x V_gu^T [S][4] (same fp32 op order
+//       as the old prologue/finisher, so the values are bit-identical);
+//   nq_moe_a: blocks read their run from the RunTab (blocks past nruns exit after one load), issue the first weight
+//       stages before staging the token inputs (latency overlap), then run the unchanged GEMV + epilogue.
+struct RunTab { int nruns, pad; RunInfo R[64]; };
+template <int G, int CPW, int MODE>
+__device__ __forceinline__ void do_item_a(const MoeArgs& a, const RunInfo& R, int nruns, int z, int bx, int by, int NY,
+                                          uint32_t* smem, int* last_s, const half* __restrict__ xsg, const float* __restrict__ zg)
+{
+    int& last = *last_s;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, SB = blockDim.x >> 5;
+    const int N = MODE == 0 ? 2 * a.I : a.H, K = MODE == 0 ? a.H : a.I;
+    const int strip = bx * SB + warp;
+    const int C = K / 128, kslice = CPW * a.NST * 128, k0 = by * kslice;
+    const int ntok = R.ntok, lv = R.level;
+    const half* signs = (const half*)R.ent[9];
+    half* xs = (half*)smem;
+
+    // prologue (runs after the first weight stages are issued, see gemv_body_a): copy the run's token inputs for this
+    // k-slice into smem. MODE 0: xs = fp16(WHT128(x * su)) precomputed by nq_route_a per slot; MODE 1: h[slot].
+    auto pro = [&]()
+    {
+        const half* src0 = MODE == 0 ? xsg + (size_t)(bx * SB * 16 >= a.I) * a.H : a.h;
+        const size_t sstr = MODE == 0 ? 2 * (size_t)a.H : (size_t)a.I;
+        for (int i = threadIdx.x; i < ntok * kslice / 8; i += blockDim.x)
+        {
+            int j = i / (kslice / 8), kk = i % (kslice / 8);
+            ((uint4*)(xs + j * kslice))[kk] = __ldcg((const uint4*)(src0 + (size_t)R.slot[j] * sstr + k0) + kk);
+        }
+    };
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const Planes P = planes_of(R.ent, MODE == 0 ? 1 : 5);
+    const int nm = MODE == 0 ? a.nm_gu : a.nm_dn;
+    const int chunk0 = by * CPW * a.NST;
+#ifdef NQ_WDUMP
+    half* wd = (a.wdump[MODE] && R.e == a.dump_e) ? a.wdump[MODE] : nullptr; const int WK = K;
+#define WDX , wd, WK
+#else
+#define WDX
+#endif
+    const int NS = N / 16, rc = (int)R.ent[10 + MODE];
+    constexpr unsigned BKM = ((MODE == 0 ? NQ_BK_GU : NQ_BK_DN) & NQ_BK_CODES) | 1;
+    const int bk = (int)(R.ent[19] >> (8 * MODE)) & 0xFF, bkm = bk < 16 && ((BKM >> bk) & 1) ? bk : 0;
+// Instantiate only enabled base codes. Code 5 is Flash's 96-bit base.
+#if NQ_BK_CODES & 32
+#define BODY5(LVv, RCv) if (bkm == 5) { BODY1(LVv, (RCv) | 80); } else
+#else
+#define BODY5(LVv, RCv)
+#endif
+#if NQ_BK_CODES & 2
+#define BODY1BASE(LVv, RCv) if (bkm == 1) { BODY1(LVv, (RCv) | 16); } else
+#else
+#define BODY1BASE(LVv, RCv)
+#endif
+#define BODY(LVv, RCv) do { BODY5(LVv, RCv) BODY1BASE(LVv, RCv) { BODY1(LVv, RCv); } } while (0)
+#define BODY1(LVv, RCv) gemv_body_a<LVv, G, CPW, RCv>(P, strip, C, nm, NS, chunk0, a.NST, acc, xs, kslice, lane, ntok, pro WDX)
+#ifdef NQ_NO_MASK
+#define LV45(RCv) BODY(4, RCv)
+#else
+#define LV45(RCv) { if (P.flags) BODY(5, RCv); else BODY(4, RCv); }
+#endif
+    constexpr unsigned RKM = ((MODE == 0 ? NQ_RK_GU : NQ_RK_DN) & NQ_RK_CODES) | 1;
+    const int rcm = (RKM >> rc) & 1 ? rc : 0;
+    if (lv == 2) BODY(2, 0);
+    else switch (rcm)
+    {
+#if NQ_RK_CODES & 2
+        case 1: if constexpr (RKM & 2) LV45(1); break;
+#endif
+#if NQ_RK_CODES & 4
+        case 2: if constexpr (RKM & 4) LV45(2); break;
+#endif
+#if NQ_RK_CODES & 8
+        case 3: if constexpr (RKM & 8) LV45(3); break;
+#endif
+#if NQ_RK_CODES & 16
+        case 4: if constexpr (RKM & 16) LV45(4); break;
+#endif
+#if NQ_RK_CODES & 32
+        case 5: if constexpr (RKM & 32) LV45(5); break;
+#endif
+#if NQ_RK_CODES & 64
+        case 6: if constexpr (RKM & 64) LV45(6); break;
+#endif
+#if NQ_RK_CODES & 128
+        case 7: if constexpr (RKM & 128) LV45(7); break;
+#endif
+#if NQ_RK_CODES & 256
+        case 8: if constexpr (RKM & 256) LV45(8); break;
+#endif
+#if NQ_RK_CODES & 512
+        case 9: if constexpr (RKM & 512) LV45(9); break;
+#endif
+#if NQ_RK_CODES & 1024
+        case 10: if constexpr (RKM & 1024) LV45(10); break;
+#endif
+        default: LV45(0); break;
+    }
+#undef BODY
+#undef BODY5
+#undef BODY1BASE
+#undef BODY1
+#undef LV45
+#undef WDX
+
+    float* accb = MODE == 0 ? a.acc_gu : a.acc_d;
+    {
+        const int g = lane >> 2, t4 = lane & 3;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            int bb = t4 * 2 + (i & 1), row = strip * 16 + g + (i >> 1) * 8;
+            if (bb < ntok) atomicAdd(accb + (size_t)R.slot[bb] * N + row, acc[i]);
+        }
+    }
+    // arrival counters
+    const int rows0 = bx * SB * 16;
+    const int grp = MODE == 0 ? (rows0 % a.I) / 128 : rows0 / 128;
+    int* cnt = MODE == 0 ? a.cnt_gu + z * (a.I / 128) + grp : a.cnt_d + grp;
+    const int expect = (MODE == 0 ? 2 : nruns) * NY * (128 / (SB * 16));
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        int prev;
+        asm volatile ("atom.add.acq_rel.gpu.global.s32 %0, [%1], 1;" : "=r"(prev) : "l"(cnt) : "memory");
+        last = (prev == expect - 1);
+    }
+    __syncthreads();
+    if (!last) return;   // block-uniform
+    if constexpr (MODE == 0)
+    {
+        const half* sv_g = signs + a.H; const half* sv_u = sv_g + a.I; const half* su_d = sv_u + a.I;
+        float* sg = (float*)smem;   // [ntok][2][128]
+        __shared__ float zs[8 * 4];
+        const half* lrp = (const half*)R.ent[14];
+        const int rg = lrp ? (int)R.ent[16] : 0, rd = lrp ? (int)R.ent[17] : 0;
+        const half* U4 = lv == 4 ? (const half*)R.ent[15] : nullptr;
+        const int hw = (int)R.ent[18];
+        if (threadIdx.x < ntok * 4) zs[threadIdx.x] = __ldcg(zg + R.slot[threadIdx.x >> 2] * 4 + (threadIdx.x & 3));   // z_gu (nq_route_a)
+        if (rg) __syncthreads();
+        for (int task = warp; task < 2 * ntok; task += SB)
+        {
+            int j = task >> 1, up = task & 1, col = grp * 128 + lane * 4;
+            float* p = a.acc_gu + (size_t)R.slot[j] * N + up * a.I + col;
+            float4 f = __ldcg((const float4*)p); __stcg((float4*)p, make_float4(0, 0, 0, 0));
+            float v[4] = {f.x, f.y, f.z, f.w}, s[4];
+            wht128_warp(v, lane);
+            ld4h((up ? sv_u : sv_g) + col, s);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] *= s[i];
+            for (int r = 0; r < rg; ++r)
+            {
+                const float z = zs[j * 4 + r]; float u2[4], u4[4] = {0, 0, 0, 0};
+                const size_t o = (size_t)rg * a.H + (size_t)(up * rg + r) * a.I + col;
+                ld4h(lrp + o, u2); if (U4) ld4h(U4 + (o - (size_t)rg * a.H), u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] += z * u2[i] + z * u4[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) sg[(j * 2 + up) * 128 + lane * 4 + i] = v[i];
+        }
+        __syncthreads();
+        for (int j = warp; j < ntok; j += SB)
+        {
+            int col = grp * 128 + lane * 4; float s[4], v[4]; ld4h(su_d + col, s);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+            {
+                float gg = sg[(j * 2) * 128 + lane * 4 + i], uu = sg[(j * 2 + 1) * 128 + lane * 4 + i];
+                v[i] = nq_swiglu(gg, uu);
+            }
+            for (int r = 0; r < rd; ++r)   // down lr partial over these 128 SwiGLU columns
+            {
+                float vd[4]; ld4h(lrp + (size_t)rg * a.H + 2 * (size_t)rg * a.I + (size_t)r * a.I + col, vd);
+                float d = v[0] * vd[0] + v[1] * vd[1] + v[2] * vd[2] + v[3] * vd[3];
+                #pragma unroll
+                for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                if (lane == 0) a.zd[((size_t)R.slot[j] * (a.I / 128) + grp) * 4 + r] = d;
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] *= s[i];
+            wht128_warp(v, lane);
+            if (hw <= 128) st4h(a.h + (size_t)R.slot[j] * a.I + col, v);
+            else __stcg((float4*)(a.acc_gu + (size_t)R.slot[j] * N + col), make_float4(v[0], v[1], v[2], v[3]));
+        }
+        if (hw > 128)   // cross-block stage of WHT_hw (block-uniform branch)
+        {
+            const int nb = hw / 128, b0 = grp / nb * nb;
+            __shared__ int last_h;
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x == 0)
+            {
+                int prev; int* ch = a.cnt_h + z * (a.I / 128) + b0;
+                asm volatile ("atom.add.acq_rel.gpu.global.s32 %0, [%1], 1;" : "=r"(prev) : "l"(ch) : "memory");
+                last_h = (prev == nb - 1);
+                if (last_h) *ch = 0;
+            }
+            __syncthreads();
+            if (last_h)
+            {
+                const float rs = rsqrtf((float)nb);
+                for (int task = warp; task < ntok * nb; task += SB)
+                {
+                    const int j = task / nb, ob = task % nb;
+                    const float* p = a.acc_gu + (size_t)R.slot[j] * N + b0 * 128 + lane * 4;
+                    float o[4] = {0, 0, 0, 0};
+                    for (int b = 0; b < nb; ++b)
+                    {
+                        const float4 f = __ldcg((const float4*)(p + b * 128));
+                        const float sgn = (__popc(ob & b) & 1) ? -1.f : 1.f;
+                        o[0] += sgn * f.x; o[1] += sgn * f.y; o[2] += sgn * f.z; o[3] += sgn * f.w;
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) o[i] *= rs;
+                    st4h(a.h + (size_t)R.slot[j] * a.I + (b0 + ob) * 128 + lane * 4, o);
+                }
+                __syncthreads();   // every read of the fp32 stage is done before it is re-zeroed
+                for (int task = warp; task < ntok * nb; task += SB)
+                {
+                    const int j = task / nb, ob = task % nb;
+                    __stcg((float4*)(a.acc_gu + (size_t)R.slot[j] * N + (b0 + ob) * 128 + lane * 4), make_float4(0, 0, 0, 0));
+                }
+            }
+        }
+    }
+    else
+    {
+        // fused combine for output rows [grp*128, +128): every token, every active slot
+        const int S = a.B * a.topk;
+        float* part = (float*)smem;   // [SB][4 tokens max?] -> per (warp, token) 128 floats
+        for (int b = 0; b < a.B; ++b)
+        {
+            float o[4] = {0, 0, 0, 0};
+            for (int k = warp; k < a.topk; k += SB)
+            {
+                int s = b * a.topk + k; if (s >= S) break;
+                int64_t e = a.sel[s]; float w = __half2float(a.rw[s]);
+                const int64_t* ent = a.table + e * TBL_W;
+                if (w == 0.f || ent[0] <= 0) continue;
+                const half* sv_o = (const half*)ent[9] + a.H + 3 * a.I;
+                float* p = a.acc_d + (size_t)s * a.H + grp * 128 + lane * 4;
+                float4 f = __ldcg((const float4*)p); __stcg((float4*)p, make_float4(0, 0, 0, 0));
+                float v[4] = {f.x, f.y, f.z, f.w}, sg[4];
+                wht128_warp(v, lane);
+                ld4h(sv_o + grp * 128 + lane * 4, sg);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] *= sg[i];
+                const half* lrp = (const half*)ent[14];
+                const int rd = lrp ? (int)ent[17] : 0;
+                if (rd)
+                {
+                    const int rg = (int)ent[16], lvk = a.force_level ? a.force_level : (int)ent[0], ng = a.I / 128;
+                    const size_t ou = (size_t)rg * a.H + 2 * (size_t)rg * a.I + (size_t)rd * a.I;
+                    const half* U4 = lvk == 4 ? (const half*)ent[15] : nullptr;
+                    for (int r = 0; r < rd; ++r)
+                    {
+                        float z = 0.f;
+                        for (int gq = 0; gq < ng; ++gq) z += a.zd[((size_t)s * ng + gq) * 4 + r];
+                        float u2[4], u4[4] = {0, 0, 0, 0}; const size_t o = (size_t)r * a.H + grp * 128 + lane * 4;
+                        ld4h(lrp + ou + o, u2); if (U4) ld4h(U4 + 2 * (size_t)rg * a.I + o, u4);
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) v[i] += z * u2[i] + z * u4[i];
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) o[i] += w * v[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) part[warp * 128 + lane * 4 + i] = o[i];
+            __syncthreads();
+            if (warp == 0)
+            {
+                float r[4] = {0, 0, 0, 0};
+                for (int w2 = 0; w2 < SB; ++w2)
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) r[i] += part[w2 * 128 + lane * 4 + i];
+                *(float4*)(a.out + (size_t)b * a.H + grp * 128 + lane * 4) = make_float4(r[0], r[1], r[2], r[3]);
+            }
+            __syncthreads();
+        }
+    }
+    if (threadIdx.x == 0) *cnt = 0;
+}
+
+__global__ void __launch_bounds__(256) nq_route_a(MoeArgs a, RunTab* rt, half* xsg, float* zg, int do_x)
+{
+    __shared__ RunInfo Rs[64];
+    __shared__ int nr;
+    if (threadIdx.x < 32)
+    {
+        route(a, -1, Rs, threadIdx.x);
+        __syncwarp();
+        if (threadIdx.x == 0) nr = Rs[0].nruns;
+    }
+    if ((do_x & 1) && a.hits && blockIdx.x == 0 && threadIdx.x < a.B * a.topk)
+        if (__half2float(a.rw[threadIdx.x]) != 0.f) atomicAdd(a.hits + a.sel[threadIdx.x], 1);
+    __syncthreads();
+    const int z = blockIdx.x;
+    if (z == 0 && threadIdx.x == 0) rt->nruns = nr;
+    if (do_x & 2)   // fused down accumulates into out: zero it (grid-strided over the S blocks)
+        for (int i = z * blockDim.x + threadIdx.x; i < a.B * a.H / 4; i += gridDim.x * blockDim.x) ((float4*)a.out)[i] = make_float4(0, 0, 0, 0);
+    if (z >= nr) return;
+    const RunInfo& R = Rs[z];
+    if (threadIdx.x < (int)(sizeof(RunInfo) / 4)) ((int*)&rt->R[z])[threadIdx.x] = ((const int*)&R)[threadIdx.x];
+    if (!(do_x & 1)) return;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5, ntok = R.ntok, ng = a.H / 128;
+    const half* signs = (const half*)R.ent[9];
+    for (int task = warp; task < ntok * 2 * ng; task += NW)
+    {
+        const int j = task / (2 * ng), up = (task / ng) & 1, gg = task % ng, k = gg * 128 + lane * 4;
+        const int tok = R.slot[j] / a.topk;
+        const half* su = up ? signs + 2 * a.H + 3 * a.I : signs;
+        float f[4], sg[4]; ld4h(a.x + (size_t)tok * a.H + k, f); ld4h(su + k, sg);
+        float v[4] = {f[0] * sg[0], f[1] * sg[1], f[2] * sg[2], f[3] * sg[3]};
+        wht128_warp(v, lane);
+        st4h(xsg + ((size_t)R.slot[j] * 2 + up) * a.H + k, v);
+    }
+    const half* lrp = (const half*)R.ent[14];
+    const int rg = lrp ? (int)R.ent[16] : 0;
+    for (int task = warp; task < ntok * rg; task += NW)   // z_gu = x V_gu^T (unrotated x), == old K1 finisher
+    {
+        int j = task / rg, r = task % rg, tok = R.slot[j] / a.topk; float d = 0.f;
+        for (int k = lane * 4; k < a.H; k += 128)
+        {
+            float f[4], v[4]; ld4h(a.x + (size_t)tok * a.H + k, f); ld4h(lrp + (size_t)r * a.H + k, v);
+            d += f[0] * v[0] + f[1] * v[1] + f[2] * v[2] + f[3] * v[3];
+        }
+        #pragma unroll
+        for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        if (lane == 0) zg[R.slot[j] * 4 + r] = d;
+    }
+}
+template <int G, int CPW, int MODE>
+__global__ void __launch_bounds__(256, NQ_MINB) nq_moe_a(MoeArgs a, const RunTab* rt, const half* xsg, const float* zg)
+{
+    extern __shared__ uint32_t smem[];
+    __shared__ RunInfo R;
+    __shared__ int last;
+    const int nr = __ldcg(&rt->nruns);
+    if ((int)blockIdx.z >= nr) return;
+    if (threadIdx.x < (int)(sizeof(RunInfo) / 4)) ((int*)&R)[threadIdx.x] = __ldcg((const int*)&rt->R[blockIdx.z] + threadIdx.x);
+    __syncthreads();
+    do_item_a<G, CPW, MODE>(a, R, nr, blockIdx.z, blockIdx.x, blockIdx.y, gridDim.y, smem, &last, xsg, zg);
+}
+
+// moe-a fused down (cfg_dn[3] == 2): one block = one 128-row output group of one run over the whole K = I (no split-K):
+// GEMV -> smem -> WHT128 * sv_o (+ lr) * rw -> atomicAdd into out[token] (out zeroed by nq_route_a). Replaces the acc_d
+// atomics, the arrival counter and the serial combine block of nq_moe<.,.,1>.
+template <int G>
+__device__ __forceinline__ void do_dn_f(const MoeArgs& a, const RunInfo& R, int grp, uint32_t* smem)
+{
+    constexpr int CPW = 1;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, SB = blockDim.x >> 5;   // SB == 8
+    const int N = a.H, K = a.I, C = K / 128, NS = N / 16;
+    const int ntok = R.ntok, lv = R.level, g = lane >> 2, t4 = lane & 3;
+    const int strip = grp * SB + warp;
+    const int jt = g < ntok ? g : 0;
+    const half* hp = a.h + (size_t)R.slot[jt] * a.I - (size_t)g * K;   // chunk_mma reads hp + g*K + kc
+    auto nop = []() {};
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const Planes P = planes_of(R.ent, 5);
+#ifdef NQ_WDUMP
+#define WDX , (half*)nullptr, 0
+#else
+#define WDX
+#endif
+    const int rc = (int)R.ent[11];
+    constexpr unsigned BKM = (NQ_BK_DN & NQ_BK_CODES) | 1;
+    const int bk = (int)(R.ent[19] >> 8) & 0xFF, bkm = bk < 16 && ((BKM >> bk) & 1) ? bk : 0;
+#if NQ_BK_CODES & 32
+#define BODY5(LVv, RCv) if (bkm == 5) { BODY1(LVv, (RCv) | 80); } else
+#else
+#define BODY5(LVv, RCv)
+#endif
+#if NQ_BK_CODES & 2
+#define BODY1BASE(LVv, RCv) if (bkm == 1) { BODY1(LVv, (RCv) | 16); } else
+#else
+#define BODY1BASE(LVv, RCv)
+#endif
+#define BODY(LVv, RCv) do { BODY5(LVv, RCv) BODY1BASE(LVv, RCv) { BODY1(LVv, RCv); } } while (0)
+#define BODY1(LVv, RCv) gemv_body_a<LVv, G, CPW, RCv>(P, strip, C, a.nm_dn, NS, 0, C, acc, hp, K, lane, ntok, nop WDX)
+#ifdef NQ_NO_MASK
+#define LV45(RCv) BODY(4, RCv)
+#else
+#define LV45(RCv) { if (P.flags) BODY(5, RCv); else BODY(4, RCv); }
+#endif
+    constexpr unsigned RKM = (NQ_RK_DN & NQ_RK_CODES) | 1;
+    const int rcm = (RKM >> rc) & 1 ? rc : 0;
+    if (lv == 2) BODY(2, 0);
+    else switch (rcm)
+    {
+#if NQ_RK_CODES & 2
+        case 1: if constexpr (RKM & 2) LV45(1); break;
+#endif
+#if NQ_RK_CODES & 4
+        case 2: if constexpr (RKM & 4) LV45(2); break;
+#endif
+#if NQ_RK_CODES & 8
+        case 3: if constexpr (RKM & 8) LV45(3); break;
+#endif
+#if NQ_RK_CODES & 16
+        case 4: if constexpr (RKM & 16) LV45(4); break;
+#endif
+#if NQ_RK_CODES & 32
+        case 5: if constexpr (RKM & 32) LV45(5); break;
+#endif
+#if NQ_RK_CODES & 64
+        case 6: if constexpr (RKM & 64) LV45(6); break;
+#endif
+#if NQ_RK_CODES & 128
+        case 7: if constexpr (RKM & 128) LV45(7); break;
+#endif
+#if NQ_RK_CODES & 256
+        case 8: if constexpr (RKM & 256) LV45(8); break;
+#endif
+#if NQ_RK_CODES & 512
+        case 9: if constexpr (RKM & 512) LV45(9); break;
+#endif
+#if NQ_RK_CODES & 1024
+        case 10: if constexpr (RKM & 1024) LV45(10); break;
+#endif
+        default: LV45(0); break;
+    }
+#undef BODY
+#undef BODY5
+#undef BODY1BASE
+#undef BODY1
+#undef LV45
+#undef WDX
+    float* part = (float*)smem;   // [8 tok][128 rows]
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        const int bb = t4 * 2 + (i & 1), row = warp * 16 + g + (i >> 1) * 8;
+        if (bb < ntok) part[bb * 128 + row] = acc[i];
+    }
+    __syncthreads();
+    const half* sv_o = (const half*)R.ent[9] + a.H + 3 * a.I;
+    const half* lrp = (const half*)R.ent[14];
+    const int rd = lrp ? (int)R.ent[17] : 0;
+    for (int j = warp; j < ntok; j += SB)
+    {
+        const int s = R.slot[j];
+        float v[4], sg[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = part[j * 128 + lane * 4 + i];
+        wht128_warp(v, lane);
+        ld4h(sv_o + grp * 128 + lane * 4, sg);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= sg[i];
+        if (rd)
+        {
+            const int rg = (int)R.ent[16], ng = a.I / 128;
+            const size_t ou = (size_t)rg * a.H + 2 * (size_t)rg * a.I + (size_t)rd * a.I;
+            const half* U4 = lv == 4 ? (const half*)R.ent[15] : nullptr;
+            for (int r = 0; r < rd; ++r)
+            {
+                float zz = 0.f;
+                for (int gq = 0; gq < ng; ++gq) zz += a.zd[((size_t)s * ng + gq) * 4 + r];
+                float u2[4], u4[4] = {0, 0, 0, 0}; const size_t o = (size_t)r * a.H + grp * 128 + lane * 4;
+                ld4h(lrp + ou + o, u2); if (U4) ld4h(U4 + 2 * (size_t)rg * a.I + o, u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] += zz * u2[i] + zz * u4[i];
+            }
+        }
+        const float w = R.w[j];
+        float* op = a.out + (size_t)(s / a.topk) * a.H + grp * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) atomicAdd(op + i, w * v[i]);
+    }
+}
+template <int G>
+__global__ void __launch_bounds__(256, NQ_MINB) nq_dn_f(MoeArgs a, const RunTab* rt, const half* xsg, const float* zg)
+{
+    extern __shared__ uint32_t smem[];
+    __shared__ RunInfo R;
+    const int nr = __ldcg(&rt->nruns);
+    if ((int)blockIdx.z >= nr) return;
+    if (threadIdx.x < (int)(sizeof(RunInfo) / 4)) ((int*)&R)[threadIdx.x] = __ldcg((const int*)&rt->R[blockIdx.z] + threadIdx.x);
+    __syncthreads();
+    do_dn_f<G>(a, R, blockIdx.x, smem);
+}
+typedef void (*kfa)(MoeArgs, const RunTab*, const half*, const float*);
+template <int MODE> kfa pick_a(int g, int cpw)   // G = 4 rings, CPW = 1 only (CPW = 2 spills at the 64-register cap)
+{
+    if (g == 4 && cpw == 1) return nq_moe_a<4, 1, MODE>;
+    return nullptr;
+}
+// moe_forward + three workspaces: rt (uint8 >= sizeof(RunTab)), xsg (fp16 [64][2][H]), zg (fp32 [64][4]).
+// Graph-capturable; the workspaces need no zeroing (fully rewritten by nq_route_a each call before they are read).
+void moe_forward_a(torch::Tensor x, torch::Tensor sel, torch::Tensor rw, torch::Tensor table, torch::Tensor out,
+                   torch::Tensor acc_gu, torch::Tensor h, torch::Tensor acc_d, torch::Tensor cnt_gu, torch::Tensor cnt_d,
+                   torch::Tensor wq, int64_t I, int64_t nm_gu, int64_t nm_dn, std::vector<int64_t> cfg_gu,
+                   std::vector<int64_t> cfg_dn, int64_t G, int64_t force_level, int64_t which, int64_t hits_ptr, torch::Tensor zd,
+                   torch::Tensor cnt_h, torch::Tensor rtws, torch::Tensor xsg, torch::Tensor zg)
+{
+    MoeArgs a{};
+    a.x = (const half*)x.data_ptr(); a.sel = (const int64_t*)sel.data_ptr(); a.rw = (const half*)rw.data_ptr();
+    a.B = x.size(0); a.topk = sel.size(1); a.table = (const int64_t*)table.data_ptr(); a.H = x.size(1); a.I = I;
+    a.nm_gu = nm_gu; a.nm_dn = nm_dn; a.acc_gu = (float*)acc_gu.data_ptr(); a.h = (half*)h.data_ptr();
+    a.acc_d = (float*)acc_d.data_ptr(); a.out = (float*)out.data_ptr(); a.cnt_gu = (int*)cnt_gu.data_ptr(); a.cnt_d = (int*)cnt_d.data_ptr();
+    a.force_level = force_level; a.hits = (int*)hits_ptr; a.zd = (float*)zd.data_ptr();
+    a.cnt_h = (int*)cnt_h.data_ptr();
+    a.wdump[0] = (half*)g_wdump[0]; a.wdump[1] = (half*)g_wdump[1]; a.dump_e = g_dump_e;
+    const int S = a.B * a.topk;
+    TORCH_CHECK(S <= 64 && a.B <= 8, "B*topk <= 64, B <= 8");
+    TORCH_CHECK(x.scalar_type() == at::kHalf && rw.scalar_type() == at::kHalf && sel.scalar_type() == at::kLong && table.scalar_type() == at::kLong, "x/rw fp16, sel/table int64");
+    TORCH_CHECK(out.scalar_type() == at::kFloat && acc_gu.scalar_type() == at::kFloat && acc_d.scalar_type() == at::kFloat && zd.scalar_type() == at::kFloat && h.scalar_type() == at::kHalf, "workspace dtypes");
+    TORCH_CHECK(acc_gu.numel() >= (int64_t)S * 2 * I && acc_d.numel() >= (int64_t)S * a.H && h.numel() >= (int64_t)S * I && out.numel() >= (int64_t)a.B * a.H, "workspace too small");
+    TORCH_CHECK(cnt_h.scalar_type() == at::kInt && cnt_h.numel() >= (int64_t)S * (I / 128), "cnt_h [S*I/128] i32");
+    TORCH_CHECK(rtws.nbytes() >= sizeof(RunTab) && xsg.scalar_type() == at::kHalf && xsg.numel() >= (int64_t)S * 2 * a.H &&
+                zg.scalar_type() == at::kFloat && zg.numel() >= (int64_t)S * 4, "moe-a workspaces: rt, xsg [S][2][H] f16, zg [S][4] f32");
+    TORCH_CHECK(a.H % 128 == 0 && I % 128 == 0 && a.H / 128 <= 64 && I / 128 <= 64);
+    auto st = at::cuda::getCurrentCUDAStream();
+    RunTab* rt = (RunTab*)rtws.data_ptr(); half* xs = (half*)xsg.data_ptr(); float* zgp = (float*)zg.data_ptr();
+    const bool dnf = (which & 2) && cfg_dn.size() > 3 && cfg_dn[3] == 2;
+    nq_route_a<<<S, 256, 0, st>>>(a, rt, xs, zgp, (int)(which & 1) | (dnf ? 2 : 0));
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        if (!((which >> mode) & 1)) continue;
+        auto& cf = mode == 0 ? cfg_gu : cfg_dn;
+        int cpw = cf[0], sb = cf[1], nst = cf[2];
+        int N = mode == 0 ? 2 * I : a.H, K = mode == 0 ? a.H : I;
+        int kslice = cpw * nst * 128;
+        TORCH_CHECK(K % kslice == 0 && (N / 16) % sb == 0 && sb <= 8 && 128 % (sb * 16) == 0, "bad cfg");
+        a.NST = nst;
+        int shm = std::max(8 * kslice * 2, std::max(8 * 2 * 128 * 4, sb * 128 * 4));
+        int NX = N / 16 / sb, NY = K / kslice;
+        kfa f = mode == 0 ? pick_a<0>(G, cpw) : pick_a<1>(G, cpw);
+        if (mode == 1 && dnf)   // fused down: whole K per block, combine into out with atomics
+        {
+            TORCH_CHECK(G == 4 && cpw == 1 && sb == 8, "fused down: G 4, cpw 1, sb 8");
+            f = nq_dn_f<4>; NX = a.H / 128; NY = 1; shm = 8 * 128 * 4;
+        }
+        TORCH_CHECK(f, "no kernel");
+        resident_blocks((const void*)f, 32 * sb, shm);
+        f<<<dim3(NX, NY, S), 32 * sb, shm, st>>>(a, rt, xs, zgp);
+        { cudaError_t e = cudaGetLastError(); TORCH_CHECK(e == cudaSuccess, "launch: ", cudaGetErrorString(e)); }
+    }
+}
+
 // ============================== prefill (T > BMAX): dense decode + grouped GEMM =================================
 // The decode kernels above re-decode every routed expert once per <= 8-token call. For prefill, forward() instead
 //   pf_decode : decodes each routed expert of a group once (level from the live table row: 2 = base, 4 = base + the
@@ -1386,5 +1959,5 @@ void pf_hits(torch::Tensor counts, int64_t hits_ptr)
     const int E = counts.numel(); TORCH_CHECK(counts.scalar_type() == at::kInt);
     nq_pf_hits<<<(E + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>((const int*)counts.data_ptr(), (int*)hits_ptr, E);
 }
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("moe_forward", &moe_forward); m.def("rk_codes", &rk_codes); m.def("bk_codes", &bk_codes); m.def("swiglu_limit", &swiglu_limit); m.def("occ", &occ); m.def("mailbox", &mailbox); m.def("set_wdump", &set_wdump);
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("moe_forward", &moe_forward); m.def("moe_forward_a", &moe_forward_a); m.def("rk_codes", &rk_codes); m.def("bk_codes", &bk_codes); m.def("swiglu_limit", &swiglu_limit); m.def("occ", &occ); m.def("mailbox", &mailbox); m.def("set_wdump", &set_wdump);
     m.def("pf_decode", &pf_decode); m.def("pf_pre", &pf_pre); m.def("pf_mid", &pf_mid); m.def("pf_post", &pf_post); m.def("pf_hits", &pf_hits); }
