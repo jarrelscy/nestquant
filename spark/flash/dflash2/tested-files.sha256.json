@@ -80,7 +80,7 @@
   "vs_accepted_kld_run": "unchanged"
  },
  "run_spark_dflash2.sh": {
-  "sha256": "d38147653b63e8137eaf64cc4461d8a8e40cbab3b9509fa7129c3361c2fce5e6",
+  "sha256": "0a63f047486701ec9376fd4406d7e96d0e3b72efba8f140cbdac73a656eb2799",
   "source": "run_spark_dflash2.sh",
   "vs_accepted_kld_run": "new"
  },
@@ -95,7 +95,7 @@
   "vs_accepted_kld_run": "changed"
  },
  "sm120/moe.py": {
-  "sha256": "a2362c6428cb9452dcf9b5c7797e713413548c0b93821e205f830a2f007e34f9",
+  "sha256": "f544a56e01e37e8faa188c0d80ebe100a4be907f1c3aa823a18dda36356143c3",
   "source": "../../../sm120/moe.py",
   "vs_accepted_kld_run": "new"
  },
@@ -112,6 +112,11 @@
  "sm120/moeb/nqmoe_b.cu": {
   "sha256": "4443d2015a1a3276f50d73bc2ede5c79d9f5161ddcc1791b571fce2f69d2512d",
   "source": "../../../sm120/moeb/nqmoe_b.cu",
+  "vs_accepted_kld_run": "new"
+ },
+ "sm120/nqmoe.cu": {
+  "sha256": "db01d06c1b05e005c5ef80c29c83cfe333cc06fc23720d71d425513841f2cd3d",
+  "source": "../../../sm120/nqmoe.cu",
   "vs_accepted_kld_run": "new"
  },
  "smoke.py": {

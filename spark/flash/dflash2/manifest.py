@@ -17,7 +17,7 @@ CHANGED=['sitecustomize.py','sparse_attn_indexer_kpool.py','nq_flash_plugin.py',
 NEW=['nq_flash_fp4_kv.py','u_distribution_3161_flat50.json','run_spark_dflash2.sh','budget.py','prepare_nomtp.py','smoke.py']
 PARENT_NEW=['nq_fp8_smallm.py','fp8smallm.cu',   # cpp/fp8 small-M FP8 decode kernel (NQ_FP8_SMALLM)
             'bf16_smallm/nq_bf16_smallm.py','bf16_smallm/smallm.py','bf16_smallm/smallm.cu']   # cpp/bf16 (NQ_BF16_SMALLM)
-ROOT_NEW=['sm120/moe.py','sm120/moeb/moe_b.py','sm120/moeb/build_b.py','sm120/moeb/nqmoe_b.cu']   # cpp/moe-b (NQ_MOE_KERNEL=b) over the image's /nq/sm120
+ROOT_NEW=['sm120/moe.py','sm120/nqmoe.cu','sm120/moeb/moe_b.py','sm120/moeb/build_b.py','sm120/moeb/nqmoe_b.cu']   # cpp/moe-a (NQ_MOE_KERNEL=a, nqmoe.cu) and cpp/moe-b (=b) over the image's /nq/sm120
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 
 def build():
