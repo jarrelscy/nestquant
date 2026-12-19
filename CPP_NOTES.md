@@ -103,8 +103,8 @@ the MTP2 build with 2,630 slots; this DFlash2 build (3,161 slots) measures 0.075
 The memory guard stopped 9 of about 30 boots during the expert-pool fill (host available memory dips to 1.7-3.7 GiB
 for a few seconds; successful boots bottom out at 4.1-6 GiB). At the stop, the LXC's page cache outside the pool was
 still ~11 GB. e2e.sh retries guard-stopped boots (up to 3); `bench_serve.sh` does too. A tighter container cap
-(`NQ_CONTAINER_MEM=36g`, test runs mem36a/b) did not clearly help (minimum 4.14 GiB in one boot, i.e. just above the
-kill line), so the launcher default (40g) is unchanged. This happens with and without the changes in this branch.
+(`NQ_CONTAINER_MEM=36g`, test runs mem36a/b) did not help: one boot bottomed out at 4.14 GiB (just above the kill
+line), the other was stopped at 2.04 GiB, so the launcher default (40g) is unchanged. This happens with and without the changes in this branch.
 
 ## 4. Host-side items (`spark/flash/dflash2/runtime.py`, `jt_runtime.py`, `nq_flash_plugin.py`)
 
