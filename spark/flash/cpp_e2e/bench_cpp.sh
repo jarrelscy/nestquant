@@ -1,11 +1,11 @@
 #!/bin/bash
 # SparkBench challenge tier, 2 repeats (seeds 43, 44 via SPARK_BENCH_SEED_PER_REPEAT=42), against a server that
-# e2e.sh holds up (E2E_STEPS=...,hold) under the exclusive Spark lock. Releases the hold when done.
+# bench_serve.sh (official recipe) holds up under the exclusive Spark lock. Releases the hold when done.
 #   bench_cpp.sh <label> <notes>
 D=/data/Jarrel/nq-flash-sparkbench/dflash2; O=$D/bench_challenge_cpp.log; LABEL=${1:?label}; NOTES=${2:-}
 S=(ssh -o BatchMode=yes -o UserKnownHostsFile=$HOME/enverge-spark-watch/known_hosts -o IdentitiesOnly=yes -o ConnectTimeout=25 -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -i $HOME/.ssh/id_ed25519 user@27949c5a15a04169.spark-33.ssh.enverge.dev)
 log(){ echo "[$(date -u +%FT%TZ)] $*" >> $O; }
-until "${S[@]}" 'ls ~/cpp/lead/runs/*/HOLDING >/dev/null 2>&1 && curl -sf -o /dev/null -H "Authorization: Bearer $(cat ~/.nq_key)" localhost:8001/v1/models'; do sleep 30; done
+until "${S[@]}" 'test -f ~/cpp/lead/bench-current/READY && curl -sf -o /dev/null -H "Authorization: Bearer $(cat ~/.nq_key)" localhost:8001/v1/models'; do sleep 30; done
 log "server holding for bench"
 export SPARK_BENCH_API_KEY=$("${S[@]}" 'cat ~/.nq_key')
 ( while true; do "${S[@]}" -N -L 127.0.0.1:18975:127.0.0.1:8001; sleep 5; done ) & TUN=$!
