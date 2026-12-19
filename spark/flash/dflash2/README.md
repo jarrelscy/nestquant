@@ -310,6 +310,107 @@ KLD client, scorer and capture hook are not part of this variant.
   likely cause. Fewer slots or a lower `NQ_FLASH_FIXED_FRACTION` are the
   levers to test next.
 
+## Faster decode (2026-12-19)
+
+Branch `cpp/lead`. Six changes shorten the decode step. Each is behind an
+environment variable. The launcher turns all six on; set a variable to `0`
+(`NQ_MOE_KERNEL=` for the MoE kernel) to turn it off. None changes the drafter,
+the expert predictor, the slot counts or the quantization format.
+
+| Change | Variable (launcher default) | What it does |
+|---|---|---|
+| Routed-expert decode kernel | `NQ_MOE_KERNEL=b` | New NestQuant MoE kernel for <= 8 rows (`sm120/moeb/`): each selected expert is decoded once for all rows that chose it, loads are pipelined in registers, reductions run in a fixed order (bitwise deterministic; the old kernel used float atomics). Prefill is unchanged. |
+| FP8 linears, 1-8 tokens | `NQ_FP8_SMALLM=1` | New kernel for the block-FP8 backbone linears and the LM head at decode (`spark/flash/fp8smallm.cu`). It keeps activations in BF16 instead of quantizing them to FP8, so it is closer to the exact product than DeepGEMM. |
+| BF16 GEMMs, 1-8 rows | `NQ_BF16_SMALLM=1` | New kernels for the small BF16 GEMMs of MLA, the indexer, KDA gates, the router and the drafter (`spark/flash/bf16_smallm/`), and the router gate is no longer computed twice per MoE layer. |
+| MoE hook in one kernel | `NQ_CPP_HOOK=1` | Per MoE layer, one Triton kernel converts the MoE inputs and writes the routing row for the predictor, instead of about 15 small kernels and a `torch.cat`. |
+| Batched slot policy | `NQ_FLASH_BATCHED_POLICY=1` | The 42 per-layer slot policies as one array update. Checked equal to the per-layer objects on 3 x 3,000 rows. |
+| Deferred predictor commit | `NQ_FLASH_DEFER_COMMIT=1` | The committed-row predictor update runs while the GPU runs the drafter, instead of before it. |
+
+### Measured on the Spark
+
+One boot per run, same Spark, same prompts. "Step" is the decode step time
+taken from the streamed chunk arrival times over about 750 steps (4 requests x
+512 tokens). "Pass" is the verify pass in a torch-profiler trace.
+
+| Run | Step time p10 / p50 / p90 (ms) | Verify pass (ms) | KLD vs BF16 (4 windows) | Greedy, 5 prompts | Smoke |
+|---|---|---|---|---|---|
+| Baseline (79b7553), boot 1 | 167.8 / 175.2 / 183.4 | 148.8 | 0.0757 | reference | pass (tool call fails) |
+| Baseline (79b7553), boot 2 | | | 0.0802 | | |
+| All six changes | 142.1 / 149.3 / 156.0 | 129.2 | 0.0825 | 5/5 identical to baseline | pass (tool call fails) |
+
+The median step is 14.8% shorter (175.2 to 149.3 ms) and the verify pass 13.2%
+shorter. Intermediate runs: host-side changes only (hook, batched policy,
+deferred commit) 168.4 ms median step, KLD 0.0832; plus the FP8 and BF16
+kernels 162.0 ms, KLD 0.0815.
+
+Per verify pass, in ms (profile of passes without page-migration stalls):
+
+| Kernel group | Baseline | All six changes |
+|---|---|---|
+| Routed experts (gate-up + down) | 46.0 + 24.9 = 70.9 | 58.5 |
+| FP8 linears | 36.8 | 30.5 |
+| BF16 GEMMs | 18.8 | 17.6 |
+| KDA | 4.2 | 4.5 |
+| Copies, elementwise, index | 5.6 | 3.6 |
+| Attention, mHC, mailbox, other | 6.0 | 6.1 |
+| MoE hook kernel | | 0.5 |
+| Pass (wall) | 148.8 | 129.2 |
+
+The drafter and the rest of the step outside the verify pass take about 20 ms
+of GPU time in both builds.
+
+Decode tok/s at the served temperature (0.7) depends on acceptance and varies
+by 10 to 15% between boots of the same build (next section), so three runs per
+prompt do not rank the builds. Ranges over the three runs: prose 12.2 to 14.2
+(baseline, two boots) vs 11.3 to 12.6; code 12.2 to 17.8 vs 15.8 to 19.6;
+structured 20.3 to 26.2 vs 20.0 to 27.2. Greedy (one run each): prose
+11.9 / 12.9 vs 15.2, code 16.6 / 17.7 vs 19.3, structured 26.5 / 25.2 vs 30.7.
+
+**KLD.** Two boots of the unchanged baseline measured 0.0757 and 0.0802, so the
+run-to-run spread is about 0.005 (which experts happen to be loaded at 4 bits
+depends on load timing). The three runs with changes measured 0.0815 to 0.0832,
+within that spread of the baseline runs but all at its upper end; a shift of
+about +0.003 cannot be ruled out from these samples. The FP8 and BF16 kernels
+are closer to the exact products than the ones they replace (their notes), and
+greedy output on the five fixed prompts (256 tokens) did not change. This
+build's KLD is lower than the accepted MTP2 run's 0.0901 because it keeps more
+experts at 4 bits (3,161 slots).
+
+SparkBench: pending.
+
+### Slow passes: host page migration
+
+Some verify passes take two to three times longer than others. In those passes
+every latency-bound kernel slows by the same factor (a 1.2 us elementwise
+kernel takes 5.9 us, the MoE gate-up 4.5x), while bandwidth-bound kernels
+barely change (FP8 GEMMs 1.05x). The GPU clock does not change (2,480 to 2,550
+MHz in every 100 ms sample, no throttle reason). A 100 ms sampler of
+`/proc/vmstat` shows that slow steps coincide with the kernel migrating pages
+(compaction): the correlation between step time and pages migrated per second
+was 0.92, 0.68 and 0.82 in three runs, and less than 0.03 for CPU load, SSD read
+rate, reclaim and page-cache refaults. How often the host compacts varies from
+boot to boot (migration in 10 to 42% of samples), which is why tok/s moves
+between boots. The expert slot pool is ordinary shared memory (`VmPin: 0`), so
+compaction can move pages that the GPU is reading.
+
+On the Enverge Spark this cannot be fixed from inside the container: the host
+settings (`vm.compaction_proactiveness`, THP defrag, `vm.watermark_boost_factor`)
+are read-only in its LXC even with sudo, and pinning the slot pool with io_uring
+buffer registration fails because the locked-memory limit is 8 MiB.
+`NQ_CPP_PIN_SLOTS=1` (off) tries that pin and logs the failure; it is untested
+on a machine that allows it.
+
+### Limits
+
+- The 60K-token needle and the tool-call smoke check behave as before (the
+  needle does not fit; the tool-call answer lands in `reasoning_content`).
+- Boots: the memory guard stopped about one boot in three during the expert
+  pool fill (host available memory dips to 2 to 5 GiB for a few seconds). Retry
+  the boot. This happens with or without these changes.
+- The first boot compiles the new kernels (about 2 to 3 minutes, cached in
+  `$NQ_FLASH_DATA/build`).
+- Measured on one Spark with one prompt set; tok/s numbers are single runs.
+
 ## Two speculative-decoding bugs (fixed 2026-12-19)
 
 A SparkBench challenge-tier run (20 scenarios, seeds 43 and 44, same settings as
