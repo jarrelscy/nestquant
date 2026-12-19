@@ -10,7 +10,7 @@ PROMPTS=["Explain in detail how a household refrigerator works, step by step.",
 def ask(p):
     b=dict(model="glm-5.3-flash-nq",messages=[dict(role="user",content=p)],max_tokens=256,temperature=0.0,seed=0)
     t=time.time();r=json.load(urllib.request.urlopen(urllib.request.Request(URL+"/v1/chat/completions",data=json.dumps(b).encode(),headers=H),timeout=1800))
-    m=r["choices"][0]["message"];return dict(text=(m.get("content") or "")+"\x00"+(m.get("reasoning_content") or ""),completion_tokens=r["usage"]["completion_tokens"],seconds=round(time.time()-t,2))
+    m=r["choices"][0]["message"];return dict(text=(m.get("content") or "")+"\x00"+(m.get("reasoning_content") or m.get("reasoning") or ""),completion_tokens=r["usage"]["completion_tokens"],seconds=round(time.time()-t,2))
 def cp(a,b):
     n=0
     for x,y in zip(a,b):
