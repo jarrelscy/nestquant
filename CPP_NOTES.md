@@ -22,8 +22,9 @@ Branch `cpp/moe-a`. Enable with `NQ_MOE_KERNEL=a` (read in `MoELayer.__init__`; 
    The old kernel runs gate-up at 75% / 85% of that floor (6 / 1 rows), the new one at ~88%.
 4. Kernel `a` gains (fast mode, 6 rows): gate-up 1.00 -> 0.86 ms, down 0.52 -> 0.45 ms, both 1.59 -> ~1.33 ms per
    layer (-16%; ~ -11 ms per verify pass over 42 layers). 1 row: ~410 -> ~395 us per layer (-3%).
-   Most of the gate-up gain is the tile choice (more k per block); the old kernel with `[1,8,16]` tiles gets the same
-   gate-up time (see table), so lead can also just change `tile_config` for the old kernel.
+   Most of the gate-up gain is the tile choice (more k per block). The old kernel with `[1,8,16]` tiles is as fast
+   but 15% further from the fp32 reference (long tensor-core accumulation chains, see Correctness), so do NOT just
+   change `tile_config` for the old kernel; kernel `a` flushes the accumulator per chunk and keeps old accuracy.
 
 ## What changed (sm120/nqmoe.cu, sm120/moe.py)
 
@@ -61,11 +62,70 @@ median of 10 shuffled blocks.
 
 ## Speed (us per layer, fast mode, GB10, shared lock)
 
-RESULTS_TABLE
+Final build (`[1,8,16]` / `[1,8,16,2]`, with the accumulator flush), layers 10/25/40, CUDA graphs:
+
+| rows | unique experts (hot) | kernel | gate-up | down | both (incl. route launch) | floor gate-up / down |
+|---|---|---|---|---|---|---|
+| 1 | 8 (4.7) | old `[1,8,2]` | 249 | 135 | 408 | 215 / 113 |
+| 1 | 8 (4.7) | **a** | 252 | 137 | **398** | |
+| 6 | 30.2 (15.8) | old `[1,8,2]` | 1007 | 516 | 1588 | 750 / 390 |
+| 6 | 30.2 (15.8) | **a** | **863** | **454** | **1342** | |
+
+Per verify pass (x 42 MoE layers, fast mode): old 6 rows 66.7 ms -> a 56.4 ms (-10.3 ms, -15.5%); 1 row 17.1 -> 16.7 ms.
+Against the trace's fast passes (gate-up 40-52 ms + down 23-26 ms per pass, i.e. ~1.1-1.2 ms + 0.6 ms per layer, a
+bit above my bench because real passes had more unique experts): expect gate-up ~ -14% and down ~ -12% there too.
+Against the trace average (slow passes included, gate-up ~2.9 ms/layer) the kernel change alone cannot move the
+slow-pass inflation (summary point 1-2).
+
+Tile sweep, older builds (same bench, gate-up / down us at 6 rows): old `[1,8,2]` 1005/516, old `[1,8,4]` 907/482,
+old `[1,8,8]` 860/481, old `[1,8,16]` 852/471 (but less accurate, see correctness), old persistent `[1,8,8,1]`
+933/506, old cpw 2 `[2,8,4]` 871/471; a `[1,8,2]` 950/508, a `[1,8,4]` 898/483, a `[1,8,8]` 874/479,
+a `[1,8,16]` 862/475, a `[1,8,32]` 878/-, a sb 4 `[1,4,8]` 906/488; fused down 450 at any gate-up tile;
+fused gate|up (dropped) 891-903. At 1 row every variant is 240-256 / 132-138: 1 row is at ~87% of its floor already.
+
+Other measurements:
+- DRAM copy bandwidth on the GB10 (torch clone of 512 MB): 217 GiB/s.
+- Under a side stream doing back-to-back 8 MB D2D copies both kernels lose roughly the bandwidth the copies take
+  (an early build: old 1263/702, a 1373/862 us at 6 rows; noisy, both directions); H2D from pinned memory: see the
+  traffic rows below if present. CPU memory load (18 procs) slows old gate-up and down alike by ~1.25-1.5x.
+- Real unified-memory serving does not issue big copies: slots are written by io_uring straight into host-mapped
+  memory at ~2.7 GB/s (1% of DRAM bandwidth), so copy contention cannot explain the slow passes.
+- No ncu: the Spark has GPU performance counters restricted to admin (ERR_NVGPUCTRPERM), even with SYS_ADMIN in the
+  container. Instruction counts from SASS (local nvcc 12.8, sm_120a): ~330 instructions per 16x128 cold chunk and
+  ~620 per hot chunk per warp (8 HMMA, 64/128 IDP), i.e. ~120 M warp-instructions per 6-row gate-up layer = ~0.26 ms
+  of issue at 2.5 GHz on 48 SMs: ALU is ~35% of the memory time at full clock, so the kernel is memory-bound unless
+  SM clocks drop by ~3x.
 
 ## Correctness
 
-CHECK_TABLE
+Reference: fp32 forward from `moe.dense_W` of the real planes (resident base + the record's P4/d4 from the slot,
+level 2 or 4 per expert), `Expert.ref` math with the real scales, low-rank (incl. U4 from the record), in_had_down and
+the Flash SwiGLU clamp 10. x ~ N(0,1) fp16. 5 layers (5, 15, 25, 35, 44) x 3 routings x {1, 6} rows, every case a mix
+of hot (level 4) and cold (level 2) experts. Final config `[1,8,16]` / `[1,8,16,2]`:
+
+| rows | cases | mean rel-L2 old | mean rel-L2 a | max abs old | max abs a | max rel old | max rel a | bit-identical a vs old | bit-identical old vs old (2 runs) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 15 | 5.906e-5 | **5.857e-5** | 1.104e-4 | **9.52e-5** | 8.95e-5 | **8.86e-5** | 0.22% | 0.42% |
+| 6 | 15 | 6.850e-5 | **6.826e-5** | 2.697e-4 | 2.716e-4 | 9.85e-5 | 9.92e-5 | 0.25% | 0.54% |
+
+(max rel = max abs error / max |ref|.) The old kernel is itself not deterministic (fp32 split-K atomics: two runs of
+the old kernel agree bitwise on only 0.4-0.5% of outputs), so "bit-identical" is not a usable criterion here; kernel
+`a` is at the same distance from the reference on average (slightly closer) and within run-to-run noise on the max.
+
+**Important for lead: do not just raise the old kernel's tiles.** Ablation (layers 10, 40, 3 routings, mean rel-L2):
+
+| kernel / tiles | 1 row | 6 rows |
+|---|---|---|
+| old `[1,8,2]` (shipping) | 6.30e-5 | 6.53e-5 |
+| old `[1,8,16]` | **7.29e-5** | **7.47e-5** |
+| a `[1,8,2]` | 6.36e-5 | 6.46e-5 |
+| a `[1,8,16]` | 6.32e-5 | 6.44e-5 |
+| a `[1,8,16]` + fused down (final) | 6.32e-5 | 6.44e-5 |
+
+The tensor-core fp32 accumulator loses accuracy over long MMA chains on sm_121 (the old kernel with 16 chunks per
+accumulator is 15% further from the reference). Kernel `a` adds each 128-wide chunk's 8-MMA result into an fp32
+register sum, which keeps the long k-slices at the old accuracy. An earlier `a` build without that flush was 10-20%
+worse in all 30 cases; that build was not kept.
 
 ## How to enable
 
