@@ -7,6 +7,7 @@ def rj(p):
 S['git_rev']=(rd/'GIT_REV').read_text().strip() if (rd/'GIT_REV').exists() else None
 S['flags']=[l for l in (rd/'flags.txt').read_text().splitlines() if l] if (rd/'flags.txt').exists() else []
 S['build']=(rd/'build.txt').read_text().strip() if (rd/'build.txt').exists() else None
+S['boot_attempts']=int((rd/'boot_attempts').read_text()) if (rd/'boot_attempts').exists() else None
 S['boot_seconds']=int((rd/'boot_seconds').read_text()) if (rd/'boot_seconds').exists() else None
 if (rd/'tps.jsonl').exists():
     rows=[json.loads(l) for l in (rd/'tps.jsonl').read_text().splitlines() if l.strip()];T={}

@@ -86,16 +86,26 @@ teardown(){
 }
 trap 'teardown' EXIT
 trap 'log "interrupted"; exit 130' INT TERM
-NQ_GUARD_LOG_DIR=$RUN/guard python3 "$RUN/guard.py" >> "$RUN/guard-supervisor.log" 2>&1 & GUARD=$!
-sleep 2
-T0=$(date +%s)
-bash "$RUN/run_exp.sh" up > "$RUN/launch.log" 2>&1 || { log "launch failed"; cat "$RUN/launch.log"; exit 5; }
-READY=0
-for i in $(seq 1 240); do
-  docker logs "$NAME" 2>&1 | grep -q 'Application startup complete' && { READY=1; break; }
-  docker ps --format '{{.Names}}' | grep -qx "$NAME" || { log "container exited during boot"; break; }
-  sleep 10
+T0=$(date +%s); READY=0; ATTEMPTS=0
+# The boot's expert-pool fill dips host memory close to the guard's 4 GiB line (README "Boot memory"); a boot the
+# guard stops is retried (E2E_BOOT_TRIES, default 3), keeping each failed attempt's logs.
+while (( ATTEMPTS < ${E2E_BOOT_TRIES:-3} )) && [[ $READY != 1 ]]; do
+  ATTEMPTS=$((ATTEMPTS+1))
+  if (( ATTEMPTS > 1 )); then
+    docker logs "$NAME" > "$RD/serving-attempt$((ATTEMPTS-1)).log" 2>&1; docker rm -f "$NAME" >/dev/null 2>&1
+    [[ -n $GUARD ]] && kill "$GUARD" 2>/dev/null; mv "$RUN/guard" "$RD/guard-attempt$((ATTEMPTS-1))"; mkdir -p "$RUN/guard"; sleep 20
+  fi
+  NQ_GUARD_LOG_DIR=$RUN/guard python3 "$RUN/guard.py" >> "$RUN/guard-supervisor.log" 2>&1 & GUARD=$!
+  sleep 2
+  bash "$RUN/run_exp.sh" up > "$RUN/launch.log" 2>&1 || { log "launch failed"; cat "$RUN/launch.log"; exit 5; }
+  for i in $(seq 1 240); do
+    docker logs "$NAME" 2>&1 | grep -q 'Application startup complete' && { READY=1; break; }
+    docker ps --format '{{.Names}}' | grep -qx "$NAME" || { log "container exited during boot (attempt $ATTEMPTS$([[ -f $RUN/guard/host-memory-guard.json ]] && echo ', memory guard stop'))"; break; }
+    sleep 10
+  done
+  [[ $READY == 1 || -f $RUN/guard/host-memory-guard.json ]] || break   # only guard stops are retried
 done
+echo "$ATTEMPTS" > "$RD/boot_attempts"
 BOOT_S=$(( $(date +%s) - T0 )); echo "$BOOT_S" > "$RD/boot_seconds"
 if [[ $READY != 1 ]]; then log "server not ready after ${BOOT_S}s"; docker logs --tail 60 "$NAME" 2>&1; python3 "$HERE/summarize.py" "$RD"; echo "$RD"; exit 6; fi
 log "server ready after ${BOOT_S}s"
