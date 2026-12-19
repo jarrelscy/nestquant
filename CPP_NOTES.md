@@ -149,10 +149,11 @@ accumulates with float atomics.
 
 Real-activation checks (rule 1), from captures in run measM3 (`NQ_FP8_SMALLM_CAPTURE`, `NQ_MOE_CAPTURE`):
 - MoE (`cpp_e2e/tests/moe_capture_ab.py`, moe-b's harness and fp64 reference, hot experts from the captured level
-  column; 74 real decode calls of 6-7 rows over layers 3-44 before the 20-minute limit): mean rel-L2 vs fp64
-  old 2.86252e-4, moe-a 2.86279e-4, moe-b 2.86247e-4; worst max-rel old 3.93e-4, a 3.92e-4, b 3.96e-4; moe-b <= old in
-  40/74 calls, moe-a in 36/74 (differences are in the 8th digit). Per-call GPU time, median: old 1169 us, moe-a 981 us
-  (-16%), moe-b 947 us (-19%).
+  column; all 168 captured decode calls = 4 passes x 42 layers, 42 of 1 row and 126 of 6-7 rows; rows in
+  `e2e-results/moecap_ab_rows.jsonl`): mean rel-L2 vs fp64 old 2.91056e-4, moe-a 2.91063e-4, moe-b 2.91045e-4; worst
+  max-rel 4.801e-4 / 4.809e-4 / 4.799e-4; moe-b <= old in 86/168 calls, moe-a in 82/168 (differences in the 8th
+  digit). Per-call GPU time, median: 6-7 rows old 1178 us, moe-a 1012 us (-14%), moe-b 972 us (-17%); 1 row 363 /
+  367 / 354 us.
 - FP8 small-M (`fp8smallm/compare_capture.py` with a guard for all-zero references): 477 captured calls (3 per linear,
   M = 1/5/6), new kernel worse than DeepGEMM on max-abs error in 0 of them; outputs recomputed offline equal the ones
   captured in the server; 2 captures had an all-zero reference. Example: layer 9 o_proj M=6 max-abs 3.1e-4 (old) vs

@@ -349,9 +349,10 @@ the expert predictor, the slot counts or the quantization format.
 A second MoE kernel, `NQ_MOE_KERNEL=a` (`sm120/nqmoe.cu`, `moe_forward_a`), is
 included but off: in the server it takes the same time per verify pass as `b`
 (58.5 ms), and its fused down projection accumulates with float atomics, so
-its output is not bitwise repeatable. On 74 captured real decode calls both are
-as close to an fp64 reference as the old kernel (mean relative L2 2.86e-4 for
-all three); per call, old 1,169 us, `a` 981 us, `b` 947 us (medians). The FP8
+its output is not bitwise repeatable. On 168 captured real decode calls (4
+passes x 42 layers) both are as close to an fp64 reference as the old kernel
+(mean relative L2 2.91e-4 for all three); per call with 6-7 rows, old 1,178 us,
+`a` 1,012 us, `b` 972 us (medians). The FP8
 kernel was checked on 477 captured calls: its max-abs error was not larger
 than DeepGEMM's in any of them.
 
