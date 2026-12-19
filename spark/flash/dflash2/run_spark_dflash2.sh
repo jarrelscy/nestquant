@@ -62,6 +62,8 @@ CHECK_MEMORY
   [[ -f $DATA/fp8-backbone-nomtp/model.safetensors.index.json && -f $DATA/repack-tp1/rank0.json ]] || { echo 'Run fetch and prepare first.' >&2; exit 1; }
   [[ -f $DATA/dflash2/model.safetensors && -f $DATA/dflash2/config.json ]] || { echo 'DFlash2 drafter missing; run fetch.' >&2; exit 1; }
   [[ -f $RUN/staged-receipt.json ]] || { echo 'Run recipe.py stage first.' >&2; exit 1; }
+  # Faster decode (2026-12-19, README "Faster decode kernels"): on unless set to 0 (NQ_MOE_KERNEL= to turn off):
+  # NQ_MOE_KERNEL=b, NQ_FP8_SMALLM, NQ_BF16_SMALLM, NQ_CPP_HOOK, NQ_FLASH_BATCHED_POLICY, NQ_FLASH_DEFER_COMMIT.
   # K drafts per step; verify = K+1 rows, which must stay on the 8-row MoE decode kernel.
   ns=${NUM_SPEC:-5}; [[ $ns =~ ^[1-7]$ ]] || { echo 'NUM_SPEC must be 1..7.' >&2; exit 1; }
   maxlen=${NQ_MAXLEN:-65536}
@@ -80,11 +82,11 @@ CHECK_MEMORY
    -v "$RUN:/data/kld-sampled-ahead-sentinel" \
    -v "$RUN/startup_sentinel.py:/diag/startup_sentinel.py:ro" -v "$RUN/sparse_attn_indexer_kpool.py:/opt/vllm/vllm/model_executor/layers/sparse_attn_indexer_kpool.py:ro" -v "$RUN/packet_timing.py:/diag/packet_timing.py:ro" -v "$RUN/loader_memory_diagnostic.py:/diag/loader_memory_diagnostic.py:ro" -v "$RUN/prewarm_mla.py:/diag/prewarm_mla.py:ro" -v "$RUN/startup_thp.py:/diag/startup_thp.py:ro" -v "$RUN/sitecustomize.py:/diag/sitecustomize.py:ro" \
    -v "$RUN/gdn_attn_initcheck.py:/opt/vllm/vllm/v1/attention/backends/gdn_attn.py:ro" \
-   -v "$RUN/bf16_smallm:/nq/spark/flash/bf16_smallm:ro" -e NQ_BF16_SMALLM="${NQ_BF16_SMALLM:-0}" \
+   -v "$RUN/bf16_smallm:/nq/spark/flash/bf16_smallm:ro" -e NQ_BF16_SMALLM="${NQ_BF16_SMALLM:-1}" \
    -v "$RUN/runtime.py:/nq/spark/flash/nq_flash_runtime.py:ro" -v "$RUN/jt_runtime.py:/nq/spark/flash/jt_runtime.py:ro" -v "$RUN/nq_flash_plugin.py:/nq/spark/flash/nq_flash_plugin.py:ro" -v "$RUN/nq_flash_fp4_kv.py:/nq/spark/flash/nq_flash_fp4_kv.py:ro" -v "$RUN/u_distribution_3161_flat50.json:/nq/spark/flash/u_distribution_3161_flat50.json:ro" \
-   -v "$RUN/nq_fp8_smallm.py:/nq/spark/flash/nq_fp8_smallm.py:ro" -v "$RUN/fp8smallm.cu:/nq/spark/flash/fp8smallm.cu:ro" -e NQ_FP8_SMALLM="${NQ_FP8_SMALLM:-0}" \
-   -v "$RUN/sm120/moe.py:/nq/sm120/moe.py:ro" -v "$RUN/sm120/moeb:/nq/sm120/moeb:ro" -e NQ_MOE_KERNEL="${NQ_MOE_KERNEL:-}" \
-   -e NQ_CPP_HOOK="${NQ_CPP_HOOK:-0}" -e NQ_FLASH_BATCHED_POLICY="${NQ_FLASH_BATCHED_POLICY:-0}" -e NQ_FLASH_DEFER_COMMIT="${NQ_FLASH_DEFER_COMMIT:-0}" \
+   -v "$RUN/nq_fp8_smallm.py:/nq/spark/flash/nq_fp8_smallm.py:ro" -v "$RUN/fp8smallm.cu:/nq/spark/flash/fp8smallm.cu:ro" -e NQ_FP8_SMALLM="${NQ_FP8_SMALLM:-1}" \
+   -v "$RUN/sm120/moe.py:/nq/sm120/moe.py:ro" -v "$RUN/sm120/moeb:/nq/sm120/moeb:ro" -e NQ_MOE_KERNEL="${NQ_MOE_KERNEL-b}" \
+   -e NQ_CPP_HOOK="${NQ_CPP_HOOK:-1}" -e NQ_FLASH_BATCHED_POLICY="${NQ_FLASH_BATCHED_POLICY:-1}" -e NQ_FLASH_DEFER_COMMIT="${NQ_FLASH_DEFER_COMMIT:-1}" \
    -v "$DATA/dflash2-startup-cache/torchinductor_root:/tmp/torchinductor_root" -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_root "${common[@]}" --gpus all -p "127.0.0.1:${NQ_PORT:-8001}:8000" \
    -e PYTHONPATH=/diag:/nq/spark/flash -v /proc/spl/kstat/zfs/arcstats:/diag-host-arcstats:ro -e NQ_PUBLICATION_OBSERVER=/data/kld-sampled-ahead-sentinel/publication.jsonl -e VLLM_API_KEY -e TORCH_CUDA_ARCH_LIST=12.1a -e MAX_JOBS=2 -e OMP_NUM_THREADS=4 \
    -e NQ_FLASH_MODEL=/data/fp8-backbone-nomtp -e NQ_REPACK=/data/repack-tp1 -e NQ_BUILD=/data/build -e NQ_DFLASH2_DIR=/data/dflash2 \
