@@ -230,6 +230,24 @@ def entry(ex,level):
     e[19]=base_code(ex.gu)|base_code(ex.dn)<<8           # nq-res-v2 base K codes (0 = K=2 ring base, as before)
     return e
 
+# NQ_MOE_KERNEL=b: route MoELayer decode calls (<= Bmax rows) to the moe-b kernel (sm120/moeb/nqmoe_b.cu); default unchanged.
+_KERNEL_B=os.environ.get('NQ_MOE_KERNEL','')=='b'
+def _kernel_b():
+    import sys
+    d=os.path.join(os.path.dirname(os.path.abspath(__file__)),'moeb')
+    if d not in sys.path:sys.path.insert(0,d)
+    import moe_b
+    return moe_b
+# NQ_MOE_CAPTURE=<dir>: save the first NQ_MOE_CAPTURE_N (default 168 = 4 passes x 42 layers) decode-call inputs
+# (x, sel, rw, level column, layer ordinal) for kernel-level replay against real activations (moeb/check_capture.py).
+_CAPTURE=os.environ.get('NQ_MOE_CAPTURE','');_CAP_N=[0]
+def _capture(s,x,sel,rw,table):
+    if _CAP_N[0]>=int(os.environ.get('NQ_MOE_CAPTURE_N','168')):return
+    os.makedirs(_CAPTURE,exist_ok=True);t=s.table if table is None else table
+    torch.save(dict(i=_CAP_N[0],L=getattr(s,'L',None),x=x.detach().cpu(),sel=sel.detach().cpu(),rw=rw.detach().cpu(),
+                    level=t[:,0].detach().cpu()),os.path.join(_CAPTURE,f'call{_CAP_N[0]:05d}.pt'))
+    _CAP_N[0]+=1
+
 class MoELayer:
     """Device table [E,TBL_W] + workspace for up to Bmax tokens. Table entries are flipped in place (graph-safe)."""
     def __init__(s,E,H,I,nm_gu=0,nm_dn=0,Bmax=4,topk=8,G=4,dev='cuda',mod=None):
@@ -256,6 +274,10 @@ class MoELayer:
     def __call__(s,x,sel,rw,out=None,force_level=0,which=3,cfg_gu=None,cfg_dn=None,table=None):
         """table: optional [E,TBL_W] override (default s.table), e.g. NQ_LMPF ring rows"""
         assert x.dtype==torch.float16 and rw.dtype==torch.float16 and sel.dtype==torch.int64,(x.dtype,rw.dtype,sel.dtype)
+        if _CAPTURE:_capture(s,x,sel,rw,table)
+        if _KERNEL_B and cfg_gu is None and cfg_dn is None:   # agent moe-b decode kernel (sm120/moeb), Flash layouts only
+            KB=_kernel_b()
+            if KB.supported(s):return KB.forward(s,x,sel,rw,out,force_level,which,table)
         out=s.out[:x.shape[0]] if out is None else out
         s.M.moe_forward(x,sel,rw,s.table if table is None else table,out,s.acc_gu,s.h,s.acc_d,s.cnt_gu,s.cnt_d,s.wq,s.I,s.nm_gu,s.nm_dn,
                       cfg_gu or s.cfg_gu,cfg_dn or s.cfg_dn,s.G,force_level,which,s.hits_ptr,s.zd,s.cnt_h)
