@@ -11,7 +11,7 @@
 # Output: ~/cpp/lead/runs/<label>-<UTC>/summary.json (+ tps.jsonl, greedy.json, prof.json, smoke-*.json, kld-status.json,
 # rt/output/confirmation-*/decode.f16 for KLD scoring on gpu-host, serving.log). Prints the run dir on the last line.
 set -uo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 LOCK=$HOME/cpp/locks/spark.lock
 if [[ -z ${E2E_LOCKED:-} ]]; then
   mkdir -p "$(dirname "$LOCK")"; export E2E_LOCKED=1
