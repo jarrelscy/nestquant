@@ -85,12 +85,12 @@
   "vs_accepted_kld_run": "new"
  },
  "runtime.py": {
-  "sha256": "d3ef771bdac2203c1e88b977c7576b858b0ae0fec8d96b19100aa810d3ee1030",
+  "sha256": "c9613121f3e7c5c616a992cd0a6f1a003523e17d9cd5667e539fdb85199ba99a",
   "source": "runtime.py",
   "vs_accepted_kld_run": "changed"
  },
  "sitecustomize.py": {
-  "sha256": "f2c9c9b308d3d2b2ea965cf7328deb2f0834a24d8ea48bd124e33b612d6104c7",
+  "sha256": "5280d2fda233ca71798cea386fdb65bbc03eb1e992ea84816b7f490cd771fac3",
   "source": "sitecustomize.py",
   "vs_accepted_kld_run": "changed"
  },
@@ -140,7 +140,7 @@
   "vs_accepted_kld_run": "new"
  },
  "vllm_overlay/files/models/glm5next/nvidia/model.py": {
-  "sha256": "1f85d17349573681a0d3b971bdb10bbd952898c8b3a2a1bf6fadbfaf092545db",
+  "sha256": "9b28579742d7818d4707469afcb707ea73126c9dea65ca6ff6f07cb1ae5d9ea8",
   "source": "vllm_overlay/files/models/glm5next/nvidia/model.py",
   "vs_accepted_kld_run": "new"
  },

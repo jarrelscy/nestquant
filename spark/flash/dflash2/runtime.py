@@ -82,6 +82,7 @@ class Runtime:
   s.mb_skip=_flag('NQ_CPP_MAILBOX_SKIP');s.defer=_flag('NQ_FLASH_DEFER_COMMIT')
   s.layer_index={L:i for i,L in enumerate(s.layer_ids)};s.rowbuf=None;s.fused_pass=False;s.pending_sample=None;s.pinned={}
   s.mb_applied=0;s.mb_skipped=0
+  s.early_pred={};s.early_stats=None;s.early_passes=0
  def add_layer(s,L,device):
   from resident import load
   from moe import MoELayer,Mailbox
@@ -176,8 +177,23 @@ class Runtime:
   # Preserve jT selection and active budgets; pay the delivery delay explicitly.
   if not s.batch.has_prefill and os.environ.get('NQ_FLASH_WAIT_FOR_UPGRADES')=='1':
    s.drain()
+ def early_account(s,L,m,x,weights,ids):
+  """NQ_CPP_EARLY_ROUTER_STATS (measurement only): compare layer L's early routing prediction (made right after
+  layer L-1's attention) with its real routing, on the GPU without host syncs. Per phase (decode=0, prefill=1):
+  [selections, hits@8, hits@12, hits@16, cold selections, cold hits@8/12/16, salience, cold salience,
+   cold salience hit@8/12/16]. Cold = no 4-bit residual in a slot when L runs; salience = w^2 * |x|^2."""
+  p=s.early_pred.pop(L,None)
+  if p is None or s.dummy or not hasattr(s,'tokens'):return
+  n=len(s.tokens);sel=ids[:n].long();pr=p[:n]
+  if s.early_stats is None:s.early_stats=torch.zeros(2,14,dtype=torch.float64,device=sel.device)
+  w=weights[:n].float();act=(w!=0).double();cold=(m.table[sel,0]!=4).double()*act
+  sal=(w.square()*x[:n].float().square().sum(-1,keepdim=True)).double()*act
+  hit=[(sel[:,:,None]==pr[:,None,:k]).any(-1).double() for k in (8,12,16)]
+  row=torch.stack([act.sum()]+[(h*act).sum() for h in hit]+[cold.sum()]+[(h*cold).sum() for h in hit]+[sal.sum(),(sal*cold).sum()]+[(sal*cold*h).sum() for h in hit])
+  s.early_stats[1 if s.batch.has_prefill else 0]+=row
  def forward(s,L,x,weights,ids):
   m,mb,_=s.layers[L];s.poll()
+  if s.early_pred:s.early_account(L,m,x,weights,ids)
   if not s.mb_skip or s.mailbox_needed(L):mb.apply();s.mb_applied+=1
   else:s.mb_skipped+=1
   if s.fused_pass and len(x)==len(s.tokens) and x.shape[1]==4096 and weights.shape[1]==8 and x.stride(1)==1 and weights.stride(1)==1 and ids.stride(1)==1:
@@ -226,6 +242,16 @@ class Runtime:
   s.routing_desired=np.take_along_axis(s.pool.wanted[None,:,:],packed[:,:,:8].astype(np.int64),axis=2)
   s.routing_salience=np.square(packed[:,:,8:16].astype(np.float64))*packed[:,:,16:17].astype(np.float64)
   s.routing_hot=packed[:,:,17:25].astype(bool);s.routing_active=packed[:,:,25:33].astype(bool)
+  if s.early_stats is not None:
+   s.early_passes+=1
+   if s.early_passes%64==0:
+    e=s.early_stats.cpu().numpy();out={}
+    for ph,r in zip(('decode','prefill'),e):
+     if r[0]==0:continue
+     out[ph]=dict(selections=r[0],recall_at={k:r[1+i]/r[0] for i,k in enumerate((8,12,16))},cold_fraction=r[4]/r[0],
+       cold_recall_at={k:r[5+i]/max(r[4],1) for i,k in enumerate((8,12,16))},cold_salience_share=r[9]/max(r[8],1e-30),
+       cold_salience_recall_at={k:r[10+i]/max(r[9],1e-30) for i,k in enumerate((8,12,16))})
+    print(json.dumps({'nq_cpp_early_router':out,'passes':s.early_passes}),flush=True)
   s.ledger.stage(s.positions,s.tokens,packed[:,:,:8].astype(np.int64),
                  packed[:,:,8:16].copy(),packed[:,:,16].copy())
  def host_copy(s,name,t):

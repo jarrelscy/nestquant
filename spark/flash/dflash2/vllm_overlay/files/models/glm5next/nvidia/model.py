@@ -497,6 +497,10 @@ class Glm5NextDecoderLayer(nn.Module):
             norm_eps=self.post_attention_layernorm.variance_epsilon,
         )
 
+        nxt = getattr(self, "_early_next", None)
+        if nxt is not None:
+            self._early_router(nxt, residual)
+
         # Fully Connected
         if self._mlp_is_moe:
             x = self.mlp(x, already_sequence_parallel=self.is_sequence_parallel)
@@ -512,6 +516,28 @@ class Glm5NextDecoderLayer(nn.Module):
             return x, None, None, None
 
         return x, residual, post, comb
+
+    @torch.no_grad()
+    def _early_router(self, nxt, residual):
+        """Measurement only (NQ_CPP_EARLY_ROUTER_STATS=1): layer L+1's router applied to layer L's post-attention
+        streams through L+1's FFN mixing coefficients and FFN norm; hands the top-16 ranking to the Flash runtime."""
+        try:
+            from nq_flash_runtime import RT
+        except ImportError:
+            return
+        if RT.dummy or not RT.started:
+            return
+        _, _, xp = nxt.hc_pre(
+            residual, nxt.hc_ffn_fn, nxt.hc_ffn_scale, nxt.hc_ffn_base,
+            norm_weight=nxt.post_attention_layernorm.weight.data,
+            norm_eps=nxt.post_attention_layernorm.variance_epsilon,
+        )
+        logits, _ = nxt.mlp.gate(xp)
+        sc = torch.sigmoid(logits.float())
+        b = nxt.mlp.gate.e_score_correction_bias
+        if b is not None:
+            sc = sc + b.float()
+        RT.early_pred[nxt.layer_idx] = sc.topk(16, dim=-1).indices
 
     def hc_pre(
         self,
@@ -659,6 +685,12 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        # NQ_CPP_EARLY_ROUTER_STATS=1 (measurement only): each MoE layer predicts the next MoE layer's routing
+        # from its own post-attention streams (STBLarge-style); nothing computed here enters the output.
+        if os.environ.get("NQ_CPP_EARLY_ROUTER_STATS") == "1":
+            for a, b in zip(self._active_layers[:-1], self._active_layers[1:]):
+                if getattr(a, "_mlp_is_moe", False) and getattr(b, "_mlp_is_moe", False) and getattr(b, "mhc", False):
+                    object.__setattr__(a, "_early_next", b)
         self.aux_hidden_state_layers: tuple[int, ...] = ()
 
         if get_pp_group().is_last_rank:
