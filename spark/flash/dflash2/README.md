@@ -395,7 +395,49 @@ greedy output on the five fixed prompts (256 tokens) did not change. This
 build's KLD is lower than the accepted MTP2 run's 0.0901 because it keeps more
 experts at 4 bits (3,161 slots).
 
-SparkBench: pending.
+**SparkBench, challenge tier** (20 scenarios, 2 repeats, seeds 43 and 44
+(`SPARK_BENCH_SEED_PER_REPEAT=42`), the same settings as the fixed-build runs:
+temperature 0.7, top_p 0.95, thinking off, 64K context). The server ran through
+`recipe.py stage/up` with the launcher defaults above and the memory guard on.
+
+| Scenario | This build (s43/44) | Fixed build (s43/44) | Fixed build (s45/46) | Readfirst MTP2 |
+|---|---|---|---|---|
+| AG-07 | 1.00 | 0.76 | 1.00 | 1.00 |
+| AP-01 | 0.60 | 0.80 | 0.60 | 0.60 |
+| CODE-12 | 0.50 | 1.00 | 1.00 | 1.00 |
+| CODE-13 | 1.00 | 0.79 | 0.86 | 0.93 |
+| CODE-14 | 0.90 | 0.80 | 0.40 | 0.50 |
+| CP-02 | 1.00 | 1.00 | 1.00 | 1.00 |
+| IFH-02 | 1.00 | 0.85 | 1.00 | 0.85 |
+| LCH-01 | 1.00 | 1.00 | 1.00 | 1.00 |
+| MSC-02 | 0.88 | 0.75 | 0.75 | 0.88 |
+| PL-02 | 1.00 | 1.00 | 1.00 | 1.00 |
+| RO-01 | 1.00 | 1.00 | 1.00 | 1.00 |
+| RO-03 | 1.00 | 1.00 | 1.00 | 1.00 |
+| RR-01 | 0.50 | 0.50 | 0.00 | 1.00 |
+| RR-02 | 1.00 | 1.00 | 1.00 | 1.00 |
+| RR-04 | 1.00 | 0.83 | 1.00 | 1.00 |
+| SAH-02 | 1.00 | 1.00 | 1.00 | 1.00 |
+| SAH-03 | 1.00 | 0.50 | 0.50 | 0.50 |
+| TUH-10 | 1.00 | 1.00 | 1.00 | 1.00 |
+| VIS-04 | 0.50 | 0.81 | 0.75 | 0.95 |
+| VIS-05 | 0.92 | 0.47 | 0.83 | 0.83 |
+| **Mean per scenario** | **0.889** | **0.842** | **0.835** | **0.902** |
+| TrueScore | 85.5 | 81.0 | 81.0 | |
+| Wall time, 40 scenario runs | 30.7 min | 51.1 min | 48.5 min | |
+| Median turn latency | 18.5 s | 20.7 s | | |
+
+The per-scenario scores move by up to 0.5 between repeats and seeds (for
+example CODE-12 and VIS-04 here, CODE-14 and RR-01 between the two fixed-build
+runs), so one 2-repeat run does not show that the changes raised quality. It
+shows no loss against the fixed build at the same seeds. Over the bench, vLLM's
+10-second "generation throughput" log, averaged over the intervals with output,
+was 16.0 tok/s (median 15.4, 90th percentile 29.1); those intervals include
+prefill and tool round trips, so this is a lower bound on decode speed. The
+fixed-build runs have no comparable log. The routing stats were logged every
+2 seconds: decode hit rate 55.5% and hot salience coverage 76.4% (token
+weighted over 46 requests with decode; per request 62% to 77%, 10th to 90th
+percentile).
 
 ### Slow passes: host page migration
 
