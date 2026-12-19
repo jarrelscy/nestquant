@@ -83,11 +83,12 @@ CHECK_MEMORY
   # and reads records through 8 pinned staging buffers. With NQ_UNIFIED=1 (previous default) the pool is host-mapped
   # shared memory that the host's memory compaction migrates while the GPU reads it, which made some decode steps
   # 2-3x slower. Device memory is not charged to the container's memory cgroup, so the cap below only has to hold the
-  # process (~6-8 GB) plus page cache: 16g keeps the weight-file page cache small, which is what the pool fill had
-  # to reclaim under the memory guard (it was ~24 GB with 40g). Use NQ_CONTAINER_MEM=40g with NQ_UNIFIED=1.
+  # process (anonymous memory peaks near 9 GB) plus page cache. The memory guard counts page cache as used and the
+  # kernel does not reclaim it while free memory is above its watermarks, so only this cap bounds it: 12g leaves the
+  # container ~3 GB of page cache (it held ~25 GB with 40g, ~6 GB with 16g). Use NQ_CONTAINER_MEM=40g with NQ_UNIFIED=1.
   # NQ_CONTAINER_MEM= disables the cap.
   unified=${NQ_UNIFIED:-0}; [[ $unified =~ ^[01]$ ]] || { echo 'NQ_UNIFIED must be 0 or 1.' >&2; exit 1; }
-  if [[ $unified == 1 ]]; then cdef=40g; else cdef=16g; fi
+  if [[ $unified == 1 ]]; then cdef=40g; else cdef=12g; fi
   cmem=${NQ_CONTAINER_MEM-$cdef}; memargs=(); [[ -n $cmem ]] && memargs=(--memory "$cmem" --memory-swap "$cmem")
   docker run -d --name "$NAME" "${memargs[@]}" "${thinking_mount[@]}" "${vmounts[@]}" \
    -v "$RUN:/data/kld-sampled-ahead-sentinel" \

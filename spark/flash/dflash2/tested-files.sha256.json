@@ -40,7 +40,7 @@
   "vs_accepted_kld_run": "changed"
  },
  "loader_memory_diagnostic.py": {
-  "sha256": "447ff137a21c4f073381e6b91c0f905ec7beec4496c651ea5ff1b5335ef30ec2",
+  "sha256": "0317eff79d2f942160c004d32d76fa7fecf67c932070b926c7bd706a43688074",
   "source": "loader_memory_diagnostic.py",
   "vs_accepted_kld_run": "changed"
  },
@@ -80,7 +80,7 @@
   "vs_accepted_kld_run": "unchanged"
  },
  "run_spark_dflash2.sh": {
-  "sha256": "212d53145c899f1b872dc2613ea0f1adb0d5cf1a4224e51168bfb928a898fb85",
+  "sha256": "854f5c4d7e8a393f8745a8cb5ed1ccefe661a4962d8f96e12bbba833b179bb94",
   "source": "run_spark_dflash2.sh",
   "vs_accepted_kld_run": "new"
  },
@@ -90,7 +90,7 @@
   "vs_accepted_kld_run": "changed"
  },
  "sitecustomize.py": {
-  "sha256": "ce4612c06ad29c2e1994ff2bd864edfd59de0af3e34ece5a54e4f99ccfaf7eea",
+  "sha256": "af39569e24f763e9698e26473440ca294450ffa633c693438751009ae3f5761b",
   "source": "sitecustomize.py",
   "vs_accepted_kld_run": "changed"
  },

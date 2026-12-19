@@ -100,11 +100,18 @@ def pace_pool_reclaim(device):
     try:
         while len(held)*chunk<total:
             b=torch.empty(chunk,dtype=torch.uint8,device=device);b.zero_();torch.cuda.synchronize();held.append(b)
-            for _ in range(100):
+            # wait only while reclaim is making progress (at most 5 s per GiB): the guard counts page cache as used,
+            # and the kernel stops reclaiming once free memory is above its watermarks
+            best=None;still=0
+            for _ in range(50):
                 a=_host_available()
                 if a is None:break
                 low=a if low is None else min(low,a)
                 if a>=floor:break
+                if best is not None and a<best+(64<<20):
+                    still+=1
+                    if still>=5:break
+                else:best=a if best is None else max(best,a);still=0
                 time.sleep(0.1);waited+=0.1
     finally:
         del held;torch.cuda.empty_cache()
