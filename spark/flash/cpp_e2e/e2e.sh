@@ -126,7 +126,7 @@ if [[ $STEPS == *,tps,* ]] && alive; then log tps; NQ_TPS_OUT=$RD/tps.jsonl pyth
 if [[ $STEPS == *,greedy,* ]] && alive; then log greedy; python3 "$HERE/greedy.py" "$RD/greedy.json" > "$RD/greedy.out" 2>&1; log "greedy exit $?"; fi
 if [[ $STEPS == *,stepcorr,* ]] && alive; then log stepcorr; python3 "$HERE/stepcorr.py" "$RD/sampler.jsonl" "$RD/stepcorr.json" 4 > "$RD/stepcorr.out" 2>&1; log "stepcorr exit $?"; fi
 if [[ $STEPS == *,smoke,* ]] && alive; then log smoke
-  python3 "$HERE/smoke.py" --runtime-dir "$RUN" --container "$NAME" --skip needle > "$RD/smoke.out" 2>&1; log "smoke exit $?"
+  python3 "$HERE/smoke.py" --runtime-dir "$RUN" --container "$NAME" $([[ -n ${E2E_NEEDLE_TOKENS:-} ]] && echo --needle-tokens $E2E_NEEDLE_TOKENS || echo --skip needle) > "$RD/smoke.out" 2>&1; log "smoke exit $?"
   cp "$RUN"/smoke-*.json "$RD/" 2>/dev/null; fi
 if [[ $STEPS == *,kld,* ]] && alive; then log kld
   timeout 5400 docker exec "$NAME" python /data/kld-sampled-ahead-sentinel/kld_client.py > "$RD/kld.out" 2>&1; log "kld exit $?"; fi
