@@ -497,6 +497,31 @@ IFH-02, CODE-13 and MSC-02 lost a little. So the build without the drafter is
 at readfirst's level, and the remaining gap may come from the drafter path, but
 2 repeats cannot establish it.
 
+### Drafter quality checks (2026-12-20)
+
+Teacher-forced KLD against the BF16 teacher, drafter on and off in ABBA order:
+on 0.0847 and 0.0809, off 0.0790 and 0.0819. The difference of the means
+(0.0023) is one boot-to-boot standard deviation. Per-position KL between the
+logits of two runs on the same 8,188 positions is the same for on vs off
+(0.024) as for two drafter-off boots (0.026), at every verify row index, so
+the 6-row verify pass computes the same logits as a 1-row decode. The sampler
+and rejection step were checked separately by simulation (exact) and the
+target state rollback by unit tests (exact, apart from the indexer fix below).
+
+What does limit quality, with or without the drafter, is expert upgrades that
+land too late. Waiting for every wanted upgrade before each pass
+(`NQ_FLASH_WAIT_FOR_UPGRADES=1`, diagnostic) lowers KLD to 0.0668 but costs
+34% of decode speed. Bounded waits (`NQ_FLASH_UPGRADE_WAIT_MS=5/10/20`) and a
+wait that only uses time the GPU is still busy (`NQ_FLASH_UPGRADE_WAIT_FREE`)
+recover nothing: the late reads sit behind a full SSD queue. Both flags stay
+off.
+
+Indexer fix: with K=5 drafts, prefill chunks are 1,019 tokens, so DSA indexer
+pools that straddle a chunk boundary were never written to the indexer key
+cache. `NQ_KPOOL_CHUNK_STRADDLE=1` (now default) completes them. Gate: KLD
+0.0802 vs 0.0808 for the control, smoke passes in both including a 31K-token
+needle, decode and long-prompt speed unchanged.
+
 ### Limits
 
 - The 60K-token needle does not fit in the 64K context.
