@@ -168,6 +168,77 @@ def _kpool_compress_insert(
     )
 
 
+def _kpool_complete_straddling_pools(
+    k: torch.Tensor,
+    gate_score: torch.Tensor,
+    ape: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    positions: torch.Tensor,
+    tail_slot: torch.Tensor,
+    tail_kv_cache: torch.Tensor,
+    kpool: int,
+    head_dim: int,
+    round_scale: bool,
+) -> None:
+    """Write the pools that straddle a chunked-prefill boundary (opt-in).
+
+    ``_kpool_compress_insert`` only writes a pool whose kpool tokens are all
+    in this batch, so a pool that started in the previous prefill chunk of the
+    same request is never written and its indexer key slot keeps stale data.
+    That happens whenever a chunk length is not a multiple of kpool. With
+    DFlash K drafts the scheduler caps each prefill chunk at
+    max_num_batched_tokens - K (1024 - 5 = 1019 on the Spark), so 3 of every
+    4 chunk boundaries split a pool; without speculation (or with MTP) the
+    chunks are 1024 and stay aligned.
+
+    The previous chunk seeded its trailing tokens into the request's paged
+    tail ring (``kpool_seed_tail_cache``), so the missing leading tokens are
+    read from there. Must run before this batch's own tail seed. Inputs are the
+    prefill slice. Runs after ``_kpool_compress_insert`` and also overwrites a
+    pool that function built across a request boundary inside the batch.
+    """
+    n = slot_mapping.shape[0]
+    if n == 0:
+        return
+    dev = k.device
+    pos = positions.to(torch.int64)
+    tslot = tail_slot.to(torch.int64)
+    blk = torch.div(tslot, kpool, rounding_mode="floor")
+    local = torch.arange(n, device=dev)
+    offs = torch.arange(kpool, device=dev)
+    # Source row for pool member j of the pool completed by token i.
+    bi = local[:, None] - (kpool - 1) + offs[None, :]  # [n, kpool]
+    want = pos[:, None] - (kpool - 1) + offs[None, :]
+    bic = bi.clamp(0, n - 1)
+    in_batch = (bi >= 0) & (pos[bic] == want) & (blk[bic] == blk[:, None])
+    complete = (slot_mapping >= 0) & (tslot >= 0) & (pos >= kpool - 1)
+    straddle = complete & ~in_batch.all(dim=1)
+    ring_k = tail_kv_cache[blk.clamp_min(0), 0][
+        local[:, None], want.clamp_min(0) % kpool
+    ]  # [n, kpool, D]
+    ring_g = tail_kv_cache[blk.clamp_min(0), 1][
+        local[:, None], want.clamp_min(0) % kpool
+    ]
+    sk = torch.where(in_batch[..., None], k[bic], ring_k.to(k.dtype))
+    sg = torch.where(
+        in_batch[..., None], gate_score[bic], ring_g.to(gate_score.dtype)
+    )
+    kpool_compress_and_write_cache(
+        kv_cache,
+        sk,
+        sg,
+        ape,
+        slot_mapping.to(torch.int64),
+        pool_size=kpool,
+        head_dim=head_dim,
+        write_mask=straddle,
+        round_scale=round_scale,
+        write_cache=True,
+        return_compressed=False,
+    )
+
+
 def _build_decode_scatter_indices(
     decode_lens: torch.Tensor,
     num_requests: int,
@@ -471,6 +542,27 @@ def sparse_attn_indexer_kpool(
                     tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
                     if tail_meta is not None:
                         assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
+                        # NQ_KPOOL_CHUNK_STRADDLE=1 (default off): complete the
+                        # pool split by the previous chunk boundary from the
+                        # ring, before this batch's seed overwrites the ring.
+                        if (
+                            positions is not None
+                            and os.environ.get("NQ_KPOOL_CHUNK_STRADDLE", "0")
+                            == "1"
+                        ):
+                            _kpool_complete_straddling_pools(
+                                k[prefill_slice],
+                                gate_score[prefill_slice],
+                                compress_ape,
+                                kv_cache,
+                                slot_mapping[prefill_slice],
+                                positions[prefill_slice],
+                                tail_meta.slot_mapping[prefill_slice],
+                                tail_kv_cache,
+                                index_kpool,
+                                head_dim,
+                                round_scale=(scale_fmt is not None),
+                            )
                         # Seed each request's trailing <= kpool raw K + gate
                         # into the paged tail ring with one kernel. The old
                         # scatter chain (block-id compare + nonzero/boolean

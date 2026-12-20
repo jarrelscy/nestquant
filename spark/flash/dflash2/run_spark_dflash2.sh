@@ -102,7 +102,7 @@ CHECK_MEMORY
    -v "$DATA/dflash2-startup-cache/torchinductor_root:/tmp/torchinductor_root" -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_root "${common[@]}" --gpus all -p "127.0.0.1:${NQ_PORT:-8001}:8000" \
    -e PYTHONPATH=/diag:/nq/spark/flash -v /proc/spl/kstat/zfs/arcstats:/diag-host-arcstats:ro -e NQ_PUBLICATION_OBSERVER=/data/kld-sampled-ahead-sentinel/publication.jsonl -e VLLM_API_KEY -e TORCH_CUDA_ARCH_LIST=12.1a -e MAX_JOBS=2 -e OMP_NUM_THREADS=4 \
    -e NQ_FLASH_MODEL=/data/fp8-backbone-nomtp -e NQ_REPACK=/data/repack-tp1 -e NQ_BUILD=/data/build -e NQ_DFLASH2_DIR=/data/dflash2 \
-   -e NQ_FLASH_PRESET="$PRESET" -e NQ_FLASH_EXPECTED_ACTIVE_SLOTS="$ACTIVE_SLOTS" -e NQ_UNIFIED="$unified" -e NQ_CPP_LOAD_NOMMAP="${NQ_CPP_LOAD_NOMMAP:-1}" -e NQ_CPP_POOL_PACE="${NQ_CPP_POOL_PACE:-1}" -e NQ_FLASH_SPARE_SLOTS=8 \
+   -e NQ_FLASH_PRESET="$PRESET" -e NQ_FLASH_EXPECTED_ACTIVE_SLOTS="$ACTIVE_SLOTS" -e NQ_UNIFIED="$unified" -e NQ_CPP_LOAD_NOMMAP="${NQ_CPP_LOAD_NOMMAP:-1}" -e NQ_CPP_POOL_PACE="${NQ_CPP_POOL_PACE:-1}" -e NQ_KPOOL_CHUNK_STRADDLE="${NQ_KPOOL_CHUNK_STRADDLE:-0}" -e NQ_FLASH_SPARE_SLOTS=8 \
    -e NQ_FLASH_PREFETCH=throughput -e NQ_FLASH_PREFETCH_MAX_PENDING=64 \
    -e NQ_FLASH_PREFETCH_MAX_DEMOTIONS=32 -e NQ_FLASH_PREFETCH_SECONDS=0.1 \
    -e NQ_FLASH_WAIT_FOR_UPGRADES=0 \
