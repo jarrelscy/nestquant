@@ -17,5 +17,7 @@ for z in $("${SSH[@]}" $HOSTS "ls $RD/rt/output/confirmation-*/decode.f16.zst 2>
   cat $(for i in $(seq 0 $((n-1))); do echo "$L/output/$w/part$i"; done) > "$L/output/$w/decode.f16.zst"; rm "$L/output/$w"/part*
   [[ $(stat -c %s "$L/output/$w/decode.f16.zst") == "$sz" ]] || { echo "SIZE MISMATCH $w"; exit 1; }
 done
-/home/jarrelscy/enverge-spark-watch/kld-spark/venv/bin/python "$HERE/kld_score.py" "$L" && rm -f "$L"/output/confirmation-*/decode.f16.zst \
+# keep the local logits for drafter on/off runs (per-position comparison between runs): KEEP_KLD_ZST=1 or a drnq-/dk- label
+keep=${KEEP_KLD_ZST:-0}; case $(basename "$L") in drnq-*|dk*) keep=1;; esac
+/home/jarrelscy/enverge-spark-watch/kld-spark/venv/bin/python "$HERE/kld_score.py" "$L" && { [[ $keep == 1 ]] || rm -f "$L"/output/confirmation-*/decode.f16.zst; } \
   && "${SSH[@]}" $HOSTS "rm -f $RD/rt/output/confirmation-*/decode.f16.zst"
