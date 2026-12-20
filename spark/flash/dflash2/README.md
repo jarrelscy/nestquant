@@ -522,6 +522,44 @@ cache. `NQ_KPOOL_CHUNK_STRADDLE=1` (now default) completes them. Gate: KLD
 0.0802 vs 0.0808 for the control, smoke passes in both including a 31K-token
 needle, decode and long-prompt speed unchanged.
 
+### SparkBench, drafter on vs off, 3 seed pairs (2026-12-20)
+
+| Scenario | on s43/44 | on s45/46 | on s47/48 | off s43/44 | off s45/46 | off s47/48 | mean off - on |
+|---|---|---|---|---|---|---|---|
+| AG-07 | 1.00 | 1.00 | 1.00 | 1.00 | 0.94 | 1.00 | -0.019 |
+| AP-01 | 0.60 | 0.60 | 0.60 | 0.60 | 0.60 | 0.60 | +0.000 |
+| CODE-12 | 0.50 | 0.50 | 1.00 | 1.00 | 1.00 | 1.00 | +0.333 |
+| CODE-13 | 1.00 | 0.86 | 0.93 | 0.86 | 1.00 | 0.86 | -0.024 |
+| CODE-14 | 0.90 | 0.90 | 1.00 | 1.00 | 0.90 | 1.00 | +0.033 |
+| CP-02 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +0.000 |
+| IFH-02 | 1.00 | 1.00 | 0.85 | 0.85 | 0.85 | 0.85 | -0.100 |
+| LCH-01 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +0.000 |
+| MSC-02 | 0.88 | 0.75 | 0.88 | 0.75 | 0.88 | 0.88 | +0.000 |
+| PL-02 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +0.000 |
+| RO-01 | 1.00 | 1.00 | 1.00 | 1.00 | 0.75 | 0.75 | -0.167 |
+| RO-03 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +0.000 |
+| RR-01 | 0.50 | 0.50 | 0.50 | 1.00 | 0.50 | 0.00 | +0.000 |
+| RR-02 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +0.000 |
+| RR-04 | 1.00 | 0.67 | 0.67 | 1.00 | 0.33 | 1.00 | -0.000 |
+| SAH-02 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +0.000 |
+| SAH-03 | 1.00 | 0.50 | 0.00 | 0.83 | 0.50 | 0.33 | +0.055 |
+| TUH-10 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | +0.000 |
+| VIS-04 | 0.50 | 0.39 | 0.84 | 0.81 | 0.71 | 0.74 | +0.176 |
+| VIS-05 | 0.92 | 0.92 | 0.74 | 0.83 | 1.00 | 0.92 | +0.057 |
+| **mean** | 0.889 | 0.829 | 0.851 | 0.926 | 0.848 | 0.846 | **+0.017** |
+
+| arm | mean per scenario (s43/44, s45/46, s47/48) | TrueScore | wall time, 20 x 2 |
+|---|---|---|---|
+| drafter on | 0.889, 0.829, 0.851 (mean 0.856) | 85.5, 80.2, 83.9 | 30.7, 26.8, 28.0 min |
+| drafter off (`NUM_SPEC=0`) | 0.926, 0.848, 0.846 (mean 0.874) | 91.3, 85.2, 82.7 | 46.3, 51.6, 51.4 min |
+
+Per scenario, off - on averaged over the 3 seed pairs, then over 20 scenarios: **+0.017, SE 0.022, 95% CI
+[-0.029, +0.063]** (t, 19 df). The gap is not established. Where the drafter loses: CODE-12 (+0.33: on 0.50, 0.50,
+1.00 vs off 1.00 in all three) and VIS-04 (+0.18); it wins RO-01 (-0.17). Seeds are sent per request (42 + repeat)
+and drafter on/off consume them differently, so the pairs are not paired draws (dr-sampler); the scenario is the
+unit. Order run: on s45, off s45, off s47, on s47 (ABBA), all on the c4fe29b defaults with the straddle fix off.
+Script: `cpp_e2e/bench_drafter_ab.py`; results `/data/Jarrel/nq-flash-sparkbench/dflash2/results_cpp/`.
+
 ### Limits
 
 - The 60K-token needle does not fit in the 64K context.
