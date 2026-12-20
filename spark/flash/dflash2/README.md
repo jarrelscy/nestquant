@@ -472,8 +472,7 @@ compaction can move pages that the GPU is reading.
 
 The host settings (`vm.compaction_proactiveness`, THP defrag,
 `vm.watermark_boost_factor`) are read-only in the Enverge LXC even with sudo, and
-pinning the slot pool fails because the locked-memory limit is 8 MiB
-(`ENVERGE_REQUEST.md` at the repository root lists the settings and evidence).
+pinning the slot pool fails because the locked-memory limit is 8 MiB.
 
 Fix (2026-12-19, default): `NQ_UNIFIED=0` keeps the slot pool in CUDA device
 memory, which compaction does not move. Records are read into 8 pinned staging

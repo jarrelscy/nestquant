@@ -18,8 +18,7 @@
   81.0, 51.1 / 48.5 min; readfirst 0.902).
 - **Slow passes:** host page migration (compaction), not clocks or kernels. Round 2: fixed by putting the expert
   slot pool in device memory (`NQ_UNIFIED=0`): 0 steps > 220 ms (was 202 of 733), step p50 146.8-148.7 ms (section 3c).
-- **Round 2 (2026-12-19 evening, section 3c):** tool-call smoke fixed (launcher chat-template kwargs); boots 11 of 11 without a guard stop (old config: 2 of 3 stopped the same day);
-  `ENVERGE_REQUEST.md` lists the host settings that would also help.
+- **Round 2 (2026-12-19 evening, section 3c):** tool-call smoke fixed (launcher chat-template kwargs); boots 11 of 11 without a guard stop (old config: 2 of 3 stopped the same day).
 - **Not done:** CUDA graphs (host work per layer), next-layer prefetch step 2 (measured headroom, not implemented),
   layer-major prefill (agent lmpf had not reported a passing gate when this was written).
 - **Final state:** the final build is left serving through the official recipe with the memory guard on (section 9).
@@ -124,7 +123,6 @@ line), the other was stopped at 2.04 GiB, so the launcher default (40g) is uncha
   140.2/143.0/146.8/150.6/154.7 ms, 0 of 726 steps > 220 ms, 41 steps with migration, none slow. Median step 146.8 ms
   (vs 149.3 ms best host-mapped run): device memory also reads faster.
 - Gates (x1unif0): KLD 0.0803 (baseline 0.0757-0.0802); smoke all pass (tool call included, see below).
-- `ENVERGE_REQUEST.md` lists the host settings and evidence (no longer needed for the default configuration).
 
 **Tool-call smoke check: fixed in the launcher.** vLLM's glm45 parser (`Glm47MoeParser`) starts in reasoning state
 unless the request's `chat_template_kwargs` say `enable_thinking: false`; a request without kwargs (smoke's second
