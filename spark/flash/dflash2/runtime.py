@@ -91,7 +91,7 @@ class Runtime:
   s.layers={};s.layer_ids=list(range(3,45));s.started=False;s.dummy=True;s.batch=None;s.rows={}
   s.ledger=RowLedger();s.pace_deadline=0.;s.tps=float(os.environ.get('NQ_FLASH_TPS','0'))
   s.hook=_flag('NQ_CPP_HOOK');s.hook_check=int(os.environ.get('NQ_CPP_HOOK_CHECK','0'))
-  s.defer=_flag('NQ_FLASH_DEFER_COMMIT');s.lwait=float(os.environ.get('NQ_FLASH_UPGRADE_WAIT_MS','0'))/1e3;s.lwait_left=0.;s.lwait_stats=[0,0.,0,0];s.poll_us=float(os.environ.get('NQ_CPP_POLL_US','0'))/1e6;s.last_poll=0.
+  s.defer=_flag('NQ_FLASH_DEFER_COMMIT');s.lwait=float(os.environ.get('NQ_FLASH_UPGRADE_WAIT_MS','0'))/1e3;s.lwait_free=int(os.environ.get('NQ_FLASH_UPGRADE_WAIT_FREE','0'));s.lev=[];s.lwait_left=0.;s.lwait_stats=[0,0.,0,0];s.poll_us=float(os.environ.get('NQ_CPP_POLL_US','0'))/1e6;s.last_poll=0.
   s.layer_index={L:i for i,L in enumerate(s.layer_ids)};s.rowbuf=None;s.fused_pass=False;s.pending_sample=None;s.pinned={}
   s.early_pred={};s.early_stats=None;s.early_passes=0
   s.rowlog=open(os.environ['NQ_DR_ROWLOG'],'ab') if os.environ.get('NQ_DR_ROWLOG') else None
@@ -216,18 +216,24 @@ class Runtime:
   if not s.batch.has_prefill and os.environ.get('NQ_FLASH_WAIT_FOR_UPGRADES')=='1':
    s.drain()
   s.lwait_left=s.lwait if not s.batch.has_prefill else 0.
+  if s.lwait_free and not s.batch.has_prefill and s.lwait_left<=0:s.lwait_left=1.  # free mode: bounded by GPU lead, 1 s safety cap
+  s.lev=[]
  def layer_wait(s,L):
   """NQ_FLASH_UPGRADE_WAIT_MS=N: before layer L's MoE is enqueued in a decode/verify pass, wait for that layer's
   in-flight upgrades (wanted, read issued, not landed) to land, spending at most N ms per pass over all layers.
   Selection, budgets and I/O order are unchanged; only when the host enqueues the layer moves."""
   li=s.layer_index[L];st=s.pool.state[li];w=s.pool.wanted[li]
   if not (w&(st==1)).any():return
+  # NQ_FLASH_UPGRADE_WAIT_FREE=k: wait only while the GPU still has work queued, i.e. while the event recorded after
+  # the MoE of the layer k layers back has not completed, so the wait never starves the GPU (k>=1 layers stay queued).
+  gate=s.lev[-s.lwait_free] if s.lwait_free and len(s.lev)>=s.lwait_free else None
+  if s.lwait_free and gate is None:return
   t0=time.perf_counter();end=t0+s.lwait_left;hit=False
   while True:
    s.poll(force=True)
    if not (w&(s.pool.state[li]==1)).any():break
-   if time.perf_counter()>=end:hit=True;break
-   time.sleep(5e-5)
+   if time.perf_counter()>=end or (gate is not None and gate.query()):hit=True;break
+   time.sleep(2e-5)
   dt=time.perf_counter()-t0;s.lwait_left=max(0.,s.lwait_left-dt)
   st=s.lwait_stats;st[0]+=1;st[1]+=dt;st[2]+=hit
  def early_account(s,L,m,x,weights,ids):
@@ -256,6 +262,7 @@ class Runtime:
    if s.hook_check>0:s.check_hook(L,m,x,weights,ids,xh,rw,sel,r[:n])
    out=m(xh,sel,rw)
    s.rows[L]=True
+   if s.lwait_free:ev=torch.cuda.Event();ev.record();s.lev.append(ev)
    return out.to(x.dtype)
   if s.fused_pass:raise RuntimeError('NQ_CPP_HOOK: unexpected MoE input layout in a fused pass')
   xh=x.half().contiguous();rw=weights.half().contiguous();sel=ids.long().contiguous()
