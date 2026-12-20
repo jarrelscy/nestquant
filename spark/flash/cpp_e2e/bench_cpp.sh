@@ -15,7 +15,7 @@ trap 'kill $TUN; pkill -P $TUN; "${S[@]}" "touch ~/cpp/lead/hold.release"' EXIT;
 log "tunnel /v1/models $(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SPARK_BENCH_API_KEY" http://127.0.0.1:18975/v1/models)"
 cd /home/jarrelscy/spark-bench-f2ac787
 export SPARK_BENCH_FORCE_TEMPERATURE=0.7 SPARK_BENCH_EXTRA_BODY='{"top_p":0.95,"chat_template_kwargs":{"enable_thinking":false}}'
-export SPARK_BENCH_CONTEXT=65536 SPARK_BENCH_SEED_PER_REPEAT=42; unset SPARK_BENCH_REASONING_EFFORT
+export SPARK_BENCH_CONTEXT=65536 SPARK_BENCH_SEED_PER_REPEAT=${SEED_BASE:-42}; unset SPARK_BENCH_REASONING_EFFORT
 log "bench start $LABEL"
 PLAYWRIGHT_BROWSERS_PATH=/data/Jarrel/nq-flash-sparkbench/browsers /home/jarrelscy/spark-bench-venv/bin/python -u spark_bench.py eval --endpoint http://127.0.0.1:18975/v1 \
   --model glm-5.3-flash-nq --label "$LABEL" \

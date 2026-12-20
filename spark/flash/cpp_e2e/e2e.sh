@@ -32,6 +32,12 @@ IMAGE='docker.io/jarrelscy/nestquant@sha256:3859a4e0018ec915ca0d4a3f9488158026fc
 NAME=nq-cpp-e2e
 export NQ_PORT=8001 VLLM_API_KEY=$(cat ~/.nq_key)
 log "e2e label=$LABEL worktree=$WT flags=${FLAGS[*]:-none} steps=$STEPS"
+# E2E_TAKEOVER=1: if the only running container is the official server, stop it through its recipe first
+if [[ ${E2E_TAKEOVER:-0} == 1 && $(docker ps --format '{{.Names}}') == nq-spark-flash-dflash2 ]]; then
+  log "taking over: recipe.py down of the official server"
+  (cd "$WT" && NQ_FLASH_DATA=$HOME/nq-flash NQ_FLASH_CONTAINER=nq-spark-flash-dflash2 python3 spark/flash/dflash2/recipe.py down)
+  docker rm nq-spark-flash-dflash2 >/dev/null 2>&1; pkill -f "$HOME/nq-flash/dflash2-runtime/guard.py" 2>/dev/null; sleep 5
+fi
 [[ -z $(docker ps -q) ]] || { log "ABORT: other containers are running"; docker ps; exit 3; }
 docker rm "$NAME" >/dev/null 2>&1 || true
 
@@ -70,6 +76,8 @@ if [[ ${E2E_BUILD:-} == served ]]; then BUILD=served; else
   BUILD=$HOME/cpp/builds/$WTN; mkdir -p "$BUILD"; DOCK+=" -v $BUILD:/cppbuild -e NQ_BUILD=/cppbuild"; fi
 DOCK+=" -e NQ_KLD_DIR=/data/kld-sampled-ahead-sentinel/output -e NQ_KLD_FKNOB=/data/kld-sampled-ahead-sentinel/force -e NQ_KLD_RING=64"
 for f in "${FLAGS[@]}"; do DOCK+=" -e $f"; done
+# also export them to the launcher (run_exp.sh), which reads some of them itself (NUM_SPEC, NQ_UNIFIED, NQ_CONTAINER_MEM, ...)
+for f in "${FLAGS[@]}"; do export "$f"; done
 export NQ_EXP_DOCKER=$DOCK NQ_EXP_RUN=$RUN NQ_FLASH_DATA=$DATA NQ_FLASH_IMAGE=$IMAGE NQ_FLASH_CONTAINER=$NAME
 export NQ_EXP_SERVE='--profiler-config {"profiler":"torch","torch_profiler_dir":"/data/kld-sampled-ahead-sentinel/prof","torch_profiler_with_stack":false,"torch_profiler_dump_cuda_time_total":false}'
 printf '%s\n' "${FLAGS[@]}" > "$RD/flags.txt"; echo "$BUILD" > "$RD/build.txt"

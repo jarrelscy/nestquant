@@ -13,6 +13,11 @@ export NQ_FLASH_DATA=$HOME/nq-flash NQ_FLASH_CONTAINER=nq-spark-flash-dflash2 VL
 export NQ_FLASH_IMAGE='docker.io/jarrelscy/nestquant@sha256:3859a4e0018ec915ca0d4a3f9488158026fc2525534051433e2b37a729102364'
 RT=$NQ_FLASH_DATA/dflash2-runtime; rm -f "$HOME/cpp/lead/hold.release" "$HOME/cpp/lead/bench-current"
 log "bench serve worktree=$WT flags=$* rev=$(cat "$WT/GIT_REV" 2>/dev/null)"
+# BENCH_TAKEOVER=1: if the only running container is the official server, stop it through the recipe first
+if [[ ${BENCH_TAKEOVER:-0} == 1 && $(docker ps --format '{{.Names}}') == "$NQ_FLASH_CONTAINER" ]]; then
+  log "taking over: recipe.py down of the running official server"; (cd "$WT" && python3 spark/flash/dflash2/recipe.py down)
+  docker rm "$NQ_FLASH_CONTAINER" >/dev/null 2>&1; pkill -f "$RT/guard.py" 2>/dev/null; sleep 5
+fi
 [[ -z $(docker ps -q) ]] || { log "ABORT: containers running"; docker ps; exit 3; }
 READY=0
 for attempt in 1 2 3; do
