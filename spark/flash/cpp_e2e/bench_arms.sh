@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); WT=$(cd "$HERE/../../.." && 
 log(){ echo "[$(date -u +%FT%TZ)] $*"; }
 n=$#; i=0
 for arm in "$@"; do
-  i=$((i+1)); read -r label seed spec flags <<<"$arm"; keep=0; [[ $i == $n ]] && keep=1
+  i=$((i+1)); read -r label seed spec flags <<<"$arm"; keep=0; [[ $i == $n && ${KEEP_LAST:-1} == 1 ]] && keep=1
   log "arm $label seed_base=$seed spec=$spec flags=$flags keep=$keep"
   $SP "cd ~/cpp/lead && (BENCH_TAKEOVER=1 BENCH_KEEP=$keep nohup ~/cpp/lead/e2e/bench_serve.sh ~/cpp/lead/wt/lead $flags > ~/cpp/lead/bench-$label.out 2>&1 &)"
   SEED_BASE=$seed SPEC_LABEL=$spec "$HERE/bench_cpp.sh" "cpp-$label" "cpp/lead arm $label: $flags" > "$WT/bench-$label-gpu-host.out" 2>&1
