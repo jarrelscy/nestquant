@@ -287,9 +287,9 @@ class Runtime:
   if not ok or rel>1e-5:raise RuntimeError(f'NQ_CPP_HOOK check failed L{L}: exact={ok} xn_max_rel={rel}')
  def finish(s):
   if s.dummy:return
-  if s.lwait>0 and not s.batch.has_prefill:
+  if (s.lwait>0 or s.lwait_free) and not s.batch.has_prefill:
    st=s.lwait_stats;st[3]+=1
-   if st[3]%256==0:print(json.dumps({'nq_upgrade_wait':{'passes':st[3],'budget_ms':s.lwait*1e3,'waits':st[0],'mean_ms_per_pass':st[1]*1e3/st[3],'budget_exhausted':st[2]}}),flush=True)
+   if st[3]%256==0:print(json.dumps({'nq_upgrade_wait':{'passes':st[3],'budget_ms':s.lwait*1e3,'free_k':s.lwait_free,'waits':st[0],'mean_ms_per_pass':st[1]*1e3/st[3],'budget_exhausted':st[2]}}),flush=True)
   if set(s.rows)!=set(s.layer_ids):raise RuntimeError('Incomplete target routing rows')
   if s.fused_pass:
    packed=s.rowbuf[:len(s.tokens)].cpu().numpy()
