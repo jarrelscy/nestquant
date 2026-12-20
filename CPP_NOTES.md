@@ -186,6 +186,53 @@ down: SAH-03, IFH-02, CODE-13, MSC-02 (-0.13 to -0.17). Without the drafter this
 the 0.889 vs 0.902 gap is consistent with the drafter path, but at 2 repeats the difference is within one standard
 error and is not established. Decode without the drafter: ~12.5 tok/s in vLLM's throughput log on a long code turn.
 
+## 3d. Drafter quality checks (2026-12-20, round 3)
+
+Question: does drafter-on decode (DFlash2, K=5) lose quality against drafter-off? Sampler/rejection review and
+1M-request simulation (cpp/dr-sampler) found it exact; state rollback (cpp/dr-state) exact except the chunk-straddle
+indexer bug below; expert residency per row (cpp/dr-nq) no per-row effect. This section is the Spark side.
+
+**Teacher-forced KLD, ABBA (dr-nq's `dr_nq_exposure_ab.sh`, NQ_DR_ROWLOG measurement on, logits kept):**
+
+| run | KLD vs BF16 | top-1 | committed hot-salience coverage | forced-decode tok/s |
+|---|---|---|---|---|
+| on1 | 0.0847 | 0.904 | 77.2% | 16.1 |
+| off1 (`NUM_SPEC=0`) | 0.0790 | 0.907 | 78.3% | 12.2 |
+| off2 | 0.0819 | 0.909 | 78.4% | 12.2 |
+| on2 | 0.0809 | 0.907 | 77.1% | 16.1 |
+| wait1 (on + `NQ_FLASH_WAIT_FOR_UPGRADES=1`) | **0.0668** | 0.914 | 79.7% | 10.6 |
+
+Arm means: on 0.0828, off 0.0805; difference 0.0023, about one boot-to-boot sd (0.0023; round-1 drafter-on boots
+0.0780-0.0832). Drafter-on coverage is 1.2 pp lower (fewer I/O seconds per committed token: 2.4 tokens per pass), but
+per position dKL does not correlate with dcoverage (r = 0.003). Not a drafter-specific loss beyond noise.
+
+**Row-logit check (dr-state's proposal, `cpp_e2e/rowcompare.py`):** per-position KL between the captured log-softmax
+rows of two runs on the same 8,188 teacher positions. on1 vs off1 0.0240 (SE 0.0013); off1 vs off2 0.0255 (0.0011);
+on1 vs on2 0.0196 (0.0011). Grouped by verify row index 0..5 the on-vs-off and off-vs-off profiles match
+(0.034/0.019/0.020/0.009/0.010/0.005 vs 0.035/0.022/0.022/0.014/0.010/0.006). The 6-row kernel paths (moe-b, FP8/BF16
+small-M, 6-query attention) give the same logits as a 1-row decode up to boot-to-boot residency noise; no kernel
+bisect was needed.
+
+**Late upgrades are what limits quality (drafter on or off).** Waiting for every wanted upgrade before each pass
+(wait1) lowers KLD by 0.018 (paired vs on1, block SE 0.003) for +2.4 pp coverage, at -34% speed. Cheaper waits
+(drafter on; flags committed, default off) recover nothing:
+
+| setting | KLD | coverage | step p50 / p90 ms | forced-decode tok/s |
+|---|---|---|---|---|
+| none (final2 / on1) | 0.0798 / 0.0847 | 77.2% | 148.7 / 155.7 | 16.1 |
+| `NQ_FLASH_UPGRADE_WAIT_MS=5` | 0.0770 | 77.0% | 148.9 / 158.6 | 16.0 |
+| `=10` | 0.0796 | 77.2% | 149.9 / 163.6 | 15.9 |
+| `=20` | 0.0797 | 77.2% | 151.1 / 172.8 | 15.7 |
+| `NQ_FLASH_UPGRADE_WAIT_FREE=1` (wait only while the GPU has queued work) | 0.0807 | 77.1% | 149.7 / 159.6 | 16.0 |
+| `NQ_FLASH_UPGRADE_WAIT_FREE=2` (~25 ms of free waiting per pass, 10 layers) | 0.0821 | 77.1% | 148.3 / 156.3 | 16.1 |
+
+The budgeted wait is spent at the first layer with reads in flight. With k=2 the GPU-lead wait finds ~25 ms per pass
+at no step-time cost, and coverage still does not move: the awaited reads sit behind a saturated SSD queue. The reads that
+land late cannot finish within a pass at the SSD's bandwidth, so recovering them costs the full drain. Changing what is
+upgraded (slots, predictor, budgets) needs the user's sign-off. Drafter-off coverage from the SparkBench routing log
+(46 requests with decode, last 2 s snapshot per request): decode hot-salience coverage 78.4% vs 76.4% drafter on,
+per-request median 0.76 vs 0.71.
+
 ## 4. Host-side items (`spark/flash/dflash2/runtime.py`, `jt_runtime.py`, `nq_flash_plugin.py`)
 
 - `NQ_CPP_HOOK=1`: decode passes (<= 8 rows) do the MoE input casts (x->fp16, weights->fp16, ids->int64) and the
