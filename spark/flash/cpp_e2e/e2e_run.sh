@@ -30,6 +30,7 @@ ENVS="E2E_BUILD=${E2E_BUILD:-} NQ_TPS_LONG=${NQ_TPS_LONG:-0}"
 [[ -n ${E2E_BOOT_TRIES:-} ]] && ENVS+=" E2E_BOOT_TRIES=$E2E_BOOT_TRIES"
 [[ -n ${NQ_CONTAINER_MEM+x} ]] && ENVS+=" NQ_CONTAINER_MEM=$NQ_CONTAINER_MEM"
 [[ -n ${E2E_TAKEOVER:-} ]] && ENVS+=" E2E_TAKEOVER=$E2E_TAKEOVER"
+[[ -n ${NUM_SPEC:-} ]] && ENVS+=" NUM_SPEC=$NUM_SPEC"   # launcher knob (cpp/dr-nq): 0 = drafter off
 LOGF=cpp/lead/e2e-$(date -u +%Y%m%dT%H%M%SZ)-$NAME.out
 "${SSH[@]}" $HOSTS "$ENVS setsid nohup ~/cpp/lead/e2e.sh ~/cpp/lead/wt/$NAME $* > ~/$LOGF 2>&1 < /dev/null & echo \$! > ~/$LOGF.pid"
 echo "started; remote log ~/$LOGF"

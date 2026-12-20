@@ -28,7 +28,13 @@ choices, same MoE inputs):
                          outputs; the committed-row predictor update runs after the drafter's proposal is
                          enqueued (plugin sample_tokens hook), or at the next begin(). Same rows, same next
                          token, same predictor calls, later in host time.
+  NQ_DR_ROWLOG=<path>    (cpp/dr-nq, measurement only, default off) append one float64 record per executed decode row
+                         (verify rows included, rejected ones marked) with its hot / desired / total salience and hit
+                         counts at MoE execution, so per-token 4-bit exposure can be compared between drafter-on and
+                         drafter-off runs and joined with per-position KLD. Fields: ROWLOG_FIELDS. No effect on outputs.
 """
+ROWLOG_FIELDS=('request','position','row_in_pass','rows_in_pass','committed_in_pass','accepted','salience_total',
+               'salience_hot','salience_desired','active','hot','desired','t_step_start')
 import os,sys,time,json
 from pathlib import Path
 import numpy as np
@@ -88,6 +94,7 @@ class Runtime:
   s.defer=_flag('NQ_FLASH_DEFER_COMMIT');s.poll_us=float(os.environ.get('NQ_CPP_POLL_US','0'))/1e6;s.last_poll=0.
   s.layer_index={L:i for i,L in enumerate(s.layer_ids)};s.rowbuf=None;s.fused_pass=False;s.pending_sample=None;s.pinned={}
   s.early_pred={};s.early_stats=None;s.early_passes=0
+  s.rowlog=open(os.environ['NQ_DR_ROWLOG'],'ab') if os.environ.get('NQ_DR_ROWLOG') else None
  def add_layer(s,L,device):
   from resident import load
   from moe import MoELayer,Mailbox
@@ -298,6 +305,7 @@ class Runtime:
   rejected=int(num_rejected.detach().cpu().reshape(-1)[0])
   count=len(s.ledger.pending)-rejected
   if count<0:raise RuntimeError('Rejected count exceeds target rows')
+  if s.rowlog is not None and not metric_skip and not has_prefill:s.log_rows(count,step_started)
   if not metric_skip:
    s.metrics.add(s.routing_hot,s.routing_active,count,metric_phase,desired=s.routing_desired,salience=s.routing_salience)
    if time.monotonic()-s.metrics.last_write>=2:
@@ -315,4 +323,13 @@ class Runtime:
   s.dispatch()
   emitted=int(num_sampled.detach().cpu().reshape(-1)[0])
   if s.tps>0 and not has_prefill:s.pace_deadline=step_started+emitted/s.tps
+def _log_rows(s,count,step_started):
+ """NQ_DR_ROWLOG: one record of len(ROWLOG_FIELDS) float64 per executed row of this decode pass (host data only)."""
+ hot=s.routing_hot&s.routing_active;des=s.routing_desired.astype(bool)&s.routing_active;sal=s.routing_salience
+ n=len(hot);rec=np.empty((n,len(ROWLOG_FIELDS)),np.float64)
+ rec[:,0]=s.metrics.requests;rec[:,1]=s.positions[:n];rec[:,2]=np.arange(n);rec[:,3]=n;rec[:,4]=count;rec[:,5]=np.arange(n)<count
+ rec[:,6]=(sal*s.routing_active).sum((1,2));rec[:,7]=(sal*hot).sum((1,2));rec[:,8]=(sal*des).sum((1,2))
+ rec[:,9]=s.routing_active.sum((1,2));rec[:,10]=hot.sum((1,2));rec[:,11]=des.sum((1,2));rec[:,12]=step_started
+ s.rowlog.write(rec.tobytes());s.rowlog.flush()
+Runtime.log_rows=_log_rows
 RT=Runtime()
