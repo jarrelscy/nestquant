@@ -91,7 +91,7 @@ class Runtime:
   s.layers={};s.layer_ids=list(range(3,45));s.started=False;s.dummy=True;s.batch=None;s.rows={}
   s.ledger=RowLedger();s.pace_deadline=0.;s.tps=float(os.environ.get('NQ_FLASH_TPS','0'))
   s.hook=_flag('NQ_CPP_HOOK');s.hook_check=int(os.environ.get('NQ_CPP_HOOK_CHECK','0'))
-  s.defer=_flag('NQ_FLASH_DEFER_COMMIT');s.poll_us=float(os.environ.get('NQ_CPP_POLL_US','0'))/1e6;s.last_poll=0.
+  s.defer=_flag('NQ_FLASH_DEFER_COMMIT');s.lwait=float(os.environ.get('NQ_FLASH_UPGRADE_WAIT_MS','0'))/1e3;s.lwait_left=0.;s.lwait_stats=[0,0.,0,0];s.poll_us=float(os.environ.get('NQ_CPP_POLL_US','0'))/1e6;s.last_poll=0.
   s.layer_index={L:i for i,L in enumerate(s.layer_ids)};s.rowbuf=None;s.fused_pass=False;s.pending_sample=None;s.pinned={}
   s.early_pred={};s.early_stats=None;s.early_passes=0
   s.rowlog=open(os.environ['NQ_DR_ROWLOG'],'ab') if os.environ.get('NQ_DR_ROWLOG') else None
@@ -215,6 +215,21 @@ class Runtime:
   # Preserve jT selection and active budgets; pay the delivery delay explicitly.
   if not s.batch.has_prefill and os.environ.get('NQ_FLASH_WAIT_FOR_UPGRADES')=='1':
    s.drain()
+  s.lwait_left=s.lwait if not s.batch.has_prefill else 0.
+ def layer_wait(s,L):
+  """NQ_FLASH_UPGRADE_WAIT_MS=N: before layer L's MoE is enqueued in a decode/verify pass, wait for that layer's
+  in-flight upgrades (wanted, read issued, not landed) to land, spending at most N ms per pass over all layers.
+  Selection, budgets and I/O order are unchanged; only when the host enqueues the layer moves."""
+  li=s.layer_index[L];st=s.pool.state[li];w=s.pool.wanted[li]
+  if not (w&(st==1)).any():return
+  t0=time.perf_counter();end=t0+s.lwait_left;hit=False
+  while True:
+   s.poll(force=True)
+   if not (w&(s.pool.state[li]==1)).any():break
+   if time.perf_counter()>=end:hit=True;break
+   time.sleep(5e-5)
+  dt=time.perf_counter()-t0;s.lwait_left=max(0.,s.lwait_left-dt)
+  st=s.lwait_stats;st[0]+=1;st[1]+=dt;st[2]+=hit
  def early_account(s,L,m,x,weights,ids):
   """NQ_CPP_EARLY_ROUTER_STATS (measurement only): compare layer L's early routing prediction (made right after
   layer L-1's attention) with its real routing, on the GPU without host syncs. Per phase (decode=0, prefill=1):
@@ -231,6 +246,7 @@ class Runtime:
   s.early_stats[1 if s.batch.has_prefill else 0]+=row
  def forward(s,L,x,weights,ids):
   m,mb,_=s.layers[L];s.poll()
+  if s.lwait_left>0 and not s.dummy:s.layer_wait(L)
   if s.early_pred:s.early_account(L,m,x,weights,ids)
   mb.apply()
   if s.fused_pass and len(x)==len(s.tokens) and x.shape[1]==4096 and weights.shape[1]==8 and x.stride(1)==1 and weights.stride(1)==1 and ids.stride(1)==1:
@@ -264,6 +280,9 @@ class Runtime:
   if not ok or rel>1e-5:raise RuntimeError(f'NQ_CPP_HOOK check failed L{L}: exact={ok} xn_max_rel={rel}')
  def finish(s):
   if s.dummy:return
+  if s.lwait>0 and not s.batch.has_prefill:
+   st=s.lwait_stats;st[3]+=1
+   if st[3]%256==0:print(json.dumps({'nq_upgrade_wait':{'passes':st[3],'budget_ms':s.lwait*1e3,'waits':st[0],'mean_ms_per_pass':st[1]*1e3/st[3],'budget_exhausted':st[2]}}),flush=True)
   if set(s.rows)!=set(s.layer_ids):raise RuntimeError('Incomplete target routing rows')
   if s.fused_pass:
    packed=s.rowbuf[:len(s.tokens)].cpu().numpy()
