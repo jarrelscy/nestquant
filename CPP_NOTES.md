@@ -233,6 +233,20 @@ upgraded (slots, predictor, budgets) needs the user's sign-off. Drafter-off cove
 (46 requests with decode, last 2 s snapshot per request): decode hot-salience coverage 78.4% vs 76.4% drafter on,
 per-request median 0.76 vs 0.71.
 
+**`NQ_KPOOL_CHUNK_STRADDLE` gate (dr-state's fix, now default on).** One boot each, tps with the 16.8K-token prompt,
+smoke with a 31.2K-token needle, teacher-forced KLD:
+
+| | straddle on (strad1) | control (strad0) |
+|---|---|---|
+| KLD / top-1 | 0.0802 / 0.9075 | 0.0808 / 0.9040 |
+| smoke incl. 31.2K needle, tool call | all pass (needle TTFT 203.5 s) | all pass (208.8 s) |
+| tps prose / code / structured (median) | 15.7 / 22.0 / 30.5 | 16.3 / 22.5 / 30.6 |
+| 16.8K-token code: TTFT, tok/s | 79.9 s, 20.9; 71.3 s, 22.3 | 77.3 s, 20.8; 73.1 s, 19.1 |
+| boot min available | 5.18 GiB | |
+
+Neutral on these checks (the needle passes without it too), as expected for a fix that changes one pool score per
+1,019 prompt tokens; merged because the unit test shows it exact and long prompts were affected.
+
 ## 4. Host-side items (`spark/flash/dflash2/runtime.py`, `jt_runtime.py`, `nq_flash_plugin.py`)
 
 - `NQ_CPP_HOOK=1`: decode passes (<= 8 rows) do the MoE input casts (x->fp16, weights->fp16, ids->int64) and the
