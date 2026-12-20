@@ -12,11 +12,14 @@
 - **Speed:** decode step median 175.2 -> 149.3 ms (-14.8%), verify pass 148.8 -> 129.2 ms (-13.2%). Routed experts
   70.9 -> 58.5 ms, FP8 36.8 -> 30.5, BF16 18.8 -> 17.6, copies/elementwise/index 5.6 -> 3.6 ms per pass.
 - **Quality:** KLD baseline 0.0757 / 0.0802 / 0.0780 (3 boots) vs final 0.0825 / 0.0780, all changed builds mean 0.0806
-  (n = 6), within about one run-to-run sd; greedy 5/5 identical to baseline in every run; smoke unchanged (tool-call
-  check fails in all runs, known); real-activation captures confirm the MoE and FP8 kernels (section 5).
+  (n = 6), within about one run-to-run sd; smoke unchanged (tool-call check failed in all runs, fixed in round 2);
+  greedy "5/5 identical" in round 1 compared empty strings and proves nothing (section 3c); real-activation captures confirm the MoE and FP8 kernels (section 5).
 - **SparkBench challenge (seeds 43/44):** 0.889 per scenario, TrueScore 85.5, 30.7 min (fixed build 0.842 / 0.835,
   81.0, 51.1 / 48.5 min; readfirst 0.902).
-- **Slow passes:** host page migration (compaction), not clocks or kernels; cannot be fixed from inside this LXC.
+- **Slow passes:** host page migration (compaction), not clocks or kernels. Round 2: fixed by putting the expert
+  slot pool in device memory (`NQ_UNIFIED=0`): 0 steps > 220 ms (was 202 of 733), step p50 146.8-148.7 ms (section 3c).
+- **Round 2 (2026-12-19 evening, section 3c):** tool-call smoke fixed (launcher chat-template kwargs); boots 11 of 11 without a guard stop (old config: 2 of 3 stopped the same day);
+  `ENVERGE_REQUEST.md` lists the host settings that would also help.
 - **Not done:** CUDA graphs (host work per layer), next-layer prefetch step 2 (measured headroom, not implemented),
   layer-major prefill (agent lmpf had not reported a passing gate when this was written).
 - **Final state:** the final build is left serving through the official recipe with the memory guard on (section 9).
@@ -128,6 +131,62 @@ unless the request's `chat_template_kwargs` say `enable_thinking: false`; a requ
 turn after the tool result) put the whole answer in `reasoning`. With thinking off the launcher now passes
 `--default-chat-template-kwargs '{"enable_thinking":false}'` (`NQ_THINKING_OFF_KWARGS=1`). Checked on the live server
 (same answer moves to `content`) and in x0def/x1unif0: smoke `all_pass: true` (needle skipped).
+
+**Boot failures: fixed (launcher defaults `NQ_UNIFIED=0`, `NQ_CONTAINER_MEM` 12g, `NQ_CPP_LOAD_NOMMAP=1`,
+`NQ_CPP_POOL_PACE=1`).**
+- Peak: guard "available" (ZFS `memory_available_bytes`) is free memory minus ~4.1 GiB; it counts page cache as
+  used. The kernel does not reclaim page cache while free memory is above its watermarks, so only the container's
+  memory cap bounds it. With the old config the container held ~25 GB of "file" pages from mmap-reading the 42
+  resident layer files (`torch.load(mmap=True)`); `POSIX_FADV_DONTNEED` does not drop them on this ZFS host
+  (`release_loaded_file_cache` changed nothing), and `mincore` reports them as not resident. The pool fill (26 GB)
+  then had to reclaim them under the guard: available fell to 1.2-4.9 GiB at the pool allocation.
+- Changes: read the layer files with `read()` (`NQ_CPP_LOAD_NOMMAP=1`, same tensors; container page cache at pool
+  time 25 GB -> 1-6 GB); device pool, so the 26 GB is not charged to the container and the cap can be 12g
+  (anonymous memory peaks at ~9 GB); commit the pool's memory 1 GiB at a time while host reclaim makes progress,
+  then free it and allocate the pool (`NQ_CPP_POOL_PACE=1`; available at the pool step 6.7-7.2 GiB instead of a dip).
+- Boots (each one exclusive-lock session, no retries, `cpp_e2e/bootloop.sh`):
+
+| config | boots | guard stops | min available (GiB) |
+|---|---|---|---|
+| host pool, 40g cap, nommap on (greedyU1, same day) | 3 | 2 | 2.02, 0.31, then 4.76 |
+| device pool, 16g, no pacing (boot1-2) | 2 | 1 | 4.94, 1.24 |
+| device pool, 16g, pacing v1 (pboot1-3) | 3 | 0 | 5.25, 4.52, 4.83 |
+| final defaults (qboot1-10 + final2) | 11 | 0 | 5.01-5.46 (median 5.33) |
+
+- Remaining low point: during the first warmup execute (1024-token dummy prefill) the container's anonymous memory
+  rises and falls by ~2.5 GB several times, so available reaches 5.0-5.5 GiB for a few seconds. That is above the
+  guard's stop rule (below 5 GiB for 15 s) and kill rule (below 4 GiB), but the margin is ~1 GiB. Not chased.
+- One mistake on my side: at ~23:20Z I ran a 3-second `docker run --rm` (python import check) on the Spark while
+  qboot8 was booting. qboot8 booted normally (min 5.27 GiB).
+
+**Greedy check was vacuous before this round.** `greedy.py` stored `content + "\0" + reasoning_content`. With
+thinking off and no kwargs the answer was in the `reasoning` field (not `reasoning_content`), so every earlier
+greedy text was the empty string `"\0"` and "5/5 identical" compared empty strings. `greedy.py` now also reads
+`reasoning`, and the tool-call fix puts the answer in `content`. With real text, two temperature-0 passes on the same
+server diverge after 39-291 characters (final2: 40/196/151/291/39 of ~660-1060). The old host-mapped config shows the
+same (greedyU1: 49/172/347/196/79), although that run overlapped with a stray benchmark connection (below). So
+temperature-0 output is not repeatable on this stack, with or without the changes; KLD is the quality gate.
+
+**Gates for the final defaults (final2):** KLD 0.0798 (baseline 0.0757-0.0802), top-1 0.907; smoke all pass incl.
+tool call (needle skipped); step p10/p25/p50/p75/p90 141.8/144.9/148.7/152.7/155.7 ms, 0 of 733 steps > 220 ms.
+
+**Drafter off, SparkBench challenge (diagnostic only; item 4).** Same build and settings, `NUM_SPEC=0` (launcher:
+no `--speculative-config`, KV pool kept at the K=5 size), seeds 43/44, run `cpp-nodrafter-20261219-235522` in
+`results_cpp/`. (A first attempt at 23:36Z connected to the wrong server through a stale READY marker; all its rows
+were connection errors. It is moved to `results_cpp/invalid/`, and `bench_cpp.sh` now waits for a server started after
+it.)
+
+| | drafter off | drafter on (cpp/lead, round 1) | readfirst MTP2 |
+|---|---|---|---|
+| mean per scenario | **0.926** | 0.889 | 0.902 |
+| TrueScore | 91.3 | 85.5 | - |
+| wall time, 20 x 2 | 46.3 min | 30.7 min | - |
+
+Paired over the 20 scenarios: drafter off - drafter on = +0.036 (standard error 0.042); drafter off - readfirst =
++0.025 (SE 0.032). Largest moves vs drafter on: CODE-12 0.50 -> 1.00, RR-01 0.50 -> 1.00, VIS-04 0.50 -> 0.81;
+down: SAH-03, IFH-02, CODE-13, MSC-02 (-0.13 to -0.17). Without the drafter this build scores at readfirst's level, so
+the 0.889 vs 0.902 gap is consistent with the drafter path, but at 2 repeats the difference is within one standard
+error and is not established. Decode without the drafter: ~12.5 tok/s in vLLM's throughput log on a long code turn.
 
 ## 4. Host-side items (`spark/flash/dflash2/runtime.py`, `jt_runtime.py`, `nq_flash_plugin.py`)
 

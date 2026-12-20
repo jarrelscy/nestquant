@@ -402,8 +402,12 @@ load timing, so the value moves between boots. Six runs with changes measured
 0.0780 to 0.0832 (mean 0.0806; the final configuration measured 0.0825 and
 0.0780). The difference of the means, +0.0026, is about one run-to-run standard
 deviation (0.0023). The FP8 and BF16 kernels
-are closer to the exact products than the ones they replace (their notes), and
-greedy output on the five fixed prompts (256 tokens) did not change. This
+are closer to the exact products than the ones they replace (their notes). (An
+earlier version of this section said greedy output did not change. That check
+compared empty strings: the answer was in the `reasoning` field, which the
+script did not read. With the text read, two temperature-0 passes on the same
+server diverge after 40 to 290 characters, with or without these changes, so
+greedy identity is not a usable check on this stack.) This
 build's KLD is lower than the accepted MTP2 run's 0.0901 because it keeps more
 experts at 4 bits (3,161 slots).
 
@@ -483,6 +487,17 @@ sampler:
 
 KLD 0.0803 (baseline runs 0.0757 to 0.0802), smoke all pass.
 
+### Drafter off (diagnostic, 2026-12-20)
+
+`NUM_SPEC=0` serves the same build without the drafter (diagnostic only; the
+KV pool keeps its K=5 size). SparkBench challenge tier, seeds 43 and 44, same
+settings: mean per scenario **0.926** (TrueScore 91.3, 46.3 min) against 0.889
+with the drafter and 0.902 for readfirst. Paired difference to the drafter run
++0.036 (standard error 0.042): CODE-12, RR-01 and VIS-04 gained, SAH-03,
+IFH-02, CODE-13 and MSC-02 lost a little. So the build without the drafter is
+at readfirst's level, and the remaining gap may come from the drafter path, but
+2 repeats cannot establish it.
+
 ### Limits
 
 - The 60K-token needle does not fit in the 64K context.
@@ -499,7 +514,11 @@ KLD 0.0803 (baseline runs 0.0757 to 0.0802), smoke all pass.
   without mmap (`NQ_CPP_LOAD_NOMMAP=1`), the container cap is 16g with the
   device pool (40g with `NQ_UNIFIED=1`), and the device pool's memory is
   committed 1 GiB at a time while waiting for host reclaim
-  (`NQ_CPP_POOL_PACE=1`). See the boot count below.
+  (`NQ_CPP_POOL_PACE=1`). With these defaults 11 of 11
+  boots passed with no guard stop (10 boot-only runs plus one gate run; the old
+  host-mapped configuration had 2 of 3 boots stopped the same evening). The lowest point is
+  now a few seconds at 5.0 to 5.5 GiB during the first warmup prefill, about
+  1 GiB above the guard's limits.
 - The first boot compiles the new kernels (about 2 to 3 minutes, cached in
   `$NQ_FLASH_DATA/build`).
 - Measured on one Spark with one prompt set; tok/s numbers are single runs.
