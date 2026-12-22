@@ -355,7 +355,7 @@ DeepSeek-V4.1 selections). Bits per selected expert stands in for quality; it is
 - Checks: the model predicts 13.5 tok/s for STBLarge's DeepSeek engine without drafting (measured 12.6) and 78% 4-bit
   coverage for GLM at a 1.5-bit base (measured 77% on this Spark).
 - Not modelled: drafting, prefill, and the SSD bandwidth NestQuant needs to keep its 4-bit slots fresh. On this Spark
-  that bandwidth keeps real coverage 2-3 points below what memory alone allows (see the upgrade-wait runs above).
+  that bandwidth keeps real coverage 2-3 points below what memory alone allows (see the upgrade-wait runs in the next section).
 
 `docs/nq_pareto.py` regenerates the figure (`python nq_pareto.py`, needs matplotlib and numpy).
 
