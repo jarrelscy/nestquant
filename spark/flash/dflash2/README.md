@@ -330,6 +330,35 @@ KLD client, scorer and capture hook are not part of this variant.
   likely cause. Fewer slots or a lower `NQ_FLASH_FIXED_FRACTION` are the
   levers to test next.
 
+## Where NestQuant pays (decode model, 2026-12-22)
+
+![NestQuant against a plain expert cache: speed against bits per selected expert, and where NestQuant is faster](docs/nq_pareto.png)
+
+A simple decode model compares NestQuant with a plain expert cache that misses to the SSD, on one DGX Spark with no
+drafter. Time per token is non-expert time (35 ms) + expert bytes read at 178 GiB/s + the SSD stall for cache misses
+(11 GiB/s, 25% hidden by prefetch). NestQuant keeps a low-bit base of every expert in memory, so it never waits on the
+SSD; the memory left over holds 4-bit experts. Coverage follows a Zipf curve per layer, fitted to one point per model
+from STBLarge's reports (a cache of 39% of the experts covers about 82% of GLM-5.3-Flash selections and about 95% of
+DeepSeek-V4.1 selections). Bits per selected expert stands in for quality; it is not a KLD.
+
+| Model (expert memory) | Cache at release precision | 4-bit cache | NestQuant, 1.5-bit base |
+|---|---|---|---|
+| GLM-5.3-Flash, FP8 (100 GiB) | 5.4 tok/s | 12.3 tok/s | 18.1 tok/s, 3.64 bits, 78% of selections at 4-bit |
+| DeepSeek-V4.1-1214, MXFP4 (104 GiB) | 13.5 tok/s | 13.5 tok/s | 18.4 tok/s, 3.48 bits, 72% of selections at 4-bit |
+
+- On GLM most of the gain over an FP8 cache comes from 4-bit experts (5.4 to 12.3 tok/s). The base adds about 1.5x on
+  top of a 4-bit cache.
+- On DeepSeek the base also buys about 1.36x, but at a larger quality cost: its base takes more memory, so fewer
+  selections hit a 4-bit expert.
+- NestQuant gains most when routing is spread out, the model at 4 bits is several times larger than expert memory, or
+  the SSD is slow (right-hand panel). When the 4-bit model nearly fits in memory it gains little.
+- Checks: the model predicts 13.5 tok/s for STBLarge's DeepSeek engine without drafting (measured 12.6) and 78% 4-bit
+  coverage for GLM at a 1.5-bit base (measured 77% on this Spark).
+- Not modelled: drafting, prefill, and the SSD bandwidth NestQuant needs to keep its 4-bit slots fresh. On this Spark
+  that bandwidth keeps real coverage 2-3 points below what memory alone allows (see the upgrade-wait runs above).
+
+`docs/nq_pareto.py` regenerates the figure (`python nq_pareto.py`, needs matplotlib and numpy).
+
 ## Faster decode (2026-12-19)
 
 Branch `cpp/lead`. Six changes shorten the decode step. Each is behind an
