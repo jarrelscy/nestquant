@@ -1,8 +1,8 @@
 """Read GLM-5.3-Flash KV cache chunks that vLLM + LMCache (MP server, `resp` L2 tier) stored in a shared Kvrocks.
 
-The store holds one object per (7168-token chunk, TP rank, object group), written by gpu-host's vLLM deployment
-(TP=2, DCP=2, kv-cache-dtype fp8_ds_mla, B12X k-pool indexer, KDA state in align mode). The format is described in
-gpu-host:~/lmcache-shared-format.md; the constants below come from it. This module computes the keys from token
+The store holds one object per (7168-token chunk, TP rank, object group), written by a vLLM deployment
+(TP=2, DCP=2, kv-cache-dtype fp8_ds_mla, B12X k-pool indexer, KDA state in align mode). The constants below describe
+that format. This module computes the keys from token
 ids, fetches the objects over RESP and converts them into this runtime's cache layout:
 
   * MLA latent: fp8 e4m3 x per-128 fp32 scales, tokens interleaved across the two ranks (t % 2).

@@ -249,24 +249,24 @@ write to a shared Kvrocks (LMCache's `resp` L2 tier). It reads only; it never wr
 `~/.nestquant/server.env` (read by `startnq.sh`, kept out of the repo):
 
 ```sh
-NQ_KVSHARE_HOST=kvrocks-host          # Kvrocks; port NQ_KVSHARE_PORT (6666)
+NQ_KVSHARE_HOST=<kvrocks-host>        # Kvrocks; port NQ_KVSHARE_PORT (6666)
 NQ_CHAT_TEMPLATE=$HOME/src/nestquant/macos/templates/glm53-vllm-served.jinja
 ```
 
 The password is read from `~/.config/lmcache-shared/kvrocks.pass` (mode 600). `macos/kvshare.py` computes
 LMCache's keys (a BLAKE3 chain over 7,168-token chunks), fetches the objects and converts them: fp8 MLA latents,
 Hadamard-rotated fp8 indexer keys and the KDA states, reassembled from the writers' two ranks (TP=2, DCP=2). The
-layout matches gpu-host's deployment (model path `/model`, chunk 7168, `--separate-object-groups`); the format is
-described in gpu-host:~/lmcache-shared-format.md.
+layout must match the vLLM deployment that writes the store (model path `/model`, chunk 7168,
+`--separate-object-groups`); the constants are at the top of `macos/kvshare.py`.
 
 - A prompt restores the longest stored prefix of complete chunks when it beats the local cache by at least one
   chunk, then prefills the rest (which also rebuilds the drafter's context).
 - Requests must tokenize exactly as on the vLLM servers, so `NQ_CHAT_TEMPLATE` renders every request with their
   template (it renders the same text as this server's own templates, thinking on and off).
 - A prefix of N chunks fetches 54 MB per chunk plus 160 MB of KDA state for the last one (214 MB for one chunk,
-  269 MB for two), about 50 MB/s over Wi-Fi. Measured with a 20,939-token prompt that gpu-host's vLLM had just
+  269 MB for two), about 50 MB/s over Wi-Fi. Measured with a 20,939-token prompt that a vLLM server had just
   served: 2 chunks (14,336 tokens) restored in 6.5 s, the remaining 6,603 tokens prefilled locally, 16.8 s to
-  the first token instead of 45.7 s, and the same answer in substance as gpu-host's. Values are fp8, so
+  the first token instead of 45.7 s, and the same answer in substance as the vLLM server's. Values are fp8, so
   continuations drift slightly from a local prefill.
 - If the store is unavailable, requests fall back to a local prefill and never fail because of it: a refused
   connection costs nothing, an unreachable host 2 s (connection timeout), and after any error the store is skipped
