@@ -350,4 +350,4 @@ MMLU-Pro uses a zero-shot chain-of-thought prompt, greedy decoding and up to 1,0
   and MMLU-Pro prompts, most on prose and new code. `NQ_DRAFT_PRUNE=0` restores the older adaptive block policy.
 - **Prefill:** batched layer-major prefill decodes each used expert once per layer and runs dense matmuls.
 
-Details, measurements and history: [README.md](README.md) and [PERFORMANCE.md](PERFORMANCE.md).
+Details, measurements and history: [HISTORY.md](HISTORY.md) and [PERFORMANCE.md](PERFORMANCE.md).
